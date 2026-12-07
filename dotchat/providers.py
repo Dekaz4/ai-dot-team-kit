@@ -42,6 +42,8 @@ URLS = {
     "openai": "https://api.openai.com/v1/chat/completions",
     "anthropic": "https://api.anthropic.com/v1/messages",
     "lobehub": "http://127.0.0.1:3210/api/v1/runs",
+    "paperclip": "http://127.0.0.1:3100",
+    "hermes": "http://127.0.0.1:8642",
 }
 
 PROVIDER_CATALOG = {
@@ -172,6 +174,24 @@ PROVIDER_CATALOG = {
         "models": ["manual"],
         "note": "Deposita archivos .request/.response locales para un operador externo.",
     },
+    "paperclip": {
+        "label": "Paperclip (Orquestador de tareas y equipos)",
+        "free": True,
+        "needs_key": False,
+        "custom_url": True,
+        "default_model": "paperclip-orchestrator",
+        "models": ["paperclip-orchestrator"],
+        "note": "Controla la cola única, perfiles, asignaciones y revisiones por proyecto (por defecto http://127.0.0.1:3100).",
+    },
+    "hermes": {
+        "label": "Hermes Gateway (Ejecución aislada por turno)",
+        "free": True,
+        "needs_key": True,
+        "custom_url": True,
+        "default_model": "auto",
+        "models": ["auto", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-5-mini", "gpt-5"],
+        "note": "Servidor HTTP privado de Hermes Agent (por defecto http://127.0.0.1:8642) conectado con sesión por turno.",
+    },
 }
 
 VALID_PROVIDERS = tuple(PROVIDER_CATALOG)
@@ -222,6 +242,26 @@ def check_api_response(data, provider):
                     "permission_denied", "unauthenticated", "invalid_authentication"}:
             raise ProviderFailure("auth", "El proveedor rechazó las credenciales o el acceso al modelo.")
         raise ProviderFailure("unknown", "El proveedor devolvió un error en la respuesta.")
+
+
+def validate_service_url(url, *, allow_private_http=True):
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Indica una URL base válida para el servicio")
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment:
+        raise ValueError("URL de servicio no válida. Usa http:// o https://")
+    host = parsed.hostname.lower()
+    is_private = (
+        host in ("127.0.0.1", "localhost", "::1")
+        or host.startswith("10.")
+        or host.startswith("192.168.")
+        or bool(re.fullmatch(r"172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+", host))
+        or host.endswith(".internal")
+        or host.endswith(".local")
+    )
+    if parsed.scheme == "http" and not (allow_private_http and is_private):
+        raise ValueError("Por seguridad, HTTP sin cifrar solo se permite en localhost o red privada local")
+    return url.strip().rstrip("/")
 
 
 def validate_custom_url(url):
@@ -554,9 +594,16 @@ def _read_stream(response, provider, model, stream_path):
         failure.started = bool(chunks or corrupt or meta.get("tokens") or meta.get("cost_usd"))
         raise
     except (OSError, HTTPException) as exc:
-        if isinstance(exc, TimeoutError):
-            raise ProviderFailure("timeout", "Se agotó la espera durante la respuesta del proveedor.", **meta) from exc
-        raise ProviderFailure("interrupted", "Se cortó la conexión durante la respuesta.", **meta) from exc
+        if reason in ("stop", "end_turn", "stop_sequence") and chunks and not corrupt:
+            if not meta.get("tokens") and not meta.get("cost_usd"):
+                meta["partial_usage"] = True
+            return _finish("".join(chunks), reason, meta, stream_path, done=True)
+        kind = "timeout" if isinstance(exc, TimeoutError) else "interrupted"
+        msg = ("Se agotó la espera durante la respuesta del proveedor."
+               if kind == "timeout" else "Se cortó la conexión durante la respuesta.")
+        failure = ProviderFailure(kind, msg, **meta)
+        failure.started = bool(chunks or corrupt or meta.get("tokens") or meta.get("cost_usd"))
+        raise failure from exc
     if corrupt:
         raise ProviderFailure("interrupted", "Se recibió un fragmento de respuesta ilegible o fuera de orden.", **meta)
     return _finish("".join(chunks), reason, meta, stream_path, done=done)

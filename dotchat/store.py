@@ -14,7 +14,40 @@ from dotkit.engine import check_delivery_tree
 from dotkit.selection import CATALOG
 from dotkit.store import Store
 from .gitops import canonical, git, source, candidate, publish, check_code, MAX_SOURCE_BYTES
-from .providers import PROVIDER_CATALOG, VALID_PROVIDERS, connection, detect_ollama_models, validate_custom_url
+from .providers import (
+    PROVIDER_CATALOG,
+    VALID_PROVIDERS,
+    connection,
+    detect_ollama_models,
+    validate_custom_url,
+    validate_service_url,
+)
+
+VALID_ENGINES = ("dotkit", "paperclip")
+
+
+def default_paperclip_state():
+    return {
+        "base_url": "http://127.0.0.1:3100",
+        "hermes_url": "http://127.0.0.1:8642",
+        "company_id": "",
+        "project_id": "",
+        "session_key_strategy": "run",
+        "kanban_disabled": True,
+        "agent_map": {},
+        "team_synced": False,
+        "pending_approvals": [],
+        "active_task": None,
+        "pending_requests": [],
+        "history": [],
+        "ledger": {},
+        "seen_events": [],
+        "revoked_runs": [],
+        "accounted_runs": {},
+        "partial_cost_coverage": False,
+        "pairing": None,
+        "last_health": None,
+    }
 from .private import pack, unpack, protect_text, unprotect_text
 
 AVATAR_PALETTE = [
@@ -270,19 +303,59 @@ class StoreDB:
                 room._save()
         return cur
 
+    def record_run_spend(self, run_id, cost_usd=0.0, tokens=0, cached_tokens=0, model="", *, partial=False, room=None):
+        """Record spend at most once per run_id (idempotent across retries, reconnects and reloads)."""
+        run_id = str(run_id or "").strip()
+        if not run_id:
+            return self.record_spend(cost_usd, tokens, cached_tokens, model, room=room)
+        row = self.db.execute("select value from settings where key='accounted_runs'").fetchone()
+        ledger = json.loads(row[0]) if row else {}
+        if run_id in ledger:
+            return ledger[run_id]
+        entry = {
+            "usd": round(float(cost_usd or 0.0), 6),
+            "tokens": int(tokens or 0),
+            "cached_tokens": int(cached_tokens or 0),
+            "model": model or "",
+            "partial": bool(partial),
+            "at": int(time.time()),
+        }
+        ledger[run_id] = entry
+        if len(ledger) > 4000:
+            for old_key in list(ledger)[:-4000]:
+                ledger.pop(old_key, None)
+        self.record_spend(entry["usd"], entry["tokens"], entry["cached_tokens"], entry["model"], room=room)
+        with self.db:
+            self.db.execute(
+                "insert into settings values('accounted_runs',?) on conflict(key) do update set value=excluded.value",
+                (json.dumps(ledger),),
+            )
+            if partial:
+                self.db.execute(
+                    "insert into settings values('partial_cost_coverage','true') "
+                    "on conflict(key) do update set value='true'"
+                )
+        return entry
+
     def get_budget_summary(self):
         """Report recorded spending across all months, independent of round limits."""
         months = [json.loads(row[0]) for row in
                   self.db.execute("select value from settings where key like 'spend:____-__'")]
+        partial_row = self.db.execute("select value from settings where key='partial_cost_coverage'").fetchone()
+        room_partial = any((r.d.get("paperclip") or {}).get("partial_cost_coverage") for r in self.rooms.values())
         return {"spent_usd": round(sum(month.get("usd", 0.0) for month in months), 4),
                 "calls": sum(month.get("calls", 0) for month in months),
                 "tokens": sum(month.get("tokens", 0) for month in months),
-                "cached_tokens": sum(month.get("cached_tokens", 0) for month in months)}
+                "cached_tokens": sum(month.get("cached_tokens", 0) for month in months),
+                "partial_coverage": bool((partial_row and partial_row[0] == "true") or room_partial)}
 
     def set_api_key(self, provider, api_key="", alias="DEFAULT", custom_url=""):
         connection(provider, alias)
         if custom_url:
-            custom_url = validate_custom_url(custom_url)
+            if provider in ("paperclip", "hermes"):
+                custom_url = validate_service_url(custom_url)
+            else:
+                custom_url = validate_custom_url(custom_url)
         skey = f"cred:{provider}:{alias}"
         api_key = (api_key or "").strip()
         if not api_key and not custom_url:
@@ -331,6 +404,8 @@ class StoreDB:
     def has_credential(self, provider, alias="DEFAULT", custom_url=""):
         if provider in ("bridge", "ollama", "free"):
             return True
+        if provider == "paperclip":
+            return True
         if provider == "custom":
             _, saved_url, _ = self.get_api_key("custom", alias)
             return bool(custom_url or saved_url)
@@ -377,6 +452,14 @@ class StoreDB:
             elif pid == "bridge":
                 configured = True
                 masked = "Manual local"
+            elif pid == "paperclip":
+                effective_url = custom_url or "http://127.0.0.1:3100"
+                configured = bool(custom_url or key)
+                masked = f"{effective_url} · {_mask_key(key)}" if key else effective_url
+            elif pid == "hermes":
+                effective_url = custom_url or "http://127.0.0.1:8642"
+                configured = bool(key)
+                masked = f"{effective_url} · {_mask_key(key)}" if key else f"Pendiente clave · {effective_url}"
             else:
                 configured = bool(key) or (pid == "custom" and bool(custom_url))
                 masked = _mask_key(key)
@@ -428,6 +511,8 @@ class StoreDB:
             tools=0,
             queue=[],
             stamp=0,
+            engine="dotkit",
+            paperclip=default_paperclip_state(),
         )
         room = Room(self, d)
         room.event("Sistema", "Grupo vinculado a " + state["project"] + " · estado Git local validado")
@@ -566,6 +651,77 @@ class Room:
     def __init__(self, db, data):
         self.store, self.d = db, data
         self.db, self.id, self.root = db.db, data["id"], data["root"]
+        if self.d.get("engine") not in VALID_ENGINES:
+            self.d["engine"] = "dotkit"
+        pc = self.d.get("paperclip")
+        if not isinstance(pc, dict):
+            self.d["paperclip"] = default_paperclip_state()
+        else:
+            for k, v in default_paperclip_state().items():
+                pc.setdefault(k, v)
+
+    def engine(self):
+        return self.d.get("engine", "dotkit")
+
+    def engine_idle_check(self):
+        """Return (ok, reason) indicating whether this project can safely switch workflow engines."""
+        d = self.d
+        if d.get("pending"):
+            return False, "Hay una operación pendiente de reconciliar. Resuélvela antes de cambiar de motor."
+        if d.get("work"):
+            return False, "Hay una mejora activa en DotKit. Ciérrala o cancélala antes de cambiar de motor."
+        job = d.get("job") or {}
+        if job.get("state") in ("calling", "ready", "unknown"):
+            return False, "Hay una ejecución de agente en curso o sin confirmar. Espera o resuélvela primero."
+        if d.get("blocked"):
+            return False, "La sala está bloqueada o en pausa. Resuelve la parada antes de cambiar de motor."
+        if d.get("queue"):
+            return False, "Hay turnos en cola. Espera a que terminen antes de cambiar de motor."
+        if d.get("permission"):
+            return False, "Hay una autorización pendiente. Resuélvela antes de cambiar de motor."
+        pc = d.get("paperclip") or {}
+        active_pc = pc.get("active_task")
+        if active_pc and active_pc.get("state") not in ("closed", "cancelled", "idle"):
+            return False, "Hay una mejora activa en Paperclip. Ciérrala o cancélala antes de cambiar de motor."
+        try:
+            st = self.status()
+            if st.get("task") or st.get("running") or st.get("paused"):
+                return False, "Existe una tarea o pausa abierta en el estado Git de DotKit. Ciérrala antes de cambiar de motor."
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            pass
+        return True, ""
+
+    def set_engine(self, engine, config=None):
+        """Switch project workflow engine strictly between tasks, preserving full history."""
+        engine = (engine or "").strip().lower()
+        check(engine in VALID_ENGINES, f"Motor no válido. Usa uno de: {', '.join(VALID_ENGINES)}")
+        prev = self.engine()
+        if engine != prev:
+            ok, reason = self.engine_idle_check()
+            check(ok, reason)
+        pc = self.d.setdefault("paperclip", default_paperclip_state())
+        if isinstance(config, dict):
+            if config.get("base_url"):
+                pc["base_url"] = validate_service_url(config["base_url"])
+            if config.get("hermes_url"):
+                pc["hermes_url"] = validate_service_url(config["hermes_url"])
+            if "company_id" in config and isinstance(config["company_id"], str):
+                pc["company_id"] = config["company_id"].strip()[:128]
+            if "project_id" in config and isinstance(config["project_id"], str):
+                pc["project_id"] = config["project_id"].strip()[:128]
+            pc["session_key_strategy"] = "run"
+            pc["kanban_disabled"] = True
+        if engine != prev:
+            self.d["engine"] = engine
+            label = (
+                "Motor del proyecto cambiado a Paperclip + Hermes. La cola autónoma local queda desactivada para este proyecto."
+                if engine == "paperclip"
+                else "Motor del proyecto restaurado a DotKit local. Se conserva todo el historial."
+            )
+            self.event("Sistema", label, engine_switch=engine)
+        else:
+            self.save()
+        return {"engine": self.d["engine"], "paperclip": dict(pc)}
 
     def _save(self):
         self.d["stamp"] = int(time.time())

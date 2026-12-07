@@ -83,7 +83,10 @@ class Channel:
         task = status["task"] or {}
         actions = []
         paused = bool(status["paused"] or d["blocked"])
-        busy = bool(status["running"] or task or d["job"] or d["queue"] or d["work"] or d["pending"])
+        from . import paperclip_engine
+        pc_view = paperclip_engine.status_view(room) if room.engine() == "paperclip" else None
+        pc_active = (pc_view or {}).get("active_execution")
+        busy = bool(status["running"] or task or d["job"] or d["queue"] or d["work"] or d["pending"] or pc_active)
         if not paused and self.accept_commands:
             actions.append("mensaje")
             draft = d.get("draft")
@@ -107,12 +110,15 @@ class Channel:
         team = [{k: room.store.members[m][k] for k in ("name", "profile")} for m in d["members"]]
         flow = {k: _excerpt(v) if isinstance(v, str) and v else v
                 for k, v in tasks.status(room, status).items()}
-        return dict(proyecto=d["name"], rama=status["target"], estado=status["state_commit"],
+        snap = dict(proyecto=d["name"], rama=status["target"], estado=status["state_commit"],
                     revision=head, opciones=options,
                     tarea={k: _excerpt(task[k]) if k == "title" else task[k]
                            for k in ("id", "phase", "title", "head") if k in task},
                     ocupado=busy, pausa=paused, equipo=team, acciones=actions, mensajes=messages[-12:],
-                    flujo=flow)
+                    flujo=flow, motor=room.engine())
+        if pc_view:
+            snap["paperclip"] = pc_view
+        return snap
 
     def _write(self, snapshot):
         check(self.folder.resolve(strict=True) == self.folder, "Cambió la carpeta del canal.")

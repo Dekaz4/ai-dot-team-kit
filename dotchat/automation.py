@@ -145,6 +145,8 @@ def _permissions(room, draft):
 
 
 def draft_ready(room, turn):
+    if room.d.get("engine") == "paperclip":
+        return
     if room.d.get("draft") != turn:
         return
     if turn.get("review_block"):
@@ -493,6 +495,8 @@ def _advance(sv, room):
 
 def drive(sv, room):
     """Advance one step per tick. Never replay a provider call on restart."""
+    if room.d.get("engine") == "paperclip":
+        return False
     d, w = room.d, room.d.get("work")
     if not w or not w.get("auto") or d["pending"] or d["blocked"] or w.get("halt"):
         return False

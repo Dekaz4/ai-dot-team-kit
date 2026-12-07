@@ -18,7 +18,8 @@ from .store import Store, Conflict, StoreError
 from .views import description, render, status
 
 COMMANDS = ("doctor", "catalog", "inspect", "propose", "adopt", "start", "step", "status", "changes", "withdraw",
-            "pause", "resume", "reconcile", "validate", "reteam", "dashboard")
+            "pause", "resume", "reconcile", "validate", "reteam", "dashboard",
+            "validate-patch", "verify-integration")
 
 
 def response(s, oid, now, op=None, duplicate=False, secret=None):
@@ -49,6 +50,35 @@ def dispatch(repo, cmd, req=None, remote=None, target=None, now=None):
     if cmd == "doctor":
         return dict(version=__version__, python=sys.version.split()[0], git=shutil.which("git"),
                     gh=shutil.which("gh"), repository=inspect_project(repo)["branch"], remote=remote)
+    if cmd == "validate-patch":
+        from .validators import apply_isolated_patch, run_isolated_tests
+        check(isinstance(req, dict), "Se necesita una solicitud JSON")
+        payload = req.get("payload") or {}
+        result = apply_isolated_patch(
+            repo,
+            req["base_sha"],
+            req["path"],
+            allowed_paths=req.get("allowed_paths"),
+            content=payload.get("content"),
+            edits=payload.get("edits"),
+            branch_ref=req.get("branch_ref"),
+            expected_head=req.get("expected_head"),
+            commit_message=req.get("commit_message", "dotkit isolated patch"),
+        )
+        if req.get("test_command"):
+            result["tests"] = run_isolated_tests(repo, result["sha"], req["test_command"])
+        return result
+    if cmd == "verify-integration":
+        from .validators import verify_integration
+        check(isinstance(req, dict), "Se necesita una solicitud JSON")
+        target_branch = req.get("target_branch") or str(req.get("target_ref", "")).removeprefix("refs/heads/")
+        return verify_integration(
+            repo,
+            target_branch,
+            req["approved_sha"],
+            base_sha=req.get("base_sha"),
+            test_command=req.get("test_command"),
+        )
     store = Store(repo, remote)
     if cmd == "inspect":
         check(not remote or target, "Indica --target al inspeccionar el remoto")

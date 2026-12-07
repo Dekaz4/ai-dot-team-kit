@@ -1,0 +1,1449 @@
+"""Paperclip + Hermes workflow engine for Dot Chat (single queue, recovery, teams, evidence & integration)."""
+import hashlib
+import json
+from pathlib import Path
+import threading
+import time
+from urllib.parse import urlparse
+
+from dotkit.validators import (
+    apply_isolated_patch,
+    run_isolated_tests,
+    valid_scope_path,
+    validate_review,
+    verify_integration,
+)
+from .gitops import git, source
+from .hermes import (
+    HermesClient,
+    HermesError,
+    assert_profile_permissions,
+    execute_patch_locally,
+    profile_policy,
+    validate_private_hermes_url,
+)
+from .paperclip import PaperclipClient, PaperclipError, hermes_gateway_adapter_config
+from .router import estimate_cost_usd, select_route
+from .store import check, default_paperclip_state, safe, uid
+from . import teams
+
+_LOCK_GUARD = threading.Lock()
+_REPO_LOCKS = {}
+
+
+def _repo_lock(common_key):
+    with _LOCK_GUARD:
+        lock = _REPO_LOCKS.get(common_key)
+        if lock is None:
+            lock = threading.RLock()
+            _REPO_LOCKS[common_key] = lock
+        return lock
+
+
+def _pc(room):
+    pc = room.d.get("paperclip")
+    if not isinstance(pc, dict):
+        pc = default_paperclip_state()
+        room.d["paperclip"] = pc
+    else:
+        for k, v in default_paperclip_state().items():
+            pc.setdefault(k, v)
+    return pc
+
+
+def make_clients(room, *, paperclip_client=None, hermes_client=None):
+    pc = _pc(room)
+    if paperclip_client is None:
+        pk, purl, _ = room.store.get_api_key("paperclip", "DEFAULT")
+        base_url = pc.get("base_url") or purl or "http://127.0.0.1:3100"
+        paperclip_client = PaperclipClient(base_url=base_url, api_key=pk)
+    if hermes_client is None:
+        hk, hurl, _ = room.store.get_api_key("hermes", "DEFAULT")
+        h_base = pc.get("hermes_url") or hurl or "http://127.0.0.1:8642"
+        hermes_client = HermesClient(base_url=h_base, api_key=hk)
+    return paperclip_client, hermes_client
+
+
+def normalize_request_key(room, request_id=None, *, title="", path="", base_sha=""):
+    if request_id and str(request_id).strip():
+        return "req-" + hashlib.sha256(f"{room.id}:{str(request_id).strip()}".encode("utf-8")).hexdigest()[:24]
+    raw = f"{room.id}:{title.strip().lower()}:{path.strip()}:{base_sha.strip()}"
+    return "req-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def emit_evidence_message(room, author, text, *, kind, evidence, key=None, **extra):
+    """Emit a chat message anchored strictly to real Paperclip/Git evidence."""
+    ev = dict(evidence or {})
+    ev["kind"] = kind
+    return room.event(
+        author,
+        text,
+        key=key,
+        engine="paperclip",
+        evidence=ev,
+        **extra,
+    )
+
+
+def _record_seen_event(pc, event_id):
+    if not event_id:
+        return True
+    seen = pc.setdefault("seen_events", [])
+    if event_id in seen:
+        return False
+    seen.append(event_id)
+    if len(seen) > 1000:
+        del seen[:-1000]
+    return True
+
+
+def record_run_cost(room, run_id, usage=None, *, model=""):
+    """Deduplicated spend accounting by run_id. Marks partial coverage if usage/cost is missing."""
+    pc = _pc(room)
+    rid = str(run_id or "").strip()
+    usage = usage if isinstance(usage, dict) else {}
+    accounted = pc.setdefault("accounted_runs", {})
+    if rid and rid in accounted:
+        return accounted[rid]
+
+    prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+    cached_tokens = int(
+        usage.get("cached_tokens")
+        or (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        or 0
+    )
+    cost_raw = usage.get("cost_usd")
+    if cost_raw is None:
+        cost_raw = usage.get("cost")
+    partial = False
+    if cost_raw is not None:
+        cost_usd = float(cost_raw)
+    elif total_tokens > 0 and model:
+        estimated = estimate_cost_usd(model, prompt_tokens, completion_tokens, cached_tokens)
+        cost_usd = float(estimated or 0.0)
+        if cost_usd == 0.0 and total_tokens > 0:
+            partial = True
+    else:
+        cost_usd = 0.0
+        partial = True
+
+    if usage.get("partial_usage") or total_tokens == 0:
+        partial = True
+    if partial:
+        pc["partial_cost_coverage"] = True
+
+    entry = {
+        "run_id": rid,
+        "usd": round(cost_usd, 6),
+        "tokens": total_tokens,
+        "cached_tokens": cached_tokens,
+        "model": model or "",
+        "partial": partial,
+        "at": int(time.time()),
+    }
+    if rid:
+        accounted[rid] = entry
+    room.store.record_run_spend(
+        rid,
+        cost_usd=entry["usd"],
+        tokens=entry["tokens"],
+        cached_tokens=entry["cached_tokens"],
+        model=entry["model"],
+        partial=partial,
+        room=room,
+    )
+    return entry
+
+
+# --- Fase 1 & 3: Health, Team Sync, Onboarding & On-Demand Specialists ---
+
+def check_health(room, *, paperclip_client=None, hermes_client=None, required_model=None):
+    pc = _pc(room)
+    pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+    result = {"paperclip": None, "hermes": None, "ok": False, "checked_at": int(time.time())}
+    try:
+        result["paperclip"] = {"ok": True, "url": pclient.base_url, "data": pclient.health()}
+    except PaperclipError as exc:
+        result["paperclip"] = {"ok": False, "url": pclient.base_url, "error": str(exc), "kind": exc.kind}
+    try:
+        hinfo = hclient.verify(required_model=required_model)
+        result["hermes"] = {"ok": True, "url": hclient.base_url, "models": hinfo["models"], "capabilities": hinfo["capabilities"]}
+    except HermesError as exc:
+        result["hermes"] = {"ok": False, "url": hclient.base_url, "error": str(exc), "kind": exc.kind}
+    result["ok"] = bool(result["paperclip"]["ok"] and result["hermes"]["ok"])
+    pc["last_health"] = result
+    room.save()
+    return result
+
+
+def render_team_markdown(project_name, profiles):
+    lines = [
+        f"# Equipo sincronizado · {project_name}",
+        "",
+        "Generado desde la configuración activa de Paperclip + Hermes (`sessionKeyStrategy: run`, concurrencia `1`).",
+        "",
+    ]
+    for p in profiles:
+        role_mode = "Solo lectura" if p["policy"]["read_only"] else "Propuesta de parches acotados"
+        lines.extend([
+            f"## {p['name']} (`{p['profile_id']}`)",
+            f"- **Motivo**: {p['reason']}",
+            f"- **Entregable**: {p['deliverable']}",
+            f"- **Activación**: {p['activation']}",
+            f"- **Modelo**: `{p['model']}` · **Permisos**: {role_mode}",
+            f"- **Herramientas**: {', '.join(p['policy']['tools'])}",
+            "",
+        ])
+    return "\n".join(lines).strip() + "\n"
+
+
+def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=False):
+    """Synchronize Dot Chat's dynamic project team into Paperclip using official hermes_gateway adapters."""
+    pc = _pc(room)
+    pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+    _, state = room.state()
+    described = teams.describe_team(room, state)
+    company_id = pc.get("company_id") or "default"
+
+    proj = pclient.ensure_project(
+        company_id,
+        room.d["name"],
+        room.root,
+        meta={"room_id": room.id, "target": state["config"]["target"]},
+    )
+    project_id = proj.get("id") or proj.get("project_id") or pc.get("project_id") or f"proj-{room.id[:8]}"
+    pc["company_id"] = company_id
+    pc["project_id"] = project_id
+
+    synced_profiles = []
+    pending_approvals = []
+    agent_map = dict(pc.get("agent_map") or {})
+
+    for prof in described.get("profiles", []):
+        pid = prof["id"]
+        is_review = pid in ("review", "qa", "security") or prof.get("role_kind") == "verify"
+        role_kind = "verify" if is_review else "execute"
+        route = select_route(provider="openai", phase=role_kind, profile=pid)
+        model = route["primary_model"]
+        policy = profile_policy(pid, role_kind=role_kind)
+        adapter = hermes_gateway_adapter_config(hclient.base_url, model, policy, concurrency=1)
+
+        mid = prof.get("mid")
+        member = room.store.members.get(mid, {}) if mid else {}
+        name = member.get("name") or prof.get("name") or pid.title()
+        spec = {
+            "profile_id": pid,
+            "name": name,
+            "role": prof.get("name", pid),
+            "role_kind": role_kind,
+            "reason": prof.get("reason", ""),
+            "deliverable": prof.get("deliverable", ""),
+            "activation": prof.get("activate", "Bajo demanda"),
+            "responsibility": prof.get("responsibility", ""),
+            "skills": list(prof.get("skills") or []),
+            "model": model,
+            "policy": policy,
+            "concurrency": 1,
+            **adapter,
+        }
+        resp = pclient.sync_agent(company_id, spec)
+        agent_id = resp.get("agent_id") or (resp.get("agent") or {}).get("id") or f"agent-{pid}"
+        entry = {
+            "agent_id": agent_id,
+            "profile_id": pid,
+            "name": name,
+            "role_kind": role_kind,
+            "reason": spec["reason"],
+            "deliverable": spec["deliverable"],
+            "activation": spec["activation"],
+            "model": model,
+            "policy": policy,
+            "adapter": adapter,
+            "status": resp.get("status", "active"),
+            "approval_required": bool(resp.get("approval_required")),
+            "approval_id": resp.get("approval_id") or "",
+        }
+        agent_map[pid] = entry
+        synced_profiles.append(entry)
+        if entry["approval_required"] and entry["approval_id"]:
+            pending_approvals.append({
+                "approval_id": entry["approval_id"],
+                "profile_id": pid,
+                "name": name,
+            })
+
+    pc["agent_map"] = agent_map
+    pc["pending_approvals"] = pending_approvals
+    pc["team_synced"] = len(pending_approvals) == 0
+    team_md = render_team_markdown(room.d["name"], synced_profiles)
+    if write_team_md:
+        target_md = Path(room.root) / ".team" / "TEAM.md"
+        target_md.parent.mkdir(parents=True, exist_ok=True)
+        target_md.write_text(team_md, encoding="utf-8")
+
+    room.save()
+    if pending_approvals:
+        names = ", ".join(item["name"] for item in pending_approvals)
+        room.event(
+            "Dekaz",
+            f"Paperclip requiere una aprobación de alta para activar el equipo ({names}). Apruébala en un solo paso para empezar.",
+            coordination=True,
+            engine="paperclip",
+        )
+    else:
+        room.event(
+            "Sistema",
+            f"Equipo sincronizado en Paperclip ({len(synced_profiles)} perfiles con adaptador hermes_gateway · sesión por turno).",
+            engine="paperclip",
+        )
+    return {
+        "project_id": project_id,
+        "profiles": synced_profiles,
+        "pending_approvals": pending_approvals,
+        "team_markdown": team_md,
+    }
+
+
+def approve_pending_onboarding(room, *, paperclip_client=None):
+    pc = _pc(room)
+    pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+    company_id = pc.get("company_id") or "default"
+    approved = []
+    for item in list(pc.get("pending_approvals") or []):
+        pclient.approve_onboarding(company_id, item["approval_id"])
+        prof = (pc.get("agent_map") or {}).get(item["profile_id"])
+        if prof:
+            prof["approval_required"] = False
+            prof["status"] = "active"
+        approved.append(item)
+    pc["pending_approvals"] = []
+    pc["team_synced"] = True
+    room.save()
+    if approved:
+        room.event("Sistema", f"Alta aprobada en Paperclip para {len(approved)} perfil(es).", engine="paperclip")
+    return {"approved": approved, "team_synced": True}
+
+
+def consult_specialist(room, *, skill, reason, question, evidence_text, persistent=False,
+                       paperclip_client=None, hermes_client=None):
+    """Run an isolated, strictly read-only on-demand specialist and terminate it immediately after answering."""
+    pc = _pc(room)
+    active = pc.get("active_task")
+    check(active and active.get("state") not in ("closed", "cancelled"), "No hay una mejora activa para consultar a un especialista.")
+    skill = safe(" ".join(str(skill).split()), max_len=80)
+    reason = safe(" ".join(str(reason).split()), max_len=360)
+    question = safe(" ".join(str(question).split()), max_len=600)
+    bounded_evidence = safe(str(evidence_text)[:4000], max_len=4200)
+
+    pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+    policy = profile_policy(skill, role_kind="specialist")
+    assert_profile_permissions(policy, "read")
+
+    route = select_route(provider="openai", phase="advice", user_text=question)
+    run_id = "spec-" + uid()[:12]
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                f"Eres un especialista puntual de solo lectura en {skill}. "
+                "Responde solo con base en la evidencia acotada recibida. No propongas escritura directa ni comandos."
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps({"reason": reason, "question": question, "evidence": bounded_evidence}, ensure_ascii=False),
+        },
+    ]
+    resp = hclient.start_run(
+        run_id,
+        route["primary_model"],
+        messages,
+        policy,
+        max_tokens=min(900, route["max_tokens"]),
+        idempotency_key=run_id,
+        metadata={"kind": "specialist", "skill": skill, "issue_id": active["issue_id"]},
+    )
+    text = (resp.get("text") or "").strip()
+    check(bool(text), "El especialista terminó sin diagnóstico utilizable.")
+    cost = record_run_cost(room, run_id, resp.get("usage"), model=resp.get("model") or route["primary_model"])
+
+    record = {
+        "run_id": run_id,
+        "skill": skill,
+        "reason": reason,
+        "result": text[:2000],
+        "read_only": True,
+        "state": "terminated",
+        "cost": cost,
+        "at": int(time.time()),
+    }
+    active.setdefault("specialists", []).append(record)
+    if persistent:
+        pc.setdefault("pending_permanent_specialists", []).append({
+            "skill": skill,
+            "reason": reason,
+            "requested_from_issue": active["issue_id"],
+            "status": "deferred_until_between_tasks",
+        })
+    pclient.post_comment(
+        active["issue_id"],
+        author=f"Especialista ({skill})",
+        body=text[:2000],
+        evidence={"kind": "specialist_advice", "run_id": run_id, "skill": skill, "read_only": True},
+        idempotency_key=f"comment:{run_id}",
+    )
+    emit_evidence_message(
+        room,
+        f"Especialista · {skill}",
+        text[:2000],
+        kind="specialist_advice",
+        evidence={"run_id": run_id, "skill": skill, "read_only": True, "terminated": True},
+        key=f"pc-spec-{run_id}",
+    )
+    room.save()
+    return record
+
+
+# --- Fase 2: Single Queue, Atomic Reservation, Idempotency, Recovery, Pause/Cancel/Resume ---
+
+def _resolve_roles(pc, room):
+    agent_map = pc.get("agent_map") or {}
+    implementer = None
+    reviewer = None
+    for entry in agent_map.values():
+        if entry.get("role_kind") == "verify" and reviewer is None:
+            reviewer = entry
+        elif entry.get("role_kind") != "verify" and implementer is None:
+            implementer = entry
+    if implementer is None:
+        implementer = {
+            "agent_id": "agent-implementer",
+            "profile_id": "developer",
+            "name": "Vega",
+            "role_kind": "execute",
+            "model": "gpt-6.2-sol",
+            "policy": profile_policy("developer", "execute"),
+        }
+    if reviewer is None:
+        reviewer = {
+            "agent_id": "agent-reviewer",
+            "profile_id": "review",
+            "name": "Brais",
+            "role_kind": "verify",
+            "model": "gpt-6.2-astra",
+            "policy": profile_policy("review", "verify"),
+        }
+    return implementer, reviewer
+
+
+def submit_request(room, *, title, criteria, path, request_id=None, source_channel="chat",
+                   symbol="", paperclip_client=None, hermes_client=None):
+    """Atomically reserve the single improvement slot for a repo with strict idempotency."""
+    check(room.engine() == "paperclip", "Este proyecto usa el motor DotKit. Cámbialo a Paperclip entre tareas.")
+    lock = _repo_lock(room.d["common"])
+    with lock:
+        pc = _pc(room)
+        pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+        norm_path = str(path or "").strip().replace("\\", "/")
+        check(valid_scope_path(norm_path), "Ruta fuera del alcance permitido o sensible: " + norm_path)
+        st = room.status()
+        target = st["target"]
+        base_sha = git(room.root, "rev-parse", "refs/heads/" + target)
+        # Validate file exists on base_sha before admitting work
+        safe(source(room.root, base_sha, norm_path), max_len=260000)
+
+        req_key = normalize_request_key(room, request_id, title=title, path=norm_path, base_sha=base_sha)
+        ledger = pc.setdefault("ledger", {})
+        if req_key in ledger:
+            existing = ledger[req_key]
+            active = pc.get("active_task")
+            if active and active.get("request_key") == req_key:
+                return {"duplicate": True, "queued": False, "task": active, "request_key": req_key}
+            return {"duplicate": True, "queued": existing.get("status") == "queued", "entry": existing, "request_key": req_key}
+
+        active = pc.get("active_task")
+        if active and active.get("state") not in ("closed", "cancelled", "idle"):
+            queued_item = {
+                "request_key": req_key,
+                "request_id": request_id or req_key,
+                "title": safe(title, max_len=400),
+                "criteria": [safe(c, max_len=600) for c in criteria],
+                "path": norm_path,
+                "symbol": symbol or "",
+                "source_channel": source_channel,
+                "at": int(time.time()),
+            }
+            pc.setdefault("pending_requests", []).append(queued_item)
+            ledger[req_key] = {"status": "queued", "request_key": req_key, "at": queued_item["at"]}
+            room.save()
+            room.event(
+                "Dekaz",
+                f"Ya hay una mejora activa en este repositorio ({active['issue_id']}). Dejo en espera «{queued_item['title']}» sin abrir una ejecución paralela.",
+                coordination=True,
+                engine="paperclip",
+                key=f"pc-queue-{req_key}",
+            )
+            return {"duplicate": False, "queued": True, "task": active, "queued_item": queued_item, "request_key": req_key}
+
+        if not pc.get("project_id"):
+            sync_team(room, paperclip_client=pclient, hermes_client=hclient)
+        check(not pc.get("pending_approvals"), "Aprueba primero el alta del equipo en Paperclip antes de iniciar una mejora.")
+
+        implementer, reviewer = _resolve_roles(pc, room)
+        project_id = pc["project_id"]
+
+        # Query Paperclip before creating to protect against local restarts after send
+        found = pclient.find_issue_by_key(project_id, req_key)
+        if found:
+            issue = found
+        else:
+            issue = pclient.create_issue(
+                project_id,
+                title=safe(title, max_len=400),
+                criteria=[safe(c, max_len=600) for c in criteria],
+                path=norm_path,
+                base_sha=base_sha,
+                idempotency_key=req_key,
+                assignee_id=implementer["agent_id"],
+                reviewer_id=reviewer["agent_id"],
+                metadata={
+                    "room_id": room.id,
+                    "target": target,
+                    "source_channel": source_channel,
+                    "symbol": symbol or "",
+                },
+            )
+
+        issue_id = issue.get("id") or issue.get("issue_id")
+        check(bool(issue_id), "Paperclip no devolvió un identificador de tarea válido.")
+        branch_ref = f"refs/heads/paperclip/{issue_id}"
+        task = {
+            "issue_id": issue_id,
+            "request_key": req_key,
+            "request_id": request_id or req_key,
+            "source_channel": source_channel,
+            "title": safe(title, max_len=400),
+            "criteria": [safe(c, max_len=600) for c in criteria],
+            "path": norm_path,
+            "allowed_paths": [norm_path],
+            "symbol": symbol or "",
+            "target": target,
+            "base_sha": base_sha,
+            "head_sha": base_sha,
+            "branch_ref": branch_ref,
+            "phase": "execute",
+            "state": "ready",
+            "implementer": {
+                "agent_id": implementer["agent_id"],
+                "profile_id": implementer["profile_id"],
+                "name": implementer["name"],
+                "model": implementer.get("model", "gpt-6.2-sol"),
+            },
+            "reviewer": {
+                "agent_id": reviewer["agent_id"],
+                "profile_id": reviewer["profile_id"],
+                "name": reviewer["name"],
+                "model": reviewer.get("model", "gpt-6.2-astra"),
+            },
+            "active_run": None,
+            "attempts": 0,
+            "max_attempts": 2,
+            "rejections": [],
+            "approvals": [],
+            "deliveries": [],
+            "specialists": [],
+            "last_feedback": "",
+            "created_at": int(time.time()),
+        }
+        pc["active_task"] = task
+        ledger[req_key] = {"status": "active", "issue_id": issue_id, "at": task["created_at"]}
+        room.save()
+
+        emit_evidence_message(
+            room,
+            "Dekaz",
+            f"Encargo {issue_id} abierto en Paperclip para `{norm_path}` (base `{base_sha[:10]}`). "
+            f"@{implementer['name']} preparará el cambio y @{reviewer['name']} lo revisará.",
+            kind="localization",
+            evidence={
+                "issue_id": issue_id,
+                "file": norm_path,
+                "symbol": symbol or "(archivo completo)",
+                "revision": base_sha,
+                "source_channel": source_channel,
+            },
+            key=f"pc-open-{issue_id}",
+            coordination=True,
+        )
+        return {"duplicate": False, "queued": False, "task": task, "request_key": req_key}
+
+
+def _extract_json_object(text):
+    raw = (text or "").strip()
+    if raw.startswith("```"):
+        lines = raw.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        raw = "\n".join(lines).strip()
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("La respuesta debe ser un objeto JSON.")
+    return data
+
+
+def _process_execution_result(room, task, run_id, resp, *, pclient, test_command=None):
+    pc = _pc(room)
+    if run_id in (pc.get("revoked_runs") or []):
+        room.event(
+            "Sistema",
+            f"Resultado tardío del turno revocado `{run_id}` rechazado: no se modifica la rama `{task['branch_ref']}`.",
+            engine="paperclip",
+            key=f"pc-revoked-{run_id}",
+        )
+        return {"accepted": False, "reason": "revoked", "task": task}
+
+    finish_reason = (resp.get("finish_reason") or "stop").lower()
+    model = resp.get("model") or task["implementer"]["model"]
+    record_run_cost(room, run_id, resp.get("usage"), model=model)
+
+    text = (resp.get("text") or "").strip()
+    if finish_reason in ("length", "max_tokens") or not text:
+        reason = "Respuesta truncada por límite de salida." if finish_reason in ("length", "max_tokens") else "Respuesta vacía del modelo."
+        task["active_run"] = None
+        task["last_error"] = reason
+        task["compact_retry"] = True
+        if task["attempts"] >= task["max_attempts"]:
+            task["state"] = "blocked"
+            room.save()
+            room.event("Dekaz", f"{reason} Se alcanzó el límite de reintentos del turno `{run_id}`.", coordination=True, engine="paperclip")
+            return {"accepted": False, "reason": "max_attempts", "error": reason, "task": task}
+        task["state"] = "retry_pending"
+        room.save()
+        room.event("Dekaz", f"{reason} El turno `{run_id}` terminó sin entrega vacía; listo para reintento compacto.", coordination=True, engine="paperclip")
+        return {"accepted": False, "reason": "retry_pending", "error": reason, "task": task}
+
+    try:
+        payload = _extract_json_object(text)
+    except Exception as exc:
+        task["active_run"] = None
+        task["last_error"] = f"Formato JSON no válido: {exc}"
+        task["compact_retry"] = True
+        task["state"] = "retry_pending" if task["attempts"] < task["max_attempts"] else "blocked"
+        room.save()
+        return {"accepted": False, "reason": "invalid_json", "error": task["last_error"], "task": task}
+
+    # Check base_sha / target path enforcement strictly BEFORE writing to Git
+    if payload.get("base_sha") and payload["base_sha"] != task["head_sha"]:
+        task["active_run"] = None
+        task["last_error"] = f"El parche apunta a una versión anterior ({payload['base_sha'][:10]} != {task['head_sha'][:10]})."
+        task["state"] = "blocked"
+        room.save()
+        room.event("Sistema", f"Parche rechazado antes de escribir: {task['last_error']}", engine="paperclip", key=f"pc-rej-base-{run_id}")
+        return {"accepted": False, "reason": "stale_base", "error": task["last_error"], "task": task}
+
+    target_path = payload.get("path") or task["path"]
+    policy = profile_policy(task["implementer"]["profile_id"], "execute", allowed_paths=task["allowed_paths"])
+    try:
+        applied = execute_patch_locally(
+            room.root,
+            task["base_sha"],
+            target_path,
+            payload,
+            task["allowed_paths"],
+            policy,
+            branch_ref=task["branch_ref"],
+            expected_head=task["head_sha"],
+            test_command=test_command,
+            commit_message=f"paperclip {task['issue_id']} {run_id}",
+        )
+    except (HermesError, ValueError) as exc:
+        task["active_run"] = None
+        task["last_error"] = str(exc)
+        task["state"] = "blocked"
+        room.save()
+        room.event("Sistema", f"Parche rechazado antes de escribir: {exc}", engine="paperclip", key=f"pc-rej-patch-{run_id}")
+        return {"accepted": False, "reason": "patch_rejected", "error": str(exc), "task": task}
+
+    new_sha = applied["sha"]
+    parent_sha = task["head_sha"]
+    test_info = applied.get("tests") or {"ok": True, "summary": applied.get("summary", "Validación estática correcta")}
+    diff_event = f"pc-diff-{run_id}"
+    task["head_sha"] = new_sha
+    task["phase"] = "verify"
+    task["state"] = "ready"
+    task["active_run"] = None
+    task["compact_retry"] = False
+    task["attempts"] = 0
+    task["last_error"] = ""
+    delivery = {
+        "run_id": run_id,
+        "sha": new_sha,
+        "parent_sha": parent_sha,
+        "path": applied["path"],
+        "diff": applied["diff"],
+        "static_check": applied.get("summary", "Validación estática correcta"),
+        "tests": test_info,
+        "summary": payload.get("text") or "Cambio aplicado en rama aislada.",
+        "at": int(time.time()),
+    }
+    task.setdefault("deliveries", []).append(delivery)
+    room.save()
+
+    pclient.update_issue(
+        task["issue_id"],
+        {"phase": "verify", "head_sha": new_sha, "branch_ref": task["branch_ref"], "state": "in_review"},
+        idempotency_key=f"upd:{run_id}",
+    )
+    pclient.post_comment(
+        task["issue_id"],
+        author=task["implementer"]["name"],
+        body=delivery["summary"],
+        evidence={
+            "kind": "fix",
+            "branch": task["branch_ref"],
+            "sha": new_sha,
+            "diff_event": diff_event,
+            "test_ref": test_info.get("summary", ""),
+        },
+        idempotency_key=f"cmt:{run_id}",
+    )
+    emit_evidence_message(
+        room,
+        task["implementer"]["name"],
+        f"{delivery['summary']}\nRama `{task['branch_ref'][11:]}` · `{new_sha[:10]}` · {test_info.get('summary', '')}",
+        kind="fix",
+        evidence={
+            "issue_id": task["issue_id"],
+            "branch": task["branch_ref"],
+            "sha": new_sha,
+            "diff_event": diff_event,
+            "test_ref": test_info.get("summary", ""),
+        },
+        key=diff_event,
+        revision=new_sha,
+        diff_card=True,
+        branch=task["branch_ref"][11:],
+        path=applied["path"],
+    )
+    return {"accepted": True, "delivery": delivery, "task": task}
+
+
+def _process_review_result(room, task, run_id, resp, *, pclient):
+    pc = _pc(room)
+    if run_id in (pc.get("revoked_runs") or []):
+        room.event(
+            "Sistema",
+            f"Dictamen tardío del turno revocado `{run_id}` rechazado.",
+            engine="paperclip",
+            key=f"pc-revoked-{run_id}",
+        )
+        return {"accepted": False, "reason": "revoked", "task": task}
+
+    model = resp.get("model") or task["reviewer"]["model"]
+    record_run_cost(room, run_id, resp.get("usage"), model=model)
+    text = (resp.get("text") or "").strip()
+    try:
+        verdict = _extract_json_object(text)
+    except Exception as exc:
+        task["active_run"] = None
+        task["last_error"] = f"Dictamen JSON no válido: {exc}"
+        task["state"] = "retry_pending" if task["attempts"] < task["max_attempts"] else "blocked"
+        room.save()
+        return {"accepted": False, "reason": "invalid_json", "error": task["last_error"], "task": task}
+
+    # Reviewer MUST be strictly read-only: reject any attempt to sneak code writes into a review
+    if any(k in verdict for k in ("edits", "content", "files")):
+        policy = profile_policy(task["reviewer"]["profile_id"], "verify")
+        try:
+            assert_profile_permissions(policy, "propose_patch", task["path"])
+        except HermesError as exc:
+            task["active_run"] = None
+            task["last_error"] = str(exc)
+            task["state"] = "blocked"
+            room.save()
+            return {"accepted": False, "reason": "permission", "error": str(exc), "task": task}
+
+    try:
+        check(verdict.get("sha") == task["head_sha"],
+              f"El dictamen apunta a otra versión ({str(verdict.get('sha', ''))[:10]} != {task['head_sha'][:10]}).")
+        checked = validate_review(
+            room.root,
+            task["base_sha"],
+            task["head_sha"],
+            task["reviewer"]["agent_id"],
+            [task["implementer"]["agent_id"]],
+            verdict.get("decision"),
+            task["allowed_paths"],
+        )
+        checked["text"] = safe(str(verdict.get("text") or "Dictamen registrado."), max_len=3000)
+    except ValueError as exc:
+        task["active_run"] = None
+        task["last_error"] = str(exc)
+        task["state"] = "blocked"
+        room.save()
+        room.event("Sistema", f"Dictamen descartado: {exc}", engine="paperclip", key=f"pc-badrev-{run_id}")
+        return {"accepted": False, "reason": "invalid_review", "error": str(exc), "task": task}
+
+    task["active_run"] = None
+    task["attempts"] = 0
+    latest_delivery = (task.get("deliveries") or [{}])[-1]
+    test_summary = (latest_delivery.get("tests") or {}).get("summary", "Validación estática correcta")
+
+    if checked["decision"] == "approve":
+        approval = {
+            "run_id": run_id,
+            "sha": checked["sha"],
+            "reviewer_id": task["reviewer"]["agent_id"],
+            "reviewer_name": task["reviewer"]["name"],
+            "decision": "approve",
+            "text": checked["text"],
+            "test_results": test_summary,
+            "at": int(time.time()),
+        }
+        task.setdefault("approvals", []).append(approval)
+        task["approved_sha"] = checked["sha"]
+        task["phase"] = "close"
+        task["state"] = "approved"
+        room.save()
+        pclient.update_issue(
+            task["issue_id"],
+            {"phase": "close", "state": "approved", "approved_sha": checked["sha"]},
+            idempotency_key=f"upd:{run_id}",
+        )
+        pclient.post_comment(
+            task["issue_id"],
+            author=task["reviewer"]["name"],
+            body=checked["text"],
+            evidence={
+                "kind": "approval",
+                "decision": "approve",
+                "sha": checked["sha"],
+                "reviewer": task["reviewer"]["name"],
+                "test_results": test_summary,
+            },
+            idempotency_key=f"cmt:{run_id}",
+        )
+        emit_evidence_message(
+            room,
+            task["reviewer"]["name"],
+            f"Aprobado `{checked['sha'][:10]}`: {checked['text']} ({test_summary})",
+            kind="approval",
+            evidence={
+                "issue_id": task["issue_id"],
+                "decision": "approve",
+                "sha": checked["sha"],
+                "reviewer": task["reviewer"]["name"],
+                "test_results": test_summary,
+            },
+            key=f"pc-appr-{run_id}",
+            revision=checked["sha"],
+            verified_decision=True,
+        )
+        return {"accepted": True, "decision": "approve", "approval": approval, "task": task}
+
+    # Rejection: preserve same reviewer & frozen criteria; stop cleanly on 2nd rejection
+    rejection = {
+        "cycle": len(task.get("rejections") or []) + 1,
+        "run_id": run_id,
+        "sha": checked["sha"],
+        "reviewer_id": task["reviewer"]["agent_id"],
+        "reviewer_name": task["reviewer"]["name"],
+        "criterion": verdict.get("criterion") or (task["criteria"][0] if task["criteria"] else "criterio principal"),
+        "text": checked["text"],
+        "at": int(time.time()),
+    }
+    task.setdefault("rejections", []).append(rejection)
+    task["last_feedback"] = checked["text"]
+    pclient.post_comment(
+        task["issue_id"],
+        author=task["reviewer"]["name"],
+        body=checked["text"],
+        evidence={"kind": "objection", "sha": checked["sha"], "criterion": rejection["criterion"]},
+        idempotency_key=f"cmt:{run_id}",
+    )
+    emit_evidence_message(
+        room,
+        task["reviewer"]["name"],
+        f"Objeción en `{checked['sha'][:10]}` ({rejection['criterion']}): {checked['text']}",
+        kind="objection",
+        evidence={
+            "issue_id": task["issue_id"],
+            "sha": checked["sha"],
+            "criterion": rejection["criterion"],
+            "cycle": rejection["cycle"],
+        },
+        key=f"pc-obj-{run_id}",
+        revision=checked["sha"],
+    )
+
+    if len(task["rejections"]) >= 2:
+        task["state"] = "review_stop"
+        task["phase"] = "verify"
+        motives = [f"Rechazo {r['cycle']} ({r['sha'][:10]}): {r['text']}" for r in task["rejections"]]
+        task["review_stop_reason"] = "Dos rechazos independientes. Requiere decisión humana o cancelación.\n" + "\n".join(motives)
+        room.save()
+        pclient.update_issue(
+            task["issue_id"],
+            {"state": "review_stop", "reason": task["review_stop_reason"]},
+            idempotency_key=f"stop:{run_id}",
+        )
+        room.event(
+            "Dekaz",
+            task["review_stop_reason"],
+            coordination=True,
+            engine="paperclip",
+            key=f"pc-2rej-{task['issue_id']}",
+        )
+        return {"accepted": True, "decision": "reject", "stopped": True, "task": task}
+
+    # First rejection -> back to execute keeping same reviewer & frozen criteria
+    task["phase"] = "execute"
+    task["state"] = "ready"
+    room.save()
+    pclient.update_issue(
+        task["issue_id"],
+        {"phase": "execute", "state": "changes_requested", "feedback": checked["text"]},
+        idempotency_key=f"chg:{run_id}",
+    )
+    return {"accepted": True, "decision": "reject", "stopped": False, "task": task}
+
+
+def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_command=None):
+    """Execute one phase turn (execute or verify) through Paperclip + Hermes with disconnect safety."""
+    lock = _repo_lock(room.d["common"])
+    with lock:
+        pc = _pc(room)
+        task = pc.get("active_task")
+        check(task and task.get("state") not in ("closed", "cancelled", "idle"), "No hay una mejora activa.")
+        check(task.get("state") not in ("uncertain", "paused", "review_stop", "blocked"),
+              f"La tarea está detenida ({task.get('state')}). Reconcilia o reanuda antes de lanzar otro turno.")
+        check(not task.get("active_run"), "Ya hay un turno activo en curso.")
+        check(task["phase"] in ("execute", "verify"), f"La fase actual ({task['phase']}) no requiere turno de agente.")
+
+        pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+        phase = task["phase"]
+        actor = task["implementer"] if phase == "execute" else task["reviewer"]
+        policy = profile_policy(actor["profile_id"], phase, allowed_paths=task["allowed_paths"])
+        run_id = f"run-{task['issue_id']}-{phase}-{uid()[:8]}"
+        idem_key = f"turn:{task['issue_id']}:{phase}:{task['head_sha']}:{task['attempts'] + 1}"
+
+        task["attempts"] = int(task.get("attempts") or 0) + 1
+        task["active_run"] = {
+            "run_id": run_id,
+            "phase": phase,
+            "actor_id": actor["agent_id"],
+            "actor_name": actor["name"],
+            "sha": task["head_sha"],
+            "idempotency_key": idem_key,
+            "state": "running",
+            "started_at": int(time.time()),
+        }
+        task["state"] = "running"
+        room.save()
+
+        # Build bounded prompt for Hermes
+        file_content = source(room.root, task["head_sha"], task["path"])
+        prompt_payload = {
+            "issue_id": task["issue_id"],
+            "phase": phase,
+            "title": task["title"],
+            "criteria": task["criteria"],
+            "path": task["path"],
+            "base_sha": task["head_sha"],
+            "content": file_content,
+            "compact_retry": bool(task.get("compact_retry")),
+        }
+        if task.get("last_feedback"):
+            prompt_payload["last_feedback"] = task["last_feedback"]
+        if phase == "verify" and task.get("deliveries"):
+            prompt_payload["diff"] = task["deliveries"][-1]["diff"]
+            prompt_payload["tests"] = task["deliveries"][-1]["tests"]
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    f"Eres {actor['name']} en fase {phase} de Paperclip. "
+                    + ("Devuelve solo JSON con text, path, base_sha y edits o content."
+                       if phase == "execute"
+                       else "Solo lectura. Devuelve solo JSON con decision (approve|reject), sha, criterion y text.")
+                ),
+            },
+            {"role": "user", "content": json.dumps(prompt_payload, ensure_ascii=False)},
+        ]
+
+        try:
+            pclient.claim_issue(task["issue_id"], actor["agent_id"], run_id, phase)
+            pclient.start_run(
+                task["issue_id"],
+                agent_id=actor["agent_id"],
+                run_id=run_id,
+                phase=phase,
+                idempotency_key=idem_key,
+                payload={"path": task["path"], "base_sha": task["head_sha"]},
+            )
+            resp = hclient.start_run(
+                run_id,
+                actor["model"],
+                messages,
+                policy,
+                max_tokens=1500,
+                idempotency_key=idem_key,
+                metadata={"issue_id": task["issue_id"], "phase": phase},
+            )
+        except (HermesError, PaperclipError) as exc:
+            if exc.kind in ("interrupted", "timeout", "uncertain", "connection"):
+                task["state"] = "uncertain"
+                if task.get("active_run"):
+                    task["active_run"]["state"] = "uncertain"
+                task["last_error"] = str(exc)
+                room.save()
+                room.event(
+                    "Sistema",
+                    f"Conexión interrumpida tras enviar el turno `{run_id}`. No se repite el trabajo; usa reconciliar para comprobar si terminó.",
+                    engine="paperclip",
+                    key=f"pc-unc-{run_id}",
+                )
+                return {"uncertain": True, "run_id": run_id, "error": str(exc), "task": task}
+            task["active_run"] = None
+            task["state"] = "blocked"
+            task["last_error"] = str(exc)
+            room.save()
+            raise
+
+        # If Hermes returned an async in-progress run, keep running state until reconcile/poll fetches it
+        if resp.get("state") in ("queued", "running"):
+            room.save()
+            return {"running": True, "run_id": run_id, "task": task}
+
+        return ingest_run_result(room, run_id, resp, paperclip_client=pclient, test_command=test_command)
+
+
+def ingest_run_result(room, run_id, resp, *, paperclip_client=None, test_command=None):
+    """Ingest a run result (sync, polled, or late callback), rejecting revoked runs."""
+    lock = _repo_lock(room.d["common"])
+    with lock:
+        pc = _pc(room)
+        if run_id in (pc.get("revoked_runs") or []):
+            room.event(
+                "Sistema",
+                f"Se rechazó un resultado tardío del turno revocado `{run_id}`. La rama Git no se ha tocado.",
+                engine="paperclip",
+                key=f"pc-late-rev-{run_id}",
+            )
+            return {"accepted": False, "reason": "revoked"}
+
+        task = pc.get("active_task")
+        check(task is not None, "No hay una mejora activa para recibir el resultado.")
+        active_run = task.get("active_run") or {}
+        if active_run and active_run.get("run_id") != run_id:
+            return {"accepted": False, "reason": "stale_run"}
+
+        pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+        phase = active_run.get("phase") or task["phase"]
+        if phase == "execute":
+            return _process_execution_result(room, task, run_id, resp, pclient=pclient, test_command=test_command)
+        return _process_review_result(room, task, run_id, resp, pclient=pclient)
+
+
+def reconcile(room, *, paperclip_client=None, hermes_client=None, test_command=None):
+    """Recover after disconnect or restart by querying Hermes/Paperclip before ever repeating work."""
+    lock = _repo_lock(room.d["common"])
+    with lock:
+        pc = _pc(room)
+        task = pc.get("active_task")
+        if not task:
+            return {"status": "idle"}
+        active_run = task.get("active_run")
+        if not active_run:
+            return {"status": task.get("state", "idle"), "task": task}
+
+        run_id = active_run["run_id"]
+        if run_id in (pc.get("revoked_runs") or []):
+            task["active_run"] = None
+            room.save()
+            return {"status": "revoked", "run_id": run_id, "task": task}
+
+        pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+        remote = None
+        try:
+            remote = hclient.get_run(run_id)
+        except HermesError as exc:
+            if exc.kind == "not_found":
+                # Not admitted in Hermes; check Paperclip as well
+                try:
+                    remote = pclient.get_run(run_id)
+                except PaperclipError as pexc:
+                    if pexc.kind == "not_found":
+                        task["active_run"] = None
+                        task["state"] = "ready"
+                        task["attempts"] = max(0, int(task.get("attempts") or 1) - 1)
+                        room.save()
+                        room.event(
+                            "Sistema",
+                            f"Confirmado que el turno `{run_id}` no llegó a ejecutarse. Puedes continuar sin duplicados.",
+                            engine="paperclip",
+                            key=f"pc-notadmit-{run_id}",
+                        )
+                        return {"status": "not_admitted", "run_id": run_id, "task": task}
+                    raise
+            else:
+                return {"status": "uncertain", "error": str(exc), "run_id": run_id, "task": task}
+
+        rstate = (remote.get("state") or "").lower()
+        if rstate in ("running", "queued"):
+            return {"status": "running", "run_id": run_id, "task": task}
+        if rstate == "cancelled":
+            pc.setdefault("revoked_runs", []).append(run_id)
+            task["active_run"] = None
+            task["state"] = "paused"
+            room.save()
+            return {"status": "cancelled", "run_id": run_id, "task": task}
+        if rstate in ("completed", "done", "succeeded"):
+            room.event(
+                "Sistema",
+                f"Recuperado el resultado exacto del turno `{run_id}` tras el corte, sin repetir trabajo.",
+                engine="paperclip",
+                key=f"pc-recov-{run_id}",
+            )
+            return ingest_run_result(room, run_id, remote, paperclip_client=pclient, test_command=test_command)
+
+        # Failed remotely
+        record_run_cost(room, run_id, remote.get("usage"), model=remote.get("model") or "")
+        task["active_run"] = None
+        task["last_error"] = remote.get("error") or "El turno terminó con error remoto."
+        task["state"] = "retry_pending" if task["attempts"] < task["max_attempts"] else "blocked"
+        room.save()
+        return {"status": "failed", "error": task["last_error"], "task": task}
+
+
+def pause_task(room, *, reason="Pausado por el operador", paperclip_client=None, hermes_client=None):
+    """Stop new turns, cancel active remote run, revoke its run_id so late results never touch Git."""
+    lock = _repo_lock(room.d["common"])
+    with lock:
+        pc = _pc(room)
+        task = pc.get("active_task")
+        check(task and task.get("state") not in ("closed", "cancelled"), "No hay una mejora activa para pausar.")
+        pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+        revoked = None
+        active_run = task.get("active_run")
+        if active_run:
+            run_id = active_run["run_id"]
+            revoked = run_id
+            if run_id not in pc.setdefault("revoked_runs", []):
+                pc["revoked_runs"].append(run_id)
+            for fn in (lambda: hclient.cancel_run(run_id, reason=reason), lambda: pclient.cancel_run(run_id, reason=reason)):
+                try:
+                    fn()
+                except (HermesError, PaperclipError):
+                    pass
+            task["active_run"] = None
+        task["state"] = "paused"
+        task["pause_reason"] = reason
+        room.save()
+        try:
+            pclient.update_issue(task["issue_id"], {"state": "paused", "reason": reason})
+        except PaperclipError:
+            pass
+        room.event("Sistema", f"Mejora `{task['issue_id']}` pausada. {reason}", engine="paperclip")
+        return {"paused": True, "revoked_run": revoked, "task": task}
+
+
+def cancel_task(room, *, reason="Cancelada por el operador", paperclip_client=None, hermes_client=None):
+    """Cancel task safely: revoke active run, preserve branch/history/verdicts, free queue."""
+    lock = _repo_lock(room.d["common"])
+    with lock:
+        pc = _pc(room)
+        task = pc.get("active_task")
+        check(task is not None, "No hay una mejora activa para cancelar.")
+        if task.get("active_run") or task.get("state") not in ("paused", "review_stop", "blocked", "approved", "ready"):
+            pause_task(room, reason=reason, paperclip_client=paperclip_client, hermes_client=hermes_client)
+        pclient, _ = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+        task["state"] = "cancelled"
+        task["cancel_reason"] = reason
+        task["closed_at"] = int(time.time())
+        try:
+            pclient.update_issue(task["issue_id"], {"state": "cancelled", "reason": reason})
+        except PaperclipError:
+            pass
+        pc.setdefault("history", []).append(dict(task))
+        pc["active_task"] = None
+        room.save()
+        room.event(
+            "Sistema",
+            f"Mejora `{task['issue_id']}` cancelada. Se conservan la rama `{task['branch_ref']}`, el historial y los dictámenes.",
+            engine="paperclip",
+        )
+        return {"cancelled": True, "archived": task}
+
+
+def resume_task(room, *, paperclip_client=None):
+    """Verify stop, reload state from Paperclip + Git, and resume from the last pending step."""
+    lock = _repo_lock(room.d["common"])
+    with lock:
+        pc = _pc(room)
+        task = pc.get("active_task")
+        check(task and task.get("state") in ("paused", "blocked", "retry_pending"),
+              "No hay una mejora pausada para reanudar.")
+        check(not task.get("active_run"), "Confirma primero la parada del turno en curso.")
+        pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+        remote = pclient.get_issue(task["issue_id"])
+        if remote.get("head_sha"):
+            task["head_sha"] = remote["head_sha"]
+        if remote.get("phase") in ("execute", "verify", "close"):
+            task["phase"] = remote["phase"]
+        task["state"] = "ready"
+        task.pop("pause_reason", None)
+        room.save()
+        room.event("Sistema", f"Mejora `{task['issue_id']}` reanudada en fase `{task['phase']}` (`{task['head_sha'][:10]}`).", engine="paperclip")
+        return {"resumed": True, "task": task}
+
+
+def rebuild_cache(room, *, paperclip_client=None):
+    """Rebuild local Paperclip room cache from Paperclip API + Git branches."""
+    pc = _pc(room)
+    pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+    check(bool(pc.get("project_id")), "Falta project_id de Paperclip en la sala.")
+    listing = pclient.list_issues(pc["project_id"])
+    issues = listing.get("issues") or listing.get("items") or []
+    active_found = None
+    history = []
+    for item in issues:
+        st = (item.get("state") or "").lower()
+        branch_ref = item.get("branch_ref") or f"refs/heads/paperclip/{item.get('id')}"
+        head_sha = item.get("head_sha") or item.get("base_sha") or ""
+        try:
+            git_head = git(room.root, "rev-parse", "--verify", branch_ref)
+            if git_head:
+                head_sha = git_head
+        except Exception:
+            pass
+        rebuilt = {
+            "issue_id": item.get("id"),
+            "request_key": item.get("idempotency_key", ""),
+            "title": item.get("title", ""),
+            "criteria": list(item.get("criteria") or []),
+            "path": item.get("path", ""),
+            "allowed_paths": [item.get("path", "")] if item.get("path") else [],
+            "target": (item.get("metadata") or {}).get("target") or room.status()["target"],
+            "base_sha": item.get("base_sha", ""),
+            "head_sha": head_sha,
+            "branch_ref": branch_ref,
+            "phase": item.get("phase", "execute"),
+            "state": st or "ready",
+            "approved_sha": item.get("approved_sha", ""),
+            "active_run": None,
+            "attempts": 0,
+            "max_attempts": 2,
+            "rejections": list(item.get("rejections") or []),
+            "approvals": list(item.get("approvals") or []),
+            "deliveries": list(item.get("deliveries") or []),
+        }
+        if st in ("closed", "cancelled"):
+            history.append(rebuilt)
+        else:
+            active_found = rebuilt
+    pc["active_task"] = active_found
+    pc["history"] = history
+    room.save()
+    return {"rebuilt": True, "active_task": active_found, "history_count": len(history)}
+
+
+# --- Fase 4: Experimental External Pairing ---
+
+def configure_external_pairing(room, *, public_paperclip_url, channel="chatgpt-dot", paperclip_client=None):
+    """Configure optional external Dot pairing over HTTPS Paperclip while keeping Hermes & DB private."""
+    pc = _pc(room)
+    parsed = urlparse((public_paperclip_url or "").strip())
+    check(parsed.scheme == "https" and bool(parsed.hostname),
+          "El enlace externo exige HTTPS público hacia Paperclip.")
+    # Ensure Hermes remains strictly private
+    validate_private_hermes_url(pc.get("hermes_url") or "http://127.0.0.1:8642")
+    pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+    handshake = pclient.test_pairing_event(channel=channel, room_id=room.id)
+    check(bool(handshake.get("ok")), "El evento de prueba de enlace externo no confirmó recepción.")
+    pc["pairing"] = {
+        "enabled": True,
+        "experimental": True,
+        "channel": channel,
+        "public_url": public_paperclip_url.strip().rstrip("/"),
+        "hermes_private": True,
+        "db_private": True,
+        "single_input_channel": True,
+        "verified_at": int(time.time()),
+    }
+    room.save()
+    room.event(
+        "Sistema",
+        f"Enlace experimental `{channel}` verificado por HTTPS sobre Paperclip (Hermes y base de datos siguen privados).",
+        engine="paperclip",
+    )
+    return pc["pairing"]
+
+
+# --- Fase 5: Verified Integration, GitHub PR Gate Separation & Squash Recheck ---
+
+def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
+                       github_pr_checks_pending=False, perform_local_ff=True):
+    """Integrate approved SHA or verify post-merge/squash state; reopen review on squash divergence."""
+    lock = _repo_lock(room.d["common"])
+    with lock:
+        pc = _pc(room)
+        task = pc.get("active_task")
+        check(task is not None, "No hay una mejora activa para integrar.")
+        check(task.get("approved_sha") == sha and task.get("head_sha") == sha,
+              "Solo la aprobación de la última versión entregada habilita la integración.")
+
+        if github_pr_checks_pending:
+            task["state"] = "awaiting_pr_checks"
+            room.save()
+            room.event(
+                "Dekaz",
+                f"Versión `{sha[:10]}` aprobada técnicamente, pero la integración espera las comprobaciones del PR en GitHub.",
+                coordination=True,
+                engine="paperclip",
+            )
+            return {"integrated": False, "state": "awaiting_pr_checks", "sha": sha}
+
+        pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+        target = task["target"]
+        target_ref = "refs/heads/" + target
+        current_head = git(room.root, "rev-parse", target_ref)
+
+        # If target is still at base_sha and local fast-forward is requested, apply clean ff-only merge
+        if perform_local_ff and current_head == task["base_sha"]:
+            check(git(room.root, "symbolic-ref", "HEAD") == target_ref, "Selecciona primero la rama de destino.")
+            check(not git(room.root, "status", "--porcelain"), "Hay cambios locales sin guardar antes de integrar.")
+            git(room.root, "merge", "--ff-only", "--no-edit", sha)
+
+        verification = verify_integration(
+            room.root,
+            target,
+            sha,
+            base_sha=task["base_sha"],
+            allow_squash_recheck=True,
+            test_command=test_command,
+        )
+
+        if not verification["ok"]:
+            # Squash diverged or post-squash tests failed -> reopen review automatically!
+            task["phase"] = "verify"
+            task["state"] = "reopened"
+            task["approved_sha"] = ""
+            task["last_feedback"] = verification["reason"]
+            room.save()
+            pclient.update_issue(
+                task["issue_id"],
+                {"phase": "verify", "state": "reopened", "reason": verification["reason"]},
+                idempotency_key=f"reopen:{sha}",
+            )
+            emit_evidence_message(
+                room,
+                "Dekaz",
+                f"Se reabre la revisión porque el contenido integrado en `{target}` no coincide o fallaron las pruebas: {verification['reason']}",
+                kind="integration_reopen",
+                evidence={
+                    "issue_id": task["issue_id"],
+                    "target": target,
+                    "approved_sha": sha,
+                    "verified_sha": verification.get("target_sha", ""),
+                    "mode": verification.get("mode", "diverged"),
+                },
+                key=f"pc-reopen-{sha}",
+                coordination=True,
+            )
+            return {"integrated": False, "reopened": True, "verification": verification, "task": task}
+
+        verified_sha = verification["target_sha"]
+        task["state"] = "closed"
+        task["integrated_sha"] = verified_sha
+        task["integration_mode"] = verification["mode"]
+        task["closed_at"] = int(time.time())
+        pclient.update_issue(
+            task["issue_id"],
+            {"state": "closed", "integrated_sha": verified_sha, "integration_mode": verification["mode"]},
+            idempotency_key=f"close:{verified_sha}",
+        )
+        pc.setdefault("history", []).append(dict(task))
+        pc["active_task"] = None
+        room.save()
+
+        emit_evidence_message(
+            room,
+            "Dekaz",
+            f"Integración verificada en `{target}` · `{verified_sha[:10]}` (modo `{verification['mode']}`).",
+            kind="integration",
+            evidence={
+                "issue_id": task["issue_id"],
+                "target": target,
+                "approved_sha": sha,
+                "verified_sha": verified_sha,
+                "mode": verification["mode"],
+            },
+            key=f"pc-int-{verified_sha}",
+            revision=verified_sha,
+            coordination=True,
+        )
+        return {"integrated": True, "verification": verification, "closed_task": task}
+
+
+# --- Fase 3 & 4: Separated Status View (Available vs Participants vs Active Execution) ---
+
+def status_view(room):
+    pc = _pc(room)
+    task = pc.get("active_task")
+    available_profiles = list((pc.get("agent_map") or {}).values())
+    participants = []
+    if task:
+        participants.append({"role": "execute", **task["implementer"]})
+        participants.append({"role": "verify", **task["reviewer"]})
+        for sp in task.get("specialists") or []:
+            participants.append({"role": "specialist", "name": sp["skill"], "state": sp["state"], "read_only": True})
+    active_execution = None
+    if task:
+        active_run = task.get("active_run")
+        active_execution = {
+            "issue_id": task["issue_id"],
+            "title": task["title"],
+            "path": task["path"],
+            "phase": task["phase"],
+            "state": task["state"],
+            "owner": task["implementer"]["name"] if task["phase"] == "execute" else task["reviewer"]["name"],
+            "head_sha": task["head_sha"],
+            "approved_sha": task.get("approved_sha", ""),
+            "branch_ref": task["branch_ref"],
+            "run_id": active_run["run_id"] if active_run else "",
+            "run_state": active_run["state"] if active_run else "",
+            "rejections": len(task.get("rejections") or []),
+            "can_integrate": bool(task.get("approved_sha") and task["approved_sha"] == task["head_sha"] and task["state"] == "approved"),
+        }
+    accounted = pc.get("accounted_runs") or {}
+    spend = {
+        "usd": round(sum(float(x.get("usd", 0.0)) for x in accounted.values()), 6),
+        "tokens": sum(int(x.get("tokens", 0)) for x in accounted.values()),
+        "runs": len(accounted),
+        "partial_coverage": bool(pc.get("partial_cost_coverage")),
+        "internal_cap_disabled": True,
+    }
+    ok_switch, switch_reason = room.engine_idle_check()
+    return {
+        "engine": room.engine(),
+        "can_switch_engine": ok_switch,
+        "switch_block_reason": switch_reason,
+        "base_url": pc.get("base_url", "http://127.0.0.1:3100"),
+        "hermes_url": pc.get("hermes_url", "http://127.0.0.1:8642"),
+        "project_id": pc.get("project_id", ""),
+        "team_synced": bool(pc.get("team_synced")),
+        "pending_approvals": list(pc.get("pending_approvals") or []),
+        "available_profiles": available_profiles,
+        "task_participants": participants,
+        "active_execution": active_execution,
+        "pending_requests": list(pc.get("pending_requests") or []),
+        "history_count": len(pc.get("history") or []),
+        "spend": spend,
+        "pairing": pc.get("pairing"),
+        "last_health": pc.get("last_health"),
+    }

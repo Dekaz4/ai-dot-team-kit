@@ -20,7 +20,9 @@ from .gitops import list_tracked_files, source, git
 from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
 from .store import AGENT_TEMPLATES, StoreDB, check, safe
-from . import automation, dot_link, github, personal_dot, teams
+from . import automation, backup, dot_link, github, paperclip_engine, personal_dot, teams
+from .hermes import HermesClient, HermesError
+from .paperclip import PaperclipClient, PaperclipError
 
 
 def _find_app_browser():
@@ -238,19 +240,27 @@ class ChatBackend:
         if cached and cached[0] == d.get("stamp") and now - cached[1] < 4.0:
             task_badge = cached[2]
         else:
-            try:
-                st = room.status()
-                if st.get("task"):
-                    task_badge = f"{st['task']['id']} · {st['task']['phase']}"
-                elif st.get("paused"):
-                    task_badge = "En pausa"
-            except Exception:
-                task_badge = "Revisar Git"
+            if room.engine() == "paperclip":
+                pc_active = (d.get("paperclip") or {}).get("active_task")
+                if pc_active and pc_active.get("state") not in ("closed", "cancelled"):
+                    task_badge = f"PC {pc_active['issue_id']} · {pc_active['phase']}"
+                else:
+                    task_badge = "Paperclip"
+            else:
+                try:
+                    st = room.status()
+                    if st.get("task"):
+                        task_badge = f"{st['task']['id']} · {st['task']['phase']}"
+                    elif st.get("paused"):
+                        task_badge = "En pausa"
+                except Exception:
+                    task_badge = "Revisar Git"
             self._status_cache[room.id] = (d.get("stamp"), now, task_badge)
         return {
             "id": room.id,
             "name": d["name"],
             "root": room.root,
+            "engine": room.engine(),
             "blocked": d["blocked"],
             "member_count": len(members),
             "avatars": [{"name": m["name"], "avatar": m.get("avatar", "✨"), "color": m.get("color", "#8b5cf6")} for m in members[:4]],
@@ -396,6 +406,8 @@ class ChatBackend:
         info, team = automation.presentation(room, kit_status, state_full)
         return {
             "automation": info,
+            "engine": room.engine(),
+            "paperclip": paperclip_engine.status_view(room),
             "personal_dot_enabled": room.id in self.dot_channels,
             "team": team,
             "agent_setup": d.get("agent_setup"),
@@ -668,6 +680,27 @@ def make_handler(backend, html_renderer):
                             custom_url = custom_url or saved_url
                         elif prov == "free":
                             saved_env = backend.db.build_provider_env({"provider": "free", "alias": "DEFAULT"})
+                    if prov == "paperclip":
+                        t0 = time.monotonic()
+                        try:
+                            info = PaperclipClient(custom_url or "http://127.0.0.1:3100", typed_key, timeout=6.0).health()
+                            ms = int((time.monotonic() - t0) * 1000)
+                            return self._json({"ok": True, "ms": ms, "provider": "paperclip", "model": "paperclip",
+                                               "reply": f"Paperclip operativo ({info.get('status', 'ok')})"})
+                        except PaperclipError as exc:
+                            return self._json({"ok": False, "error": str(exc)})
+                    if prov == "hermes":
+                        t0 = time.monotonic()
+                        try:
+                            info = HermesClient(custom_url or "http://127.0.0.1:8642", typed_key, timeout=6.0).verify(
+                                required_model=model or None
+                            )
+                            ms = int((time.monotonic() - t0) * 1000)
+                            return self._json({"ok": True, "ms": ms, "provider": "hermes",
+                                               "model": (info["models"][0] if info["models"] else "hermes"),
+                                               "reply": f"Hermes verificado ({len(info['models'])} modelos)"})
+                        except HermesError as exc:
+                            return self._json({"ok": False, "error": str(exc)})
                     return self._json(test_provider_ping(prov, typed_key, model, custom_url, saved_env))
 
                 with backend.lock:
@@ -769,6 +802,14 @@ def make_handler(backend, html_renderer):
                             backend.broadcast("room_update", {"room_id": room.id})
                         return self._json(backend.bootstrap(room.id if room else None))
 
+                    if p == "/api/backup/create":
+                        res = backup.create_backup(backend.db, output_dir=body.get("output_dir"))
+                        return self._json(res)
+
+                    if p == "/api/backup/verify":
+                        res = backup.verify_backup(body["archive_path"])
+                        return self._json(res)
+
                     if p == "/api/agents/detach":
                         room = backend.db.rooms[body["room_id"]]
                         room.detach(body["mid"])
@@ -868,6 +909,75 @@ def make_handler(backend, html_renderer):
                         discard(room)
                     elif p == "/api/work/replay":
                         room.replay()
+                    elif p == "/api/engine":
+                        room.set_engine(body["engine"], body.get("config"))
+                    elif p == "/api/paperclip/health":
+                        res = paperclip_engine.check_health(room, required_model=body.get("model"))
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"health": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/sync":
+                        res = paperclip_engine.sync_team(room, write_team_md=body.get("write_team_md") is True)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"sync": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/approve-onboarding":
+                        res = paperclip_engine.approve_pending_onboarding(room)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"approved": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/submit":
+                        res = paperclip_engine.submit_request(
+                            room,
+                            title=body["title"],
+                            criteria=body.get("criteria") or [body["title"]],
+                            path=body["path"],
+                            request_id=body.get("request_id"),
+                            source_channel=body.get("source_channel", "chat"),
+                            symbol=body.get("symbol", ""),
+                        )
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/step":
+                        res = paperclip_engine.run_next_turn(room, test_command=body.get("test_command"))
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room),
+                                           "budget": backend.db.get_budget_summary()})
+                    elif p == "/api/paperclip/reconcile":
+                        res = paperclip_engine.reconcile(room)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/pause":
+                        res = paperclip_engine.pause_task(room, reason=body.get("reason", "Pausado desde Dot Chat"))
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/resume":
+                        res = paperclip_engine.resume_task(room)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/cancel":
+                        res = paperclip_engine.cancel_task(room, reason=body.get("reason", "Cancelada desde Dot Chat"))
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/integrate":
+                        res = paperclip_engine.integrate_delivery(
+                            room,
+                            body["sha"],
+                            test_command=body.get("test_command"),
+                            github_pr_checks_pending=body.get("github_pr_checks_pending") is True,
+                            perform_local_ff=body.get("perform_local_ff", True),
+                        )
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/rebuild":
+                        res = paperclip_engine.rebuild_cache(room)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/pairing":
+                        res = paperclip_engine.configure_external_pairing(
+                            room,
+                            public_paperclip_url=body["public_url"],
+                            channel=body.get("channel", "chatgpt-dot"),
+                        )
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"pairing": res, "room": backend.serialize_room(room)})
                     else:
                         return self._json({"error": "Acción desconocida"}, HTTPStatus.NOT_FOUND)
 

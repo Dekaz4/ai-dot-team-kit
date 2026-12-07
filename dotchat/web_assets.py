@@ -1562,13 +1562,22 @@ function renderRoom(scrollBottom = false) {
           </div></div>`);
         continue;
       }
-      if (e.author === "Dekaz" || e.coordination || e.specialist || e.consultation) {
+      if (e.author === "Dekaz" || e.coordination || e.specialist || e.consultation || e.evidence) {
+        const ev = e.evidence || null;
+        const evParts = ev ? [
+          ev.kind ? `evidencia: ${ev.kind}` : "",
+          ev.file ? ev.file : "",
+          ev.sha ? ev.sha.slice(0, 10) : (ev.revision ? ev.revision.slice(0, 10) : ""),
+          ev.verified_sha ? `verificado ${ev.verified_sha.slice(0, 10)}` : "",
+          ev.mode ? ev.mode : "",
+        ].filter(Boolean) : [];
+        const evBar = evParts.length ? `<div style="margin-top:6px;font-size:11px;color:var(--muted);background:var(--input-bg);padding:4px 8px;border-radius:8px">${esc(evParts.join(" · "))}</div>` : "";
         itemsHtml.push(`<div class="msg-row theirs" id="ev-${Number(e.id)}">
           <div class="msg-avatar" style="background:var(--accent)">${esc(e.avatar || "✦")}</div>
           <div class="msg-col"><div class="bubble">
             <div class="bubble-header"><span class="sender-name">${esc(e.author)}</span>
-              <span class="sender-badge">${e.personal_dot ? "Canal de mi Dot" : e.specialist || e.consultation ? "Consulta" : "Coordinación local"}</span>
-            </div><div class="bubble-text">${renderMarkdown(e.text)}</div>
+              <span class="sender-badge">${e.engine === "paperclip" ? "Paperclip · Evidencia" : e.personal_dot ? "Canal de mi Dot" : e.specialist || e.consultation ? "Consulta" : "Coordinación local"}</span>
+            </div><div class="bubble-text">${renderMarkdown(e.text)}</div>${evBar}
           </div><div class="bubble-foot">${fmtTime(e.at)}</div></div>
         </div>`);
         continue;
@@ -1876,7 +1885,38 @@ function renderDrawer(r) {
   document.getElementById("btnNewDebateDrawer").disabled = !!(r.pending || r.job_card || r.blocked || r.live?.active || r.kit_status?.running?.length);
 
   const u = r.usage, lim = r.limits, b = S.budget || {};
+  const pc = r.paperclip || {engine: r.engine || "dotkit"};
+  const isPc = (r.engine || pc.engine) === "paperclip";
+  const pcExec = pc.active_execution;
+  const pcPartial = !!(b.partial_coverage || pc.spend?.partial_coverage);
+  const pcCardHtml = `
+    <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-weight:700;color:var(--ink);font-size:12.5px;margin-bottom:6px">
+        <span>Motor del proyecto</span>
+        <span class="sender-badge">${isPc ? "Paperclip + Hermes" : "DotKit local"}</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">
+        <button class="icon-pill" ${!pc.can_switch_engine ? "disabled" : ""} onclick="switchProjectEngine('${isPc ? "dotkit" : "paperclip"}')" title="${esc(pc.switch_block_reason || "Cambiar motor entre tareas")}">
+          ${isPc ? "↩ Volver a DotKit" : "⚡ Activar Paperclip"}
+        </button>
+        <button class="icon-pill" onclick="createLocalBackup()">💾 Respaldo</button>
+      </div>
+      ${!pc.can_switch_engine && pc.switch_block_reason ? `<div style="font-size:11px;color:var(--muted)">${esc(pc.switch_block_reason)}</div>` : ""}
+      ${isPc ? `
+        <div style="margin-top:6px;font-size:11.5px;line-height:1.45">
+          <div>Disponibles: <strong>${(pc.available_profiles || []).length}</strong> · En tarea: <strong>${(pc.task_participants || []).length}</strong> · En curso: <strong>${pcExec ? esc(pcExec.phase + " (" + pcExec.owner + ")") : "ninguna"}</strong></div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px">
+            <button class="icon-pill" onclick="paperclipAction('health')">🩺 Salud</button>
+            <button class="icon-pill" onclick="paperclipAction('sync')">🔄 Sincronizar</button>
+            ${(pc.pending_approvals || []).length ? `<button class="icon-pill" onclick="paperclipAction('approve-onboarding')">✅ Aprobar alta</button>` : ""}
+            ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>` : ""}
+            ${pcExec && pcExec.can_integrate ? `<button class="icon-pill" onclick="paperclipAction('integrate', {sha:'${esc(pcExec.approved_sha)}'})">🚀 Integrar</button>` : ""}
+            ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('cancel')">⛔ Cancelar</button>` : ""}
+          </div>
+        </div>` : ""}
+    </div>`;
   document.getElementById("drawerUsage").innerHTML = `
+    ${pcCardHtml}
     <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
       <div style="display:flex;justify-content:space-between;font-weight:700;color:var(--ink);font-size:12.5px">
         <span>Gasto total estimado</span>
@@ -1884,6 +1924,7 @@ function renderDrawer(r) {
       </div>
       <div style="font-size:11px;display:flex;justify-content:space-between">
         <span>En caché · <strong>${Number(b.cached_tokens || 0)} tok</strong></span>
+        ${pcPartial ? `<span style="color:#b45309">cobertura parcial</span>` : ""}
       </div>
     </div>
     <div>Intervenciones en ronda · <strong>${Number(u.count)} / ${Number(lim.calls)}</strong></div>
@@ -1894,6 +1935,44 @@ function renderDrawer(r) {
     ${t ? `<div>Intentos del turno · <strong>${Number(t.attempts)} / ${Number(r.kit_status.limits?.max_attempts)}</strong></div>` : ""}
     <div style="margin-top:6px;font-size:11px;word-break:break-all">Repo: <code>${esc(r.root)}</code></div>
   `;
+}
+
+async function switchProjectEngine(engine) {
+  if (!S.room) return;
+  try {
+    const res = await api("/api/engine", { room_id: S.room.id, engine });
+    S.room = res.room;
+    S.rooms = res.rooms;
+    renderSidebar();
+    renderRoom(false);
+    toast(engine === "paperclip" ? "Motor cambiado a Paperclip + Hermes" : "Motor restaurado a DotKit local");
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function createLocalBackup() {
+  try {
+    const res = await api("/api/backup/create", {});
+    toast("Respaldo guardado: " + (res.archive || "ok"));
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function paperclipAction(action, payload = {}) {
+  if (!S.room) return;
+  try {
+    const res = await api("/api/paperclip/" + action, { room_id: S.room.id, ...payload });
+    if (res.room) {
+      S.room = res.room;
+      renderRoom(false);
+    }
+    if (res.budget) S.budget = res.budget;
+    toast("Paperclip · " + action + " completado");
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 /* Bootstrapping & Real-time SSE Stream */

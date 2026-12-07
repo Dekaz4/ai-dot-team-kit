@@ -187,12 +187,12 @@ def _version(link):
         return hashlib.sha256(row[0].encode("utf8")).hexdigest()
 
 
-def _coordinate(link, text):
+def _coordinate(link, text, *, request_id=""):
     """Own the existing store lock and drive one explicit task without a desktop or server."""
     from .personal_dot import Channel
     from .runtime import Supervisor
     from .store import StoreDB
-    from . import automation
+    from . import automation, paperclip_engine
     path = folder(link["id"])
     check(not (path / "decision.json").exists(), "Hay una indicación pendiente. Consulta estado antes de repetirla.")
     # StoreDB's OS lock prevents two workers, or a worker and a desktop session,
@@ -200,6 +200,29 @@ def _coordinate(link, text):
     with closing(StoreDB(link["home"])) as db:
         room = db.rooms.get(link["id"])
         check(room and registered(room) == link, "Este canal ya no está habilitado.")
+        if room.engine() == "paperclip":
+            m_file = re.search(r"#([^\s#]+)", text)
+            check(m_file, "Indica el archivo autorizado con #ruta en el encargo para Paperclip.")
+            target_path = m_file.group(1)
+            goal = re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
+            submitted = paperclip_engine.submit_request(
+                room,
+                title=goal[:240],
+                criteria=[goal[:400]],
+                path=target_path,
+                request_id=request_id or None,
+                source_channel="midot",
+            )
+            return {
+                "resultado": "Encargo deduplicado en Paperclip." if submitted["duplicate"] else (
+                    "Encargo en espera (cola única de Paperclip)." if submitted["queued"] else "Encargo creado en Paperclip."
+                ),
+                "motor": "paperclip",
+                "duplicado": submitted["duplicate"],
+                "en_espera": submitted["queued"],
+                "request_key": submitted["request_key"],
+                "paperclip": paperclip_engine.status_view(room),
+            }
         check(automation.delegated(room), "Activa la delegación existente antes de encargar una tarea desde tu Dot.")
         check(not any(room.d.get(k) for k in ("job", "work", "pending", "queue", "blocked", "permission")),
               "Hay otra operación en la sala. No se inició un encargo.")
@@ -243,7 +266,7 @@ def _coordinate(link, text):
                 channel.close()
 
 
-def run(action, text="", room_id=None):
+def run(action, text="", room_id=None, *, request_id=""):
     if not room_id:
         available = [p.parent.name for p in LINKS.glob("*/link.json") if re.fullmatch("[0-9a-f]{32}", p.parent.name)]
         check(len(available) == 1, "Elige una sala activa con --sala y su identificador.")
@@ -263,7 +286,7 @@ def run(action, text="", room_id=None):
             saved = read(receipt, 131072)
             if saved.get("generation") == link["generation"] and saved.get("version") == _version(link):
                 state = dict(saved["snapshot"], acciones=[])
-        keys = ("revision", "opciones", "ocupado", "pausa", "acciones", "resultado", "tarea", "flujo")
+        keys = ("revision", "opciones", "ocupado", "pausa", "acciones", "resultado", "tarea", "flujo", "motor", "paperclip")
         meta.update({k: state[k] for k in keys if k in state})
         return dict(meta, canal_activo=True, conectado=connected, nota_pendiente=(path / "nota.json").exists(),
                     mensajes=state.get("mensajes", [])[-5:])
@@ -278,7 +301,7 @@ def run(action, text="", room_id=None):
     if action == "preguntar" and not state:
         return _ask_once(link, note_text(text))
     if action == "encargar" and not state:
-        return _coordinate(link, note_text(text))
+        return _coordinate(link, note_text(text), request_id=request_id)
     if action == "encargar" and state and "encargar" not in state["acciones"] and "buscar" in state["acciones"]:
         raise ValueError("La sesión abierta usa la versión anterior del canal. Reabre Dot Chat una vez para cargar el encargo automático.")
     check(action in ("preguntar", "debate", "buscar", "encargar") and state and action in state["acciones"],

@@ -10,11 +10,12 @@ from dotchat.dot_link import run
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sala", help="Identificador del canal si hay varias salas activas")
+    parser.add_argument("--id", dest="request_id", default="", help="Identificador idempotente del encargo")
     parser.add_argument("accion", choices=("estado", "revisar", "mensaje", "preguntar", "debate", "buscar", "encargar"))
     parser.add_argument("texto", nargs="?", default="")
     args = parser.parse_args()
     try:
-        result = run(args.accion, args.texto, args.sala)
+        result = run(args.accion, args.texto, args.sala, request_id=args.request_id)
     except FileExistsError:
         result = {"error": "Ya hay una indicación pendiente. No se ha sustituido."}
     except (OSError, sqlite3.Error, KeyError, TypeError, RecursionError):
