@@ -1,4 +1,5 @@
 """Verify local daemon startup without running Node, Hermes, or any network service."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -99,6 +100,21 @@ class LocalServiceStartup(unittest.TestCase):
             self.assertEqual(log, self.log_dir / f"{name}.log")
             self.assertIn(b"mock service output", log.read_bytes())
 
+    def test_waits_for_windows_refusal_instead_of_giving_up_in_400_ms(self):
+        def delayed_refusal(address, *, timeout):
+            self.assertEqual(address, ("127.0.0.1", 8642))
+            if timeout < 1:
+                raise TimeoutError
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "connection refused")
+
+        with patch.object(local_services.socket, "create_connection", side_effect=delayed_refusal), \
+                patch.object(local_services.subprocess, "Popen") as start:
+            result = local_services.ensure_local_services(
+                paperclip_url="https://paperclip.example.invalid", log_dir=self.log_dir
+            )
+        self.assertEqual(result, ["hermes"])
+        start.assert_called_once()
+
     def test_does_not_start_if_remote_open_or_local_check_is_blocked(self):
         with patch.object(local_services, "_port_open") as check_port, \
                 patch.object(local_services.subprocess, "Popen") as start:
@@ -107,10 +123,15 @@ class LocalServiceStartup(unittest.TestCase):
             )
             self.assertEqual(result, [])
             check_port.assert_not_called()
-            for result in (True, None):
-                check_port.return_value = result
+            check_port.return_value = True
+            self.assertEqual(local_services.ensure_local_services(log_dir=self.log_dir), [])
+            for error in (TimeoutError(), PermissionError(errno.EACCES, "socket blocked")):
+                check_port.side_effect = error
                 self.assertEqual(local_services.ensure_local_services(log_dir=self.log_dir), [])
             start.assert_not_called()
+        log = (self.log_dir / "hermes.log").read_text(encoding="utf-8")
+        self.assertIn("127.0.0.1:8642 (tiempo de espera agotado)", log)
+        self.assertIn(f"127.0.0.1:8642 (PermissionError {errno.EACCES})", log)
 
     def test_restarts_paperclip_when_the_child_exits_and_port_is_free(self):
         remote_hermes = "https://hermes.example.invalid"

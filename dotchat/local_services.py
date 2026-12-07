@@ -15,17 +15,22 @@ from urllib.parse import urlparse
 _START_LOCK = threading.Lock()
 _STARTING = {}
 _PAPERCLIP_VERSION = "2026.1202.0"
+_CONNECT_TIMEOUT = 3.0
+_WSAECONNREFUSED = 10061
 
 
 def _port_open(host, port):
     try:
-        with socket.create_connection((host, port), timeout=0.4):
+        # Windows can take longer than 400 ms to return connection refused on loopback.
+        with socket.create_connection((host, port), timeout=_CONNECT_TIMEOUT):
             return True
     except ConnectionRefusedError:
         return False
     except OSError as exc:
-        # A firewall or restricted environment does not tell us if the service is down.
-        return False if exc.errno == errno.ECONNREFUSED else None
+        if exc.errno == errno.ECONNREFUSED or getattr(exc, "winerror", None) == _WSAECONNREFUSED:
+            return False
+        # Preserve the reason. A timeout or denied socket cannot confirm the port is free.
+        raise
 
 
 def _paperclip_config(home):
@@ -116,10 +121,15 @@ def ensure_local_services(paperclip_url="http://127.0.0.1:3100", hermes_url="htt
             if child is not None and child.poll() is None:
                 continue
             _STARTING.pop(endpoint, None)
-            listening = _port_open("127.0.0.1", port)
-            if listening is not False:
-                if listening is None:
-                    _note(logs, name, "No se pudo comprobar el puerto local. No se inició otra instancia.")
+            try:
+                listening = _port_open("127.0.0.1", port)
+            except OSError as exc:
+                error = getattr(exc, "winerror", None) or exc.errno
+                reason = "tiempo de espera agotado" if isinstance(exc, TimeoutError) else (
+                    f"{type(exc).__name__} {error}" if error else type(exc).__name__)
+                _note(logs, name, f"No se pudo comprobar 127.0.0.1:{port} ({reason}). Arranque aplazado.")
+                continue
+            if listening:
                 continue
             if name == "paperclip":
                 try:
