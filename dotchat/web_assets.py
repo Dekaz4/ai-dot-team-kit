@@ -1,4 +1,6 @@
 """Modern Telegram/WhatsApp-inspired UI assets for Dot Chat (zero external runtime dependencies)."""
+from .github_ui import GITHUB_CSS, GITHUB_HTML, GITHUB_JS
+from .personal_ui import DOT_CSS, DOT_HTML, DOT_JS
 
 
 def render_html(session_token):
@@ -209,6 +211,9 @@ button, input, select, textarea { font-family: inherit; }
   box-shadow: 0 4px 14px rgba(236, 72, 153, 0.28); transition: transform 0.12s, filter 0.15s;
 }
 .btn-new-project:hover { transform: translateY(-1px); filter: brightness(1.03); }
+.project-tools { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+.project-tools button { flex:1 1 auto; min-height:34px; }
+#btnGitHub { flex:0 0 auto; border-radius:14px; padding:0 15px; }
 
 /* Center Conversation Area */
 .chat-stage {
@@ -817,7 +822,8 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
     <div class="chat-list" id="chatList"></div>
 
     <div class="sidebar-footer">
-      <button class="btn-new-project" id="btnLinkProject">＋ Vincular proyecto Git</button>
+      <button class="btn-new-project" id="btnLinkProject" title="Vincular proyecto Git desde una carpeta">＋ Proyecto local</button>
+      <button class="btn-secondary" id="btnGitHub" title="Buscar repositorios y publicar cambios">GitHub</button>
     </div>
   </aside>
 
@@ -911,6 +917,10 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
       <div id="drawerNeeds"></div>
       <button class="btn-primary" id="btnTeamAnalysis" aria-describedby="teamAnalysisHelp">Analizar equipo y ajustar agentes</button>
       <div class="work-note" id="teamAnalysisHelp" aria-live="polite"></div>
+      <div class="project-tools">
+        <button class="btn-secondary" id="btnPersonalDot">Mi Dot de ChatGPT</button>
+        <button class="btn-secondary" id="btnRoomGitHub">GitHub</button>
+      </div>
     </div>
 
     <div class="drawer-section">
@@ -918,7 +928,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
         <span>Mejora de código</span>
         <span id="kitPhaseBadge" class="chip-api-tag">Libre</span>
       </div>
-      <div id="delegationHint" class="work-note" hidden>Delegado a Dekaz · solo revisas cambios importantes</div>
+      <div id="delegationHint" class="work-note" hidden>Coordinación local activa · solo revisas cambios importantes</div>
       <div id="drawerWorkBox" aria-live="polite"></div>
     </div>
 
@@ -1359,7 +1369,7 @@ function renderSidebar() {
   const filtered = S.rooms.filter(r => !q || r.name.toLowerCase().includes(q) || r.last_text.toLowerCase().includes(q));
   if (!filtered.length) {
     list.innerHTML = `<div style="padding:26px 14px;text-align:center;color:var(--muted);font-size:13px">
-      No hay chats vinculados todavía.<br>Pulsa <strong>Vincular proyecto Git</strong> abajo.
+      Aún no hay proyectos.<br>Elige <strong>Proyecto local</strong> o <strong>GitHub</strong>.
     </div>`;
     return;
   }
@@ -1429,7 +1439,8 @@ function renderRoom(scrollBottom = false) {
           (OpenRouter, Gemini, Groq u Ollama) o personaliza la API de cada agente.
         </p>
         <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
-          <button class="btn-primary" onclick="openProjectModal()">＋ Vincular proyecto Git</button>
+          <button class="btn-primary" onclick="openProjectModal()">＋ Proyecto local</button>
+          <button class="btn-secondary" onclick="openGitHub()">Explorar GitHub</button>
           <button class="btn-secondary" onclick="openConnectionsModal()">🔑 Configurar API gratuita</button>
         </div>
       </div>`;
@@ -1446,6 +1457,8 @@ function renderRoom(scrollBottom = false) {
   ).join("") || `<div class="avatar-circle" style="background:#8b5cf6">✦</div>`;
   document.getElementById("headerAvatars").innerHTML = avHtml;
   document.getElementById("headerTitle").textContent = r.name;
+  document.getElementById("btnPersonalDot").textContent = r.personal_dot_enabled ?
+    "Mi Dot · Canal activo" : "Mi Dot de ChatGPT";
 
   const dot = document.getElementById("headerDot");
   const sub = document.getElementById("headerSubtitle");
@@ -1502,7 +1515,7 @@ function renderRoom(scrollBottom = false) {
   // Render Messages Feed
   const itemsHtml = [];
   for (const e of r.events) {
-    const isMine = Boolean(e.human);
+    const isMine = Boolean(e.human && !e.personal_dot);
     const isAgent = Boolean(e.member);
 
     if (!isMine && !isAgent) {
@@ -1554,7 +1567,7 @@ function renderRoom(scrollBottom = false) {
           <div class="msg-avatar" style="background:var(--accent)">${esc(e.avatar || "✦")}</div>
           <div class="msg-col"><div class="bubble">
             <div class="bubble-header"><span class="sender-name">${esc(e.author)}</span>
-              <span class="sender-badge">${e.specialist || e.consultation ? "Consulta" : "Coordinación"}</span>
+              <span class="sender-badge">${e.personal_dot ? "Canal de mi Dot" : e.specialist || e.consultation ? "Consulta" : "Coordinación local"}</span>
             </div><div class="bubble-text">${renderMarkdown(e.text)}</div>
           </div><div class="bubble-foot">${fmtTime(e.at)}</div></div>
         </div>`);
@@ -2614,6 +2627,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("btnConnectionsTop").onclick = openConnectionsModal;
   document.getElementById("btnLinkProject").onclick = openProjectModal;
+  document.getElementById("btnGitHub").onclick = () => openGitHub();
+  document.getElementById("btnRoomGitHub").onclick = () => openGitHub();
+  document.getElementById("btnPersonalDot").onclick = () => openPersonalDot();
   document.getElementById("chatSearch").oninput = renderSidebar;
 
   document.getElementById("headerInfoToggle").onclick = () => {
@@ -2879,3 +2895,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 </body>
 </html>
 """
+
+HTML_TEMPLATE = (HTML_TEMPLATE
+                 .replace("</style>", GITHUB_CSS + DOT_CSS + "\n</style>", 1)
+                 .replace("<script>", GITHUB_HTML + DOT_HTML + "\n<script>", 1)
+                 .replace("</script>", GITHUB_JS + DOT_JS + "\n</script>", 1))

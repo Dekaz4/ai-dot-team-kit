@@ -993,8 +993,10 @@ class Room:
         return False
 
     def last_human(self):
+        # Requests drive revision and retry checks. A channel note is only commentary.
         return self.db.execute(
-            "select max(id) from events where room=? and json_extract(body,'$.human')=1 "
+            "select max(id) from events where room=? and "
+            "(json_extract(body,'$.human')=1 or json_extract(body,'$.dot_request')=1) "
             "and coalesce(json_extract(body,'$.status_query'),0)=0",
             (self.id,),
         ).fetchone()[0]

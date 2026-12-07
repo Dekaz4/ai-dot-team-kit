@@ -14,20 +14,122 @@ _SENSITIVE = re.compile(
     r"migrat\w*|schema\w*|databases?|db|sql\w*|payments?|billing|deploy\w*|polic(?:y|ies))\b", re.I
 )
 _DIRECTIVE = re.compile(r"(?im)^[+-].*#\s*(?:.*?coding[:=]|noqa|nosec|pragma:|type:|pylint:|ruff:|!)")
+_TEST_ARGS = ast.dump(ast.parse("def test(self): pass").body[0].args)
 
 
-def _isolated_timeout(before, after, report):
-    # Only the identified keyword may change. Compare the entire module, including
-    # imports, test setup, decorators, assertions and code outside the function.
+def _readonly_git_call(process, call):
+    """Recognise literal queries to a Git wrapper, never arbitrary subprocess arguments."""
+    if (not process.args or not isinstance(process.args[0], (ast.List, ast.Tuple))
+            or len(process.args[0].elts) != 2 or not isinstance(process.args[0].elts[0], ast.Constant)
+            or process.args[0].elts[0].value != "git" or not isinstance(process.args[0].elts[1], ast.Starred)
+            or any(k.arg in {"shell", "executable"} for k in process.keywords) or call.keywords
+            or any(not isinstance(a, ast.Constant) or not isinstance(a.value, str) for a in call.args)):
+        return False
+    args = [a.value for a in call.args]
+    return (args in (["status"], ["status", "--short"], ["rev-parse", "HEAD"])
+            or args[:-1] in (["config", "--get"], ["config", "--local", "--get"])
+            and re.fullmatch(r"[\w.-]+", args[-1]) and not _SENSITIVE.search(args[-1]))
+
+
+def _regression_test(fn, helper, process, existing):
+    """Only accept simple, additive assertions about the inspected test helper."""
+    if fn.decorator_list or fn.returns or getattr(fn, "type_params", None) or ast.dump(fn.args) != _TEST_ARGS:
+        return False
+    names = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    if names & {"self", "patch", "subprocess"}:
+        return False
+    names.update({"self", "patch", "subprocess"})
+    mocks = set()
+    exercised = asserted = False
+    for stmt in fn.body:
+        for node in ast.walk(stmt):
+            if not isinstance(node, (ast.Assign, ast.With, ast.withitem, ast.Expr, ast.Call, ast.keyword,
+                                     ast.Attribute, ast.Name, ast.Constant, ast.List, ast.Tuple, ast.Load, ast.Store)):
+                return False
+            if isinstance(node, ast.Attribute) and (node.attr.startswith("__") or isinstance(node.ctx, ast.Store)):
+                return False
+            if isinstance(node, ast.Name) and node.id not in names:
+                return False
+            if isinstance(node, ast.Assign) and (len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name)
+                    or not isinstance(node.value, (ast.Constant, ast.List, ast.Tuple, ast.Call))):
+                return False
+            if isinstance(node, ast.withitem):
+                if not isinstance(node.context_expr, ast.Call):
+                    return False
+                context = ast.unparse(node.context_expr.func)
+                if context not in {"patch.object", "self.assertRaises"}:
+                    return False
+                if context == "patch.object" and isinstance(node.optional_vars, ast.Name):
+                    mocks.add(node.optional_vars.id)
+            if not isinstance(node, ast.Call):
+                continue
+            name = ast.unparse(node.func)
+            if name == "self." + helper:
+                if (node.keywords or not all(isinstance(a, ast.Constant) for a in node.args)
+                        or ast.dump(node) not in existing and not _readonly_git_call(process, node)):
+                    return False
+                exercised = True
+            elif name == "patch.object":
+                if (len(node.args) != 2 or ast.unparse(node.args[0]) != "subprocess"
+                        or not isinstance(node.args[1], ast.Constant) or node.args[1].value != process.func.attr
+                        or any(k.arg not in {"side_effect", "return_value"} or isinstance(k.value, ast.Attribute)
+                               for k in node.keywords)):
+                    return False
+            elif name in {"self.assertEqual", "self.assertIs", "self.assertTrue", "self.assertFalse",
+                          "self.assertIsNone", "self.assertIsInstance", "self.assertRaises"}:
+                if name == "self.assertRaises" and (len(node.args) != 1 or node.keywords):
+                    return False
+                asserted = True
+            elif name not in {"subprocess.TimeoutExpired", "subprocess.CalledProcessError"} and not (
+                    isinstance(node.func, ast.Attribute) and node.func.attr == "assert_called_once_with"
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id in mocks):
+                return False
+    return exercised and asserted
+
+
+def _only_regressions(before, after, report, process):
+    # Subtract only new test methods from the same class, then compare the entire
+    # module. Existing test bodies, setup, decorators and imports remain frozen.
+    if not report.get("is_test") or not evidence.is_test_file(report["path"]) or report["symbol"].count(".") != 1:
+        return False
+    owner, helper = report["symbol"].split(".")
+    (old,), (new,) = ([n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == owner]
+                      for tree in (before, after))
+    names = {getattr(n, "name", "") for n in old.body} | {n.id for n in ast.walk(old) if isinstance(n, ast.Name)}
+    tests = [n for n in new.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_") and n.name not in names]
+    existing = {ast.dump(n) for n in ast.walk(old) if isinstance(n, ast.Call)}
+    if (not tests or len({n.name for n in tests}) != len(tests)
+            or not all(_regression_test(n, helper, process, existing) for n in tests)):
+        return False
+    for fn in tests:
+        new.body.remove(fn)
+    # A mock import must be used by the additions and cannot change the binding
+    # of any reference in the original file.
+    if (any(isinstance(n, ast.Name) and n.id == "patch" for fn in tests for n in ast.walk(fn))
+            and not any(getattr(n, "id", None) == "patch" or getattr(n, "name", None) == "patch"
+                        or getattr(n, "asname", None) == "patch" for n in ast.walk(before))):
+        for node in after.body:
+            if isinstance(node, ast.ImportFrom) and ast.unparse(node) == "from unittest.mock import patch":
+                after.body.remove(node)
+                break
+    return ast.dump(before) == ast.dump(after)
+
+
+def _timeout_decision(before, after, report):
     index = report.get("occurrence", 0)
     old = evidence._target_calls(before, report)[index]
     new = evidence._target_calls(after, report)[index]
     # The probe exercises controlled processes. It cannot prove an extreme deadline
     # is appropriate for this project, even when the number is technically valid.
-    if not 1 <= evidence._timeout(new).value <= 600:
-        return False
+    seconds = evidence._timeout(new).value
+    if not 1 <= seconds <= 600:
+        return True, f"Revisa si el límite de {seconds} s es adecuado. La integración automática admite de 1 a 600 s."
     new.keywords = old.keywords
-    return ast.dump(before) == ast.dump(after)
+    if ast.dump(before) == ast.dump(after):
+        return False, "Solo se ha acotado la espera de la llamada comprobada en el ensayo aislado."
+    if _only_regressions(before, after, report, old):
+        return False, "Se ha acotado la espera. Las pruebas de regresión añadidas se han revisado de forma estática."
+    return True, f"Además del límite de espera, hay cambios en {report['path']} que el ensayo no cubre. Revisa esas líneas."
 
 
 def _private_default(before, after, report):
@@ -85,17 +187,23 @@ def assess(room, task, work) -> tuple[bool, str]:
         if rule not in {"timeout", "docstring", "mutable-default"} or not path.endswith((".py", ".pyw")):
             return True, "El efecto del cambio no se puede aislar con las comprobaciones disponibles."
         original, candidate = (source(room.root, sha, path) for sha in (base, head))
-        evidence.validate_change(path, original, candidate, report)
+        try:
+            evidence.validate_change(path, original, candidate, report)
+        except ValueError as exc:
+            return True, str(exc)
         before, after = ast.parse(original), ast.parse(candidate)
-        if rule == "timeout" and proof.get("tested") and _isolated_timeout(before, after, report):
-            return False, "Solo se ha acotado la espera de la llamada comprobada en el ensayo aislado."
+        if rule == "timeout":
+            if not proof.get("tested"):
+                return True, "Falta comprobar el límite de espera con un proceso de ensayo para esta versión."
+            return _timeout_decision(before, after, report)
         if rule == "docstring":
             doc = ast.get_docstring(evidence._function(after, report["symbol"]))
             if doc and ">>>" not in doc and ".. doctest::" not in doc:
                 return False, "Solo cambia la documentación de la función. Se conserva el código ejecutable."
-        if rule == "mutable-default" and _private_default(before, after, report):
+            return True, "Revisa los ejemplos de la documentación. Pueden ejecutarse como pruebas."
+        if _private_default(before, after, report):
             return False, "Solo se inicializa un valor mutable dentro de una función interna."
-        return True, "El cambio puede afectar al contrato público o excede la corrección comprobada."
+        return True, f"Revisa cómo cambia el valor predeterminado de {report['symbol']} para quienes llaman a la función."
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, SyntaxError, OSError,
             RecursionError, subprocess.SubprocessError):
         return True, "No se ha podido aislar el cambio en la versión revisada."

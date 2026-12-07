@@ -153,7 +153,8 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
             "Responde en español, en una o dos frases, al mensaje indicado en reply. Usa las intervenciones recientes sobre el tema. "
             "Si piden una mejora, sugiere un enfoque concreto y cómo comprobarlo. Si necesitas la visión de otro miembro del grupo, "
             "menciónalo con @Nombre. Describe las comprobaciones propuestas en futuro. Las acciones reales se registran "
-            "durante una mejora."
+            "durante una mejora. El proyecto ya está vinculado a esta sala. El equipo puede inspeccionarlo desde "
+            "el chat. No pidas adjuntar el repositorio, habilitar acceso local ni pulsar botones para revisarlo."
         ),
     )
     if w:
@@ -184,7 +185,8 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
     else:
         reply = history[-1]["id"] if history else None
 
-    full_chat = [x for x in history if x.get("member") or x.get("human") and not x.get("status_query")]
+    full_chat = [x for x in history if x.get("member") or x.get("personal_dot")
+                 or x.get("human") and not x.get("status_query")]
     atts = extract_file_attachments(room, history, reply) if not (consultation or operational or hop or advisor) else []
     src_code, diff_code = "", ""
     if operational:
@@ -686,7 +688,8 @@ class Supervisor:
         status_message = automation.progress(room, text, reply)
         if status_message is not None:
             return status_message
-        if not reply and consult.requested(text):
+        consultation = consult.conversation_request(room, text, reply)
+        if consultation:
             # A second search must not count as a clarification of a job in progress.
             check(not any(room.d.get(k) for k in ("work", "job", "queue", "pending", "blocked")),
                   "El equipo ya tiene una intervención pendiente. Se conserva el turno actual.")
@@ -705,7 +708,7 @@ class Supervisor:
             w["clarification"] = text[:1200]
             room.event("Dekaz", "He guardado tu mensaje. Comprobaré el alcance antes de continuar.", coordination=True)
             return message
-        self.route(room, message, text, reply)
+        self.route(room, message, text, reply, consultation=consultation)
         return message
 
     def retry(self, room, message):
@@ -718,20 +721,23 @@ class Supervisor:
         check(pending, "El mensaje ya recibió una respuesta")
         self.route(room, message, original["text"], original.get("reply"), retry_mid=pending[1])
 
-    def route(self, room, message, text, reply, retry_mid=None):
+    def route(self, room, message, text, reply, retry_mid=None, *, consultation=None):
         d = room.d
         if d["blocked"]:
             if (d.get("work") or {}).get("review_stop"):
                 return delivery_error(room, "Mensaje guardado. La mejora alcanzó el límite de dos rechazos. "
                                       "Puedes archivarla con «Cancelar mejora».")
             return delivery_error(room, "Mensaje guardado. El grupo está detenido. Pulsa «Reanudar» para volver a enviar.")
-        if not d["members"]:
+        if consultation is None:
+            consultation = consult.conversation_request(room, text, reply, before=message)
+        if not d["members"] and not consultation:
             return delivery_error(room, "No hay participantes. Pulsa Añadir agente y después Reintentar.")
         if d["pending"] or (d["job"] and (d["job"]["phase"] or d["job"]["state"] != "calling")):
             return delivery_error(room, "Intervención guardada. Resuelve el turno pendiente antes de continuar.")
         names = {room.store.members[k]["name"].casefold(): k for k in d["members"]}
         mentions = re.findall(r"(?<![\w@])@([\w-]+)", text)
-        unknown = [n for n in mentions if n.casefold() not in names and n.casefold() not in TEAM_MENTIONS]
+        unknown = [n for n in mentions if n.casefold() not in names and n.casefold() not in TEAM_MENTIONS
+                   and not (consultation and n.casefold() == "dekaz")]
         if unknown:
             return delivery_error(
                 room,
@@ -748,15 +754,21 @@ class Supervisor:
             ).fetchone()
             if row:
                 turn = json.loads(row[0]).get("consult")
-        elif not reply and not mentions and not d["work"] and consult.requested(text):
+        elif consultation and not d["work"]:
             d.update(draft=None, permission=None)
             try:
                 if d.get("managed_team"):
                     from .teams import refresh_if_changed
                     refresh_if_changed(room)
                 turn = consult.team(room, message)
-                turn["delegated_search"] = automation.delegated(room) and consult.delegation_requested(text)
-                turn["execute"] = (turn["delegated_search"] or consult.execute_requested(text)) and room.store.get_prefs()["auto_work"]
+                # Replies and mentions can request evidence, never grant permission for code work.
+                direct = not reply and not mentions
+                if not direct:
+                    addressed = names.get(mentions[0].casefold()) if mentions else recipient(room, reply)
+                    if addressed in d["members"] and addressed != turn["reviewer"]:
+                        turn["lead"] = addressed
+                turn["delegated_search"] = direct and automation.delegated(room) and consult.delegation_requested(text)
+                turn["execute"] = direct and (turn["delegated_search"] or consult.execute_requested(text)) and room.store.get_prefs()["auto_work"]
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                 return delivery_error(room, str(exc) if isinstance(exc, ValueError) else "Revisa el estado local.")
         else:

@@ -11,6 +11,9 @@ from . import consult, teams, evidence
 
 
 AUTOMATIC_RETRY_KINDS = ("length", "format", "validation")
+# A presented revision predating this policy deserves one fresh local decision.
+# Persist the result so that opening a room never loops over a sensitive change.
+CLOSE_POLICY = 2
 
 
 def announce(room, text, **meta):
@@ -20,6 +23,11 @@ def announce(room, text, **meta):
 def delegated(room):
     prefs = room.store.get_prefs()
     return prefs.get("delegated") is True and prefs["auto_work"]
+
+
+def _pending_decision(w, sha):
+    return (w.get("presented") in (None, sha)
+            and w.get("impact_checked") != [CLOSE_POLICY, sha])
 
 
 def accept_pending(room):
@@ -426,21 +434,30 @@ def _advance(sv, room):
     t = room.current()
     check(w.get("versions") == _signature(room, w["bindings"]), "La configuración de los agentes cambió. Revisa la tarea.")
     check(room.last_human() == w.get("human"), "He recibido una aclaración. Revisa el alcance antes de seguir.")
+    if w.get("presented"):
+        check(t["phase"] == "close" and w["presented"] == t["head"], "La entrega presentada ha cambiado.")
     if t["phase"] == "define":
         room.coordinate()
         return True
     if t["phase"] == "close":
-        if w.get("presented") == t["head"]:
+        # Delegation can be enabled after a task began or after approval. Never
+        # replay an execution or a review to adopt the current local preference.
+        delegate = not d["remote"] and delegated(room)
+        if w.get("presented") and (not delegate or not _pending_decision(w, t["head"])):
             return False
+        recover_context(room, t)
         proof = _proof(room, t)
-        check(proof["ok"] and t.get("approval", {}).get("sha") == t["head"], "Falta comprobar la versión actual")
-        reviewer = room.store.members[w["bindings"][t["plan"]["verify"]]]["name"]
+        approval = t.get("approval") or {}
+        mid = w["bindings"][t["plan"]["verify"]]
+        check(proof["ok"] and approval.get("sha") == t["head"] and approval.get("decision") == "approve"
+              and approval.get("actor") == "member-" + mid, "Falta comprobar la versión actual")
+        reviewer = room.store.members[mid]["name"]
         summary = ("Se comprobaron los procesos de ensayo, sin ejecutar el proyecto." if proof["tested"]
                    else "Solo se verificó de forma estática.")
         if proof.get("project_tests"):
             summary = proof["project_tests"]
         decision = "Puedes revisar el cambio antes de integrarlo."
-        if w.get("delegated") and delegated(room) and not d["remote"]:
+        if delegate:
             from .impact import assess
             needs_review, reason = assess(room, t, w)
             if not needs_review:
@@ -448,7 +465,7 @@ def _advance(sv, room):
                          task=t["id"], revision=t["head"], key="accept-" + t["id"] + t["head"])
                 integrate(room, t["head"])
                 return True
-            w["impact_reason"] = reason
+            w.update(impact_reason=reason, impact_checked=[CLOSE_POLICY, t["head"]])
             decision = "Te dejo la decisión de integrar. " + reason
         w["presented"] = t["head"]
         announce(room, f"@{reviewer} ha aprobado {t['head'][:10]}. {summary} {decision}",
@@ -473,7 +490,10 @@ def _advance(sv, room):
 def drive(sv, room):
     """Advance one step per tick. Never replay a provider call on restart."""
     d, w = room.d, room.d.get("work")
-    if not w or not w.get("auto") or d["pending"] or d["blocked"] or w.get("halt") or w.get("presented"):
+    if not w or not w.get("auto") or d["pending"] or d["blocked"] or w.get("halt"):
+        return False
+    if w.get("presented") and (d["remote"] or d.get("job") or w.get("turn")
+                               or not _pending_decision(w, w["presented"]) or not delegated(room)):
         return False
     if (d.get("job") or {}).get("state") in ("calling", "unknown"):
         return False
@@ -502,6 +522,7 @@ def changes(room, sha, reason):
     room.operation("changes", task=t["id"], sha=sha, reason=reason)
     w.pop("presented", None)
     w.pop("impact_reason", None)
+    w.pop("impact_checked", None)
     w.pop("halt", None)
     w.update(auto=True, human=room.last_human(), versions=versions)
     announce(room, "He devuelto la entrega al equipo con tus indicaciones. La siguiente versión requerirá una nueva revisión.")
@@ -574,8 +595,8 @@ def presentation(room, s, state):
     can_retry = (matching and not blocked and job.get("state") == "error" and not job.get("candidate")
                  and job.get("error_kind") in ("length", "empty", "format", "validation")
                  and not job.get("advisor") and not s.get("expired") and task["attempts"] < s["limits"]["max_attempts"])
-    deciding = bool(matching and phase == "close" and w.get("auto") and w.get("delegated") and delegate
-                    and not d["remote"] and not w.get("presented") and not w.get("halt"))
+    deciding = bool(matching and phase == "close" and w.get("auto") and delegate and _pending_decision(w, head)
+                    and not d["remote"] and not blocked and not job and not w.get("turn") and not w.get("halt"))
     if deciding:
         detail = "Dekaz está comprobando el alcance de la versión aprobada."
     can_integrate = (matching and not deciding and not blocked and not job and phase == "close" and not w.get("turn")

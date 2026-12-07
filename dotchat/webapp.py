@@ -20,7 +20,7 @@ from .gitops import list_tracked_files, source, git
 from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
 from .store import AGENT_TEMPLATES, StoreDB, check, safe
-from . import automation, teams
+from . import automation, github, personal_dot, teams
 
 
 def _find_app_browser():
@@ -95,6 +95,9 @@ class ChatBackend:
         self.db = db
         self.sv = Supervisor()
         self.lock = threading.RLock()
+        self.github_write = threading.Lock()
+        self.github_login = None
+        self.dot_channels = {}
         self.token = secrets.token_urlsafe(24)
         self.auto_shutdown = auto_shutdown
         self.active_room_id = None
@@ -114,6 +117,73 @@ class ChatBackend:
         self._status_cache = {}
         self._files_cache = {}
 
+    def github_request(self, action, body):
+        # Never hold the chat supervisor's lock while running network requests.
+        if action == "login":
+            with self.lock:
+                check(self.github_login is None or self.github_login.poll() is not None,
+                      "Termina la conexión en la ventana de GitHub CLI que ya está abierta.")
+                self.github_login = github.start_login()
+            return {"ok": True}
+        if action == "repos":
+            return github.repositories(body.get("query", ""), body.get("page", 1))
+        if action == "status":
+            with self.lock:
+                room = self.db.rooms.get(body.get("room_id"))
+            account, project = github.account(), None
+            if room and account["connected"]:
+                try:
+                    project = github.project(room.root)
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    project = {"detail": "No pude comprobar el origen de esta sala. Revisa origin y el acceso de tu cuenta."}
+            return {"account": account, "project": project}
+
+        check(action in ("clone", "publish"), "Acción de GitHub desconocida")
+        login = body.get("login")
+        check(isinstance(login, str) and login, "Vuelve a comprobar la cuenta de GitHub.")
+        check(self.github_write.acquire(blocking=False), "Hay otra operación de GitHub en curso.")
+        try:
+            if action == "clone":
+                objective = (body.get("objective") or "").strip()
+                if objective:
+                    safe(objective, max_len=1600)
+                path = github.clone(body["repo"], self.db.home / "github", login=login)
+                with self.lock:
+                    check(self.running, "La sesión se ha cerrado.")
+                    room = self.db.register_or_adopt(path, project_name=path.parent.name + "/" + path.name,
+                                                     attach_starter_team=True, objective=objective)
+                    self.broadcast("room_update", {"room_id": room.id})
+                    return self.bootstrap(room.id)
+
+            with self.lock:
+                room = self.db.rooms.get(body.get("room_id"))
+                check(room, "Elige el proyecto que quieres publicar.")
+                st = room.status()
+                check(not (st["task"] or st["paused"] or st["running"] or
+                           any(room.d.get(k) for k in ("work", "job", "queue", "pending", "blocked"))),
+                      "Resuelve la tarea o la pausa antes de publicar.")
+                check(body["source_branch"] == st["target"], "Selecciona la rama de destino del proyecto.")
+            return github.publish(room.root, repo=body["repo"], sha=body["sha"], branch=body["branch"],
+                                  source_branch=body["source_branch"], login=login)
+        finally:
+            self.github_write.release()
+
+    def dot_request(self, action, room_id):
+        with self.lock:
+            room = self.db.rooms.get(room_id)
+            check(room, "Selecciona primero un proyecto.")
+            check(action in ("enable", "disable", "status"), "Acción de coordinación desconocida.")
+            channel = self.dot_channels.get(room_id)
+            if action == "enable" and not channel:
+                channel = personal_dot.Channel(room)
+                self.dot_channels[room_id] = channel
+            if action == "disable" and channel:
+                self.dot_channels.pop(room_id).close()
+                channel = None
+            if action != "status":
+                self.broadcast("room_update", {"room_id": room_id})
+            return channel.info() if channel else {"enabled": False, "prompt": "", "detail": ""}
+
     def broadcast(self, event_type, payload):
         msg = f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
         dead = []
@@ -130,7 +200,8 @@ class ChatBackend:
     def room_summary(self, room):
         d = room.d
         evs = room.events(15)
-        last_msg = next((e for e in reversed(evs) if e.get("human") or e.get("member") or e.get("notice")), None)
+        last_msg = next((e for e in reversed(evs) if e.get("human") or e.get("member")
+                         or e.get("personal_dot") or e.get("notice")), None)
         if not last_msg and evs:
             last_msg = evs[-1]
         live = self.sv.live_state(room)
@@ -294,6 +365,7 @@ class ChatBackend:
         info, team = automation.presentation(room, kit_status, state_full)
         return {
             "automation": info,
+            "personal_dot_enabled": room.id in self.dot_channels,
             "team": team,
             "agent_setup": d.get("agent_setup"),
             "team_assessment": {"revision": conf["inspected"], "risk": conf["brief"]["risk"],
@@ -359,6 +431,9 @@ class ChatBackend:
             with self.lock:
                 for room in list(self.db.rooms.values()):
                     finished = self.sv.tick(room)
+                    channel = self.dot_channels.get(room.id)
+                    if channel and channel.poll(self.sv):
+                        finished = True
                     live = self.sv.live_state(room)
                     sig = json.dumps(live, sort_keys=True, ensure_ascii=False)
                     if finished:
@@ -388,6 +463,9 @@ class ChatBackend:
             return
         self.running = False
         with self.lock:
+            for channel in self.dot_channels.values():
+                channel.close()
+            self.dot_channels.clear()
             for room in self.db.rooms.values():
                 if room.d.get("job") and room.d["job"].get("state") == "calling":
                     try:
@@ -441,6 +519,7 @@ def make_handler(backend, html_renderer):
                 page = html_renderer(backend.token).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Length", str(len(page)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
@@ -530,6 +609,16 @@ def make_handler(backend, html_renderer):
                 body = self._body()
                 if parsed.path == "/api/heartbeat":
                     return self._json({"ok": True})
+
+                if parsed.path.startswith("/api/github/"):
+                    return self._json(backend.github_request(parsed.path.removeprefix("/api/github/"), body))
+
+                if parsed.path == "/api/dot/open":
+                    check(webbrowser.open("https://chatgpt.com/dots"), "Abre https://chatgpt.com/dots en tu navegador.")
+                    return self._json({"ok": True})
+
+                if parsed.path.startswith("/api/dot/"):
+                    return self._json(backend.dot_request(parsed.path.removeprefix("/api/dot/"), body["room_id"]))
 
                 if parsed.path == "/api/pick-folder":
                     chosen = pick_directory_native()

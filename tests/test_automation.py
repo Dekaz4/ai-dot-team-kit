@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from demo import fixture, git
 from dotkit.cli import dispatch
@@ -104,6 +105,37 @@ class Workflow(unittest.TestCase):
         self.assertTrue(info["can_integrate"])
         self.assertIn("impact_reason", self.r.d["work"])
         self.assertEqual(git(self.repo,"rev-parse","HEAD"), self.head)
+        count = len(self.r.events())
+        with patch("dotchat.impact.assess", return_value=(True, "Revisión de alcance")) as assess:
+            self.assertFalse(self.sv.tick(self.r))
+            assess.assert_not_called()
+            # Older versions recorded a presentation but no policy decision.
+            self.r.d["work"].pop("impact_checked")
+            self.assertTrue(self.sv.tick(self.r))
+            self.assertFalse(self.sv.tick(self.r))
+            assess.assert_called_once()
+        self.assertEqual(len(self.r.events()), count)
+        self.assertEqual(git(self.repo,"rev-parse","HEAD"), self.head)
+
+    def test_delegation_rechecks_already_presented_revision_without_another_turn(self):
+        self.begin()
+        self.patch(10)
+        review = self.until("verify")
+        self.answer(dict(text="Aprobado", decision="approve", sha=review["sha"]))
+        self.until("close")
+        self.assertTrue(ChatBackend(self.db).serialize_room(self.r)["automation"]["can_integrate"])
+        self.assertFalse(self.sv.tick(self.r))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.head)
+        self.db.set_prefs(auto_work=True, delegated=True)
+        info = ChatBackend(self.db).serialize_room(self.r)["automation"]
+        self.assertTrue(info["active"])
+        self.assertFalse(info["can_integrate"])
+        with patch.object(self.sv, "begin", side_effect=AssertionError("No se debe repetir una llamada")):
+            self.assertTrue(self.sv.tick(self.r))
+            self.assertFalse(self.sv.tick(self.r))
+        self.assertIsNone(self.r.d["work"])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), review["sha"])
+        self.assertEqual(self.r.status()["last_closure"]["approved"], review["sha"])
 
     def test_review_objection_stops_delegated_work(self):
         self.delegated_debate(objection=True)

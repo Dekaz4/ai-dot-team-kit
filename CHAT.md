@@ -1,22 +1,37 @@
 # Dot Chat · Guía de trabajo en equipo
 
-Dot Chat abre una ventana de escritorio con una interfaz web local en `127.0.0.1`. El nombre «Dekaz» identifica al coordinador de la sala. La aplicación no crea Dots personales ni sincroniza sus sesiones, instrucciones o memoria.
+Dot Chat abre una ventana de escritorio con una interfaz web local en `127.0.0.1`. «Dekaz» identifica al coordinador local. **Mi Dot de ChatGPT** permite que tu Dot personal participe desde tu PC. Sus intervenciones llevan la etiqueta **Canal de mi Dot**.
 
 ## Empezar
 
 1. Con Python 3.11 o posterior y Git, abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde la carpeta del kit. Indica la raíz de un repositorio local con rama y al menos un commit. Una sola instalación sirve para varios proyectos.
-2. En **Vincular proyecto Git**, describe el objetivo si lo conoces. Deja marcada **Configurar el equipo automáticamente según el proyecto**. El alta crea el estado local del kit si falta. Conserva la configuración de un proyecto ya incorporado.
+2. Elige **Proyecto local** o **GitHub** y describe el objetivo si lo conoces. Deja marcada la configuración automática del equipo. El alta crea el estado local del kit si falta. Conserva la configuración de un proyecto ya incorporado.
 3. En **Conexiones, automatización y consumo**, comprueba los proveedores, modelos y límites. Puedes compartir una conexión o elegir una distinta en **Configurar agente**. La coordinación automática de encargos viene activada por defecto.
 4. Escribe **Mejorad este proyecto** en un mensaje nuevo, sin menciones y sin responder a otro mensaje. Deja abierta la aplicación mientras el equipo trabaja.
 
 | Si quieres… | Usa… | Qué sucede |
 | --- | --- | --- |
 | Consultar el avance | «Dekaz, ¿cómo va?» o «¿Qué falta?» | Dekaz consulta el estado local sin consumir una intervención ni interrumpir la tarea. |
-| Comparar opciones sin editar | «¿Qué mejorarías?» o **+ → Revisar sin hacer cambios** | Se comentan las evidencias. La búsqueda queda en modo de lectura. |
+| Comparar opciones sin editar | «Revisa este repositorio», «@Vega analiza el proyecto» o **+ → Revisar sin hacer cambios** | Se muestra la versión de Git y los hallazgos locales antes del debate, incluso si falta una conexión para responder. |
 | Buscar y priorizar | **Buscar mejoras** | El equipo compara hasta cuatro opciones. Con delegación activa, el coordinador puede empezar la primera corrección verificable. |
 | Encargar una mejora | «Mejorad este proyecto» | El equipo busca un hallazgo comprobable. Una objeción técnica puede aplazarlo. |
 | Elegir el alcance personalmente | **Definir manualmente** o **Ajustar propuesta** | Indica archivo, criterios y responsables. **Autorizar e iniciar mejora** habilita ese trabajo. Para delegar los turnos restantes usa **Continuar automáticamente**. |
-| Hablar con alguien | `@nombre`, una respuesta directa o `@equipo` | Abre una conversación. Las menciones tienen prioridad y los relevos se limitan por las preferencias y el presupuesto de la ronda. |
+| Hablar con alguien | `@nombre`, una respuesta directa o `@equipo` | Las menciones dirigen la conversación. Una petición de revisión dirigida puede iniciar una inspección de lectura. |
+
+## Trabajar con GitHub
+
+1. Abre **GitHub** en la lista de proyectos o en el panel del equipo. Se comprueba la cuenta de [GitHub CLI](https://cli.github.com/) de este PC. Si falta la sesión en Windows, pulsa **Conectar con GitHub**, sigue la ventana de GitHub CLI y pulsa **Comprobar conexión**. En una terminal puedes usar `gh auth login --hostname github.com --web --git-protocol https`. Evita pegar tokens en el chat.
+2. Busca entre tus repositorios y los de tus organizaciones, o pega una URL de GitHub o `propietario/repositorio`. **Clonar y abrir sala** crea una copia de la rama predeterminada bajo la carpeta privada de datos y configura el equipo. Si esa copia ya existe se reutiliza tal como está, sin actualizar ni sobrescribir tu trabajo. También puedes vincular una copia existente con **Proyecto local** si tiene un origen `origin` de GitHub.
+3. En **Proyecto de esta sala** puedes consultar archivos de texto versionados de la copia local. Pide al equipo que la revise o encárgale una mejora desde el chat. Las operaciones del equipo siguen las preferencias de delegación y de proveedores del proyecto, incluso en repositorios privados.
+4. Para compartir la versión integrada, abre **GitHub → Proyecto de esta sala**. Comprueba el repositorio, la cuenta y el commit. **Publicar en una rama nueva** envía ese commit y sus antecesores pendientes si tienes permiso, y comprueba la referencia resultante. La rama principal remota queda intacta. No se suben la base del chat ni la rama independiente de estado. Revisa los datos del historial antes de publicar. Si hay cambios sin confirmar, historial divergente o combinado, o contenido que no se puede comprobar, la publicación queda bloqueada.
+
+## Coordinar desde tu Dot personal
+
+1. Concede a tu Dot acceso al PC desde la aplicación de escritorio de ChatGPT siguiendo la [guía de OpenAI](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot).
+2. En el panel del equipo pulsa **Mi Dot de ChatGPT → Activar en esta sala**. Usa **Copiar instrucciones** y **Abrir mi Dot**. Pega las instrucciones en tu conversación con el Dot. La aplicación no envía ese mensaje por ti ni importa tu cuenta o tu memoria.
+3. Tu Dot puede leer el estado de la sala, ver el equipo y los últimos doce mensajes abreviados, comentar prioridades, convocar a `@equipo` o a participantes concretos y pedir una inspección. Con la delegación activa también puede buscar una mejora e iniciar el flujo habitual con los proveedores configurados. El canal no concede acceso a las acciones de publicación o aprobación manual. Una petición aceptada puede consumir saldo.
+
+El intercambio se hace mediante `estado.json` y `decision.json` en una carpeta temporal distinta por sala. Las indicaciones se validan contra el turno, el proyecto y la revisión. Otros procesos del mismo usuario podrían acceder a esa carpeta. La etiqueta identifica la vía de entrada y no autentica al remitente. **Desconectar** o cerrar la aplicación desactiva el canal. Al abrir otra sesión debes copiar las nuevas instrucciones. El canal no programa una vigilancia en ChatGPT.
 
 ## Quién participa
 
@@ -34,7 +49,7 @@ En una tarea automática, el ejecutor o la persona revisora pueden pedir una **c
 2. **Delegación.** En **Conexiones, automatización y consumo**, activa la coordinación y **Delegar las decisiones en Dekaz** para todos los proyectos vinculados a esos datos locales. Esto permite compartir el archivo de la tarea y sus cambios con las conexiones configuradas sin confirmar cada archivo, con posible consumo de saldo. El parámetro `--delegate` habilita esta preferencia si aún no has elegido una política. Desmarcarla y guardar prevalece en los siguientes arranques. Sin delegación se conserva el permiso por tarea para conexiones externas. Una consulta inicial ya puede consumir llamadas.
 3. **Cambio aislado.** Se admite un archivo de texto ordinario ya versionado de hasta 96.000 bytes por tarea. Se excluyen rutas sensibles, ocultas y extensiones incompatibles. La aplicación valida el cambio y crea una rama `chat/CHAT-…` con un índice temporal. No aplica el parche sobre tus archivos de trabajo. Si el hallazgo tiene una regla comprobable, se contrasta la edición con el punto original.
 4. **Revisión independiente.** Otro participante recibe la versión exacta y el cambio. Un rechazo devuelve el motivo al equipo para corregirlo. El chat se detiene tras dos rechazos de la misma tarea. Las pruebas y decisiones se identifican por los eventos correspondientes. Puedes ver los detalles técnicos con el botón de registro.
-5. **Integración.** Con delegación, Dekaz contrasta el cambio real con el hallazgo y la versión aprobada. Puede integrar una espera acotada y comprobada, una corrección de documentación interna o una inicialización aislada de estado mutable en una función privada. Los cambios grandes, sensibles o de efecto incierto quedan en **Mejora revisada** para que puedas **Ver cambios**, **Pedir ajustes** o confirmar la integración. Solo se admite un avance rápido local en la rama de destino activa, con el directorio limpio y las versiones previstas. El kit comprueba la ascendencia y el contenido integrado antes de cerrar. La integración no publica en GitHub.
+5. **Integración.** Con delegación, Dekaz contrasta el cambio real con el hallazgo y la versión aprobada. Puede integrar una espera acotada y comprobada, incluidas pruebas de regresión aisladas añadidas en la misma clase, una corrección de documentación interna o una inicialización aislada de estado mutable en una función privada. Reevalúa una entrega automática pendiente al activar la delegación o actualizar la política, sin repetir las llamadas. Los cambios grandes, sensibles o de efecto incierto quedan en **Mejora revisada** con el motivo. Solo se admite un avance rápido local en la rama de destino activa, con el directorio limpio y las versiones previstas. El kit comprueba la ascendencia y el contenido integrado antes de cerrar. La integración no publica en GitHub.
 
 Las comprobaciones de Python, JSON y texto son estáticas. Para un hallazgo de espera de procesos hay además un ensayo aislado con procesos de prueba controlados. Ese ensayo no ejecuta el código del proyecto. Si necesitas pruebas funcionales, ejecútalas sobre la versión revisada en un entorno autorizado antes de integrar. La aprobación de un agente no demuestra que se haya ejecutado la batería de pruebas del proyecto.
 

@@ -51,8 +51,70 @@ def execute_requested(text):
         r"(?:,? por favor)?", text))
 
 
+def _plain(text):
+    query = unicodedata.normalize("NFKD", text.casefold())
+    query = "".join(c for c in query if not unicodedata.combining(c))
+    return " ".join(query.strip(" ¿¡.!?").split())
+
+
+_PROJECT = (r"(?:(?:el|este|mi|nuestro|tu) )?(?:propio )?(?:proyecto|codigo|repo(?:sitorio)?)"
+            r"(?: (?:actual|local|vinculado|de esta sala|del chat|completo|entero))?")
+_REVIEW_VERB = r"(?:(?:revis|analiz|inspeccion|examin|comprueb|comprob|mir)(?:a|as|ad|ar|es|eis|en)|analices|analiceis)"
+_DIRECT_REVIEW = re.compile(
+    r"(?:(?:pero|pues|entonces|dekaz|por favor|ahora|solo|a ver),? )*"
+    r"(?:(?:(?:me |lo )?(?:puedes|podeis|podrias|podriais|tienes que|teneis que|debes|hay que|"
+    r"quiero que|necesito que|te pido que|lo que tienes que hacer es) )?(?:tu )?"
+    + _REVIEW_VERB + r"(?:me)? (?:tu )?(?:a fondo |todo )?" + _PROJECT
+    + r"|" + _PROJECT + r" (?:lo )?(?:tienes que|teneis que|debes|hay que) (?:revisar|analizar|inspeccionar)"
+    r"|(?:haz|haced|hazme) (?:una? )?(?:revision|analisis|inspeccion) (?:de |del )" + _PROJECT + r")"
+    r"(?: tu)?(?: ahora| a fondo|,? por fa(?:vor)?| sin (?:hacer cambios|modificar nada|tocar nada)|"
+    r" y (?:dime|dinos|decirme) que (?:ves|mejorarias|encuentras|cambiarias)|"
+    r" cuando te lo (?:digo|pida|pido)(?:,? no cuando [^?!.]{1,80})?)?"
+)
+_CLARIFICATION = re.compile(
+    r"(?:eso|eso mismo|haz esa revision|(?:revis|analiz|inspeccion)alo(?: tu)?(?: ahora)?|"
+    r"(?:es sobre |hablo de |me refiero a |me refiero al |es )?" + _PROJECT + r")"
+)
+_ACCESS_REQUEST = re.compile(
+    r"\b(?:no (?:tengo|tenemos|dispongo de) acceso|no (?:puedo|podemos) (?:ver|acceder|inspeccionar|leer|revisar)|"
+    r"adjunta(?:s|me)?|comparte(?:s|me)?|enviame|sube|pega|habilita el acceso|abre el menu)\b"
+)
+
+
+def _review_query(text):
+    # Mention validation and recipient selection still belong to the supervisor.
+    return re.sub(r"^(?:@[\w-]+[:,]?\s+)+", "", _plain(text)).lstrip("¿¡")
+
+
+def _about_access(query):
+    return bool(_ACCESS_REQUEST.search(query) and
+                re.search(r"\b(?:repo(?:sitorio)?|proyecto|archivos?|codigo|revisar sin hacer cambios)\b", query))
+
+
+def conversation_request(room, text, reply=None, *, before=None):
+    """Short follow-ups only refer to an unresolved review in this room."""
+    if not reply and requested(text):
+        return True
+    query = _review_query(text)
+    if reply and _DIRECT_REVIEW.fullmatch(query):
+        return True
+    if not _CLARIFICATION.fullmatch(query):
+        return False
+    recent = [e for e in room.events(12) if before is None or e["id"] < before]
+    last = next((e for e in reversed(recent)
+                 if e.get("member") or e.get("human") or e.get("inspection") or e.get("personal_dot")), {})
+    if not last.get("member") or last.get("consult_for") or (reply and reply != last["id"]):
+        return False
+    suggestion = _plain(last["text"])
+    return bool(_about_access(suggestion) or re.search(
+        r"\b(?:revisar sin hacer cambios|revisa el proyecto|(?:que |puedo )(?:revise|revisar|analizar) "
+        + _PROJECT + r")\b", suggestion))
+
+
 def requested(text):
     if execute_requested(text) or verification_requested(text) or delegation_requested(text):
+        return True
+    if _DIRECT_REVIEW.fullmatch(_review_query(text)):
         return True
     text = " ".join(text.casefold().strip(" ¿¡.!?").split())
     if text in ("solo analiza", "sólo analiza", "solo revisa", "sólo revisa"):
@@ -90,6 +152,9 @@ def team(room, message):
     candidates = inspect_candidates(room.root, sha, include_docs="docs" in config["brief"]["needs"],
                                     withdrawn=state.get("withdrawn", ()), history=state.get("history", ()))
     report = candidates[0]
+    turn = dict(message=message, step=0, state=status["state_commit"], sha=sha, report=report, candidates=candidates)
+    # The local result is useful even if a profile, credential or round allowance is missing.
+    _record_inspection(room, turn)
     needs = task_needs(room, report)
     plan = plan_for(config, needs)
     members = room.store.members
@@ -104,8 +169,7 @@ def team(room, message):
     lead = choose(plan["execute"])
     reviewer = choose([plan["verify"]])
     check(lead != reviewer, "Falta una revisión independiente.")
-    return dict(message=message, lead=lead, reviewer=reviewer, step=0, state=status["state_commit"],
-                sha=sha, report=report, candidates=candidates, needs=needs)
+    return dict(turn, lead=lead, reviewer=reviewer, needs=needs)
 
 
 def validate(room, turn, status):
@@ -396,6 +460,19 @@ def _shortlist(turn):
     return "\n".join(lines)
 
 
+def _record_inspection(room, turn):
+    if turn.get("inspected"):
+        return
+    report = turn["report"]
+    coverage = " · muestra parcial" if report.get("partial") else ""
+    visible = ("goal", "area", "path", "line", "priority", "occurrences", "actionable", "editable")
+    options = [{k: r[k] for k in visible if k in r} for r in turn.get("candidates", ())]
+    room.event("Inspección local", f"{turn['sha'][:10]} · {report['count']} archivos{coverage}\n" + _shortlist(turn),
+               key=f"inspect-{turn['message']}-{turn['sha']}", inspection=True, revision=turn["sha"], exit_code=0,
+               path=report["path"], line=report["line"], options=options)
+    turn["inspected"] = True
+
+
 def prepare(room, turn, prompt):
     step = turn["step"]
     peer = room.store.members[turn["lead" if step == 1 else "reviewer"]]["name"]
@@ -412,14 +489,7 @@ def prepare(room, turn, prompt):
                                                 history=state.get("history", ()))
         turn["report"] = turn["candidates"][0]
     report = turn["report"]
-    if not turn.get("inspected"):
-        coverage = " · muestra parcial" if report.get("partial") else ""
-        visible = ("goal", "area", "path", "line", "priority", "occurrences", "actionable", "editable")
-        options = [{k: r[k] for k in visible if k in r} for r in turn.get("candidates", ())]
-        room.event("Inspección local", f"{turn['sha'][:10]} · {report['count']} archivos{coverage}\n" + _shortlist(turn),
-                   key=f"inspect-{message}", inspection=True, revision=turn["sha"], exit_code=0,
-                   path=report["path"], line=report["line"], options=options)
-        turn["inspected"] = True
+    _record_inspection(room, turn)
     # A strict allowlist keeps future metadata, symbols, paths and source out of the consultation.
     fields = ("fact", "goal", "language", "is_test", "priority", "occurrences", "actionable")
     prompt["evidence"] = {k: report[k] for k in (*fields, "criteria", "line", "count", "partial") if k in report}
@@ -481,7 +551,8 @@ def _claims_action(text):
 
 def chat_text(room, turn, text):
     """Do not turn a conversational response into an unverified action or verdict."""
-    if not _claims_action(text):
+    missing = _about_access(_plain(text))
+    if not _claims_action(text) and not missing:
         return text
     if turn and turn.get("report"):
         r = turn["report"]
@@ -492,11 +563,13 @@ def chat_text(room, turn, text):
             peer = room.store.members[turn["lead"]]["name"]
             return f"@{peer}, revisaría la línea {r['line']}. {r['fact']} ¿Cómo comprobaríamos el caso normal?"
         return f"Propongo {r['criteria'][0].lower()}. También conviene {r['criteria'][1].lower()}."
+    if missing:
+        return "El proyecto ya está vinculado a esta sala. Pídeme «revisa el proyecto» y consultaré su versión de Git."
     parts = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
     supported = [part for part in parts if _PROPOSED_CHECK.match(part) and not _claims_action(part)]
     remaining = " ".join(supported)
     return remaining if remaining and not _claims_action(remaining) else (
-        "Para inspeccionar el proyecto, abre el menú + y elige «Revisar sin hacer cambios»."
+        "Aún no puedo confirmar ese resultado. Puedes pedirme «revisa el proyecto» en este chat."
     )
 
 

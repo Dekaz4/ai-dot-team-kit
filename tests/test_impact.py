@@ -43,15 +43,17 @@ class Decision(unittest.TestCase):
         result, reason = impact.assess(self.room, task, work)
         self.assertEqual(result, manual, reason)
         self.assertTrue(reason)
+        return reason
 
     def test_isolated_dashboard_timeout_needs_current_probe(self):
         self.inspect()
         fixed = self.DASHBOARD.replace("check=True", "check=True, timeout=10")
         self.decide(fixed, manual=False)
-        self.decide(fixed.replace("10", "20"), manual=True, tested=False)
+        reason = self.decide(fixed.replace("10", "20"), manual=True, tested=False)
+        self.assertIn("proceso de ensayo", reason)
         self.decide(fixed.replace("10", "30"), manual=True, stale=True)
         self.decide(fixed.replace("10", "0.00001"), manual=True)
-        self.decide(fixed.replace("10", "36000"), manual=True)
+        self.assertIn("36000 s", self.decide(fixed.replace("10", "36000"), manual=True))
 
     def test_extra_changes_and_weakened_tests_are_not_small(self):
         self.inspect()
@@ -64,6 +66,48 @@ class Decision(unittest.TestCase):
                 self.decide(change, manual=True)
         (self.room.root / "another.txt").write_text("outside scope", encoding="utf8")
         self.decide(fixed, manual=True)
+
+    def test_timeout_plus_new_regression_tests_in_the_same_test_class(self):
+        original = """import subprocess
+import unittest
+class Checks(unittest.TestCase):
+    def git(self, *args):
+        return subprocess.check_output(['git', *args], cwd=self.repo, stderr=subprocess.PIPE).strip()
+
+    def test_existing(self):
+        self.assertTrue(self.repo)
+"""
+        self.inspect("tests/test_checks.py", original)
+        fixed = original.replace("import unittest", "import unittest\nfrom unittest.mock import patch")
+        fixed = fixed.replace("stderr=subprocess.PIPE", "stderr=subprocess.PIPE, timeout=10")
+        changes = """
+    def test_timeout(self):
+        command = ['git', 'status', '--short']
+        error = subprocess.TimeoutExpired(command, 10)
+        with patch.object(subprocess, 'check_output', side_effect=error) as run:
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                self.git('status', '--short')
+        run.assert_called_once_with(command, cwd=self.repo, stderr=subprocess.PIPE, timeout=10)
+        self.assertIs(caught.exception, error)
+
+    def test_status(self):
+        self.assertEqual(self.git('config', '--get', 'user.name'), b'Test')
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.git('config', '--local', '--get', 'foo.missing')
+        self.assertEqual(caught.exception.returncode, 1)
+"""
+        self.assertIn("estática", self.decide(fixed + changes, manual=False))
+        for unsafe in (changes.replace("'status', '--short'", "'push', 'origin'"),
+                       changes.replace("test_status", "test_existing"),
+                       changes.replace("def test_status", "@run_on_import()\n    def test_status"),
+                       changes.replace("command =", "self.command ="),
+                       changes.replace("patch.object(subprocess", "patch.object(other"),
+                       changes.replace("side_effect=error", "side_effect=os.remove"),
+                       changes.replace("self.git('status', '--short')", "self.elsewhere()"),
+                       changes + "        subprocess.run(['example'])\n",
+                       changes + "import os\n"):
+            with self.subTest(change=unsafe[-40:]):
+                self.assertIn("el ensayo no cubre", self.decide(fixed + unsafe, manual=True))
 
     def test_sensitive_location_and_mode_change(self):
         fixed = self.DASHBOARD.replace("check=True", "check=True, timeout=10")
