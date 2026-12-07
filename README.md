@@ -6,7 +6,7 @@ Chat de escritorio para coordinar agentes de desarrollo y revisar cambios en Git
 
 [Guía de Dot Chat](CHAT.md) · [Ejemplo de conversación](examples/conversacion.html) · [Guía para el coordinador](DEKAZ.md)
 
-El recorrido de prueba se verificó con dos agentes de Codex mediante un puente supervisado. Los conectores de proveedores externos están pendientes de validación en línea. Las sesiones y la memoria de los Dots personales no se importan.
+Las pruebas del flujo completo usan proveedores simulados. Consulta la guía para configurar las conexiones de tu equipo.
 
 ## Inicio rápido
 
@@ -21,11 +21,15 @@ La demo utiliza un repositorio temporal. Para trabajar con un repositorio propio
 
 ## Chat de escritorio
 
-En cualquier grupo vinculado, escribe **Sigue mejorando esto** o pulsa **Consultar al equipo**. El responsable del proyecto pide una revisión independiente, se inspecciona una muestra local de código versionado y ambos comentan una propuesta en el chat. **Preparar mejora** permite revisar el borrador cuando el archivo es compatible. Las tres intervenciones consumen presupuesto. El cambio de código requiere autorización.
+Abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde la carpeta del kit. Elige la raíz de un repositorio local con al menos un commit. La interfaz web local abre una ventana de escritorio y conserva los datos fuera del proyecto. Al vincularlo, indica el objetivo si lo conoces y deja activada la configuración automática del equipo. En una sala existente, usa **Analizar equipo** entre tareas.
 
-Abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde esta carpeta para vincular un proyecto local ya incorporado. Pulsa **Añadir agente** y configura su conexión. Puedes escribir directamente al agente indicado sobre el cuadro de texto. Para dar la palabra a varios, escribe sus menciones en orden, por ejemplo `@Iria @Brais revisad cómo tratar los decimales`. Cada participante recibe el resultado anterior. La instalación requiere Python con Tk y Git. Consulta la [guía de uso, permisos y recuperación](CHAT.md) antes de conectar un proveedor. El motor portátil sigue funcionando por separado.
+- **«¿Qué mejorarías?»** inicia una consulta de lectura y deja una propuesta si encuentra un archivo apto.
+- **«Mejorad este proyecto»** encarga una mejora. Con la coordinación automática activada, el equipo trabaja por turnos en una rama aislada tras obtener los permisos necesarios. Si hace falta, pide una consulta especializada de solo lectura. La misma persona revisora comprueba las correcciones de cada versión.
+- **Mejora revisada** permite ver el cambio, pedir ajustes o confirmar **Integrar en main**. El botón utiliza la rama configurada. La integración local requiere un avance rápido seguro. Publicar en GitHub es una operación aparte.
 
-**Una copia del motor sirve para todos tus repositorios Git.** Cada proyecto conserva su configuración, su mejora activa y sus decisiones en una rama independiente llamada `team-state`. Durante el piloto solo hay una mejora y un turno de escritura simultáneos por proyecto.
+Las consultas pueden consumir llamadas aunque todavía no hayas autorizado compartir el archivo. Consulta la [guía de conexiones, permisos, pruebas y recuperación](CHAT.md). La aplicación local no se sincroniza con una cuenta de Dots personales.
+
+**Una copia del motor sirve para todos tus repositorios Git.** Cada proyecto conserva su configuración, su mejora activa y sus decisiones en una rama independiente llamada `team-state`. Durante el piloto hay una sola mejora activa y un solo turno simultáneo por proyecto, incluidas las asesorías.
 
 ## Empezar con Dekaz
 
@@ -107,7 +111,9 @@ Todas las escrituras aceptan `--input archivo.json` o `--input -` para leer JSON
 |---|---|
 | `status` | Separa `available`, `required` y `running`. Muestra responsable, fase, versión, consumo, pausa y último dictamen. |
 | `start` | Recibe `op` y `task`. Elige participantes dentro del equipo ya disponible. |
-| `step` | Reclama un turno, entrega el resultado o registra un fallo técnico. |
+| `step` | Reclama un turno, entrega el resultado o registra un fallo técnico. También admite consultas de solo lectura. |
+| `changes` | Recibe `op`, `task`, `sha` y `reason` para pedir ajustes a la versión aprobada antes de integrar. Requiere margen para corregir, revisar y cerrar. Mantiene el revisor. |
+| `withdraw` | Recibe `op`, `task`, `sha`, `reason` y `stopped=true`. Archiva un bloqueo acreditado en pausa manual sin primera entrega, dictamen, turno ni límites agotados. Se registra aparte de las integraciones. |
 | `pause` | Recibe `op` y `reason`. Invalida cualquier turno en curso. |
 | `resume` | Recibe `op`, `reason` y `stopped=true` tras constatar la detención anterior. |
 | `reconcile` | Regenera vistas, detecta vencimientos y pone el proyecto en pausa si el turno expiró. Con `revalidate=true` y `task` puede devolver una integración modificada a revisión. |
@@ -136,6 +142,12 @@ Repite el patrón con el perfil y la fase de cada nuevo turno. Usa un nuevo `run
 | `execute` | Incluye `sha` con el commit completo, descendiente de la versión anterior y con cambios efectivos. Si hay varios responsables, entregan por orden. |
 | `verify` | Incluye `sha` igual al entregado, pruebas en `evidence` y `decision` con `approve` o `reject`. Con un rechazo, `fixes` permite especificar solo los perfiles ejecutores que deben corregir. |
 | `close` | Ejecuta el cierre después de integrar. El programa consulta el destino real y verifica ascendencia e igualdad del árbol. |
+
+### Consulta especializada
+
+Entre turnos de `execute` o `verify`, usa `step` con `action=claim`, la fase y el perfil responsables vigentes, un actor asesor distinto y los campos adicionales `advice` (identificador único de la consulta), `topic` (tema sin datos confidenciales) y `sha` (versión actual completa). La consulta ocupa un turno con vencimiento y consume una ejecución. El motor reserva margen para completar el ciclo.
+
+Termina la consulta con `step` y los campos habituales `op`, `task`, `run`, `token`, `evidence` y `action=finish` o `action=fail`. El asesor solo aporta un diagnóstico. La fase, la responsabilidad y la composición del equipo se conservan.
 
 ## Límites y recuperación
 

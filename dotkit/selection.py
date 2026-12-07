@@ -92,11 +92,14 @@ def validate_profile(key, profile):
     _items(profile, "tools")
 
 
-def _covers(groups, initial):
+def _covers(groups, initial, visits):
     """Explora coberturas por la necesidad con menos candidatos, sin depender del orden."""
     pending = [frozenset(initial)]
     seen = set()
     while pending:
+        if not visits[0]:
+            return
+        visits[0] -= 1
         chosen = pending.pop()
         if chosen in seen:
             continue
@@ -152,6 +155,19 @@ def select_team(brief: dict, profiles: dict | None = None) -> dict:
         raise ValueError("Perfiles obligatorios sin cobertura: " + ", ".join(
             f"{k} ({blocked.get(k, 'no disponible')})" for k in sorted(require - eligible)))
 
+    # Equivalent optional executors cover the same groups. The cheaper one wins
+    # every tie. Preserve preferred, mandatory, dual-role and already fixed identities.
+    if profiles is None:
+        representatives = {}
+        for k in sorted(eligible - require - prefer, key=lambda k: (pool[k]["cost"], k)):
+            p = pool[k]
+            if "verify" not in p["phases"] and "execute" in p["phases"]:
+                signature = (frozenset(p["skills"]), frozenset(p["phases"]), k in graphic_only)
+                if signature in representatives:
+                    eligible.remove(k)
+                else:
+                    representatives[signature] = k
+
     def supports(phase, candidates):
         return {k for k in candidates if phase in pool[k]["phases"]}
 
@@ -185,8 +201,13 @@ def select_team(brief: dict, profiles: dict | None = None) -> dict:
 
     best = None
     min_cost = None
+    # A deterministic work allowance keeps a user-defined catalogue from
+    # enumerating an exponential number of combinations. Never truncate a team.
+    visits = [20000]
     high = "high" in (brief["complexity"], brief["risk"])
     for reviewer in sorted(reviewers):
+        if not visits[0]:
+            break
         # El revisor de esta mejora nunca figura entre sus implementadores.
         jobs = [(makers[s] & active) - {reviewer} for s in sorted(task)]
         groups = [definers, closers, *jobs]
@@ -205,14 +226,21 @@ def select_team(brief: dict, profiles: dict | None = None) -> dict:
             for common in options & auditors:
                 groups.append((options | auditors) - {common})
         fixed = set(pool) if profiles is not None else require
-        for team in _covers(groups, fixed | {reviewer}):
+        for team in _covers(groups, fixed | {reviewer}, visits):
+            if best and len(team) > best[0][0]:
+                continue
             total = cost(team)
             min_cost = total if min_cost is None else min(min_cost, total)
             if budget is not None and total > budget:
                 continue
-            for workers in _covers([g & team for g in jobs], set()):
+            for workers in _covers([g & team for g in jobs], set(), visits):
                 for define in sorted(definers & team):
+                    if not visits[0]:
+                        break
                     for close in sorted(closers & team):
+                        if not visits[0]:
+                            break
+                        visits[0] -= 1
                         live = workers | {reviewer, define, close}
                         score = (len(team), len(live), len(workers), -len(prefer & team),
                                  -len((prefer | require) & live),
@@ -223,6 +251,8 @@ def select_team(brief: dict, profiles: dict | None = None) -> dict:
                             plan = dict(define=define, execute=sorted(workers), verify=reviewer, close=close)
                             best = score, team, plan, live
     if best is None:
+        if not visits[0]:
+            raise ValueError("Búsqueda de equipo incompleta. Acota la tarea o las alternativas de perfiles.")
         if min_cost is not None:
             raise ValueError(f"Presupuesto insuficiente ({budget}). Coste mínimo viable: {min_cost}.")
         raise ValueError("Falta un revisor independiente de quienes ejecutan la mejora.")
@@ -238,4 +268,6 @@ def select_team(brief: dict, profiles: dict | None = None) -> dict:
                     profile["deliverable"] += " Incluir regresiones y casos adversos."
     warnings = [f"Preferencia {k} sin aplicar: {blocked.get(k, 'sin función necesaria o viable')}."
                 for k in sorted(prefer - (team & eligible))]
+    if not visits[0]:
+        warnings.append("Se alcanzó el límite de búsqueda. El equipo cubre los requisitos, pero podría haber otras combinaciones.")
     return dict(profiles=selected, plan=plan, cost=cost(team), active_cost=cost(live), warnings=warnings)

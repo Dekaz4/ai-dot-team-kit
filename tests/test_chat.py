@@ -381,6 +381,49 @@ class ChatTest(unittest.TestCase):
         self.assertIsNone(self.r.d["work"])
         self.assertEqual(self.r.events()[-1]["revision"], sha)
 
+    def test_frozen_participants_and_candidate_recovery(self):
+        self.start()
+        versions = {mid: m["version"] for mid, m in self.db.members.items()}
+        with self.assertRaises(ValueError):
+            self.db.update_member(self.b)
+        with self.assertRaises(ValueError):
+            self.db.apply_provider_to_all("openai", "auto")
+        self.assertEqual(versions, {mid: m["version"] for mid, m in self.db.members.items()})
+        self.propose("def quantity(n):\n    return n + 1\n")
+        with patch("dotchat.gitops.publish", side_effect=ValueError("interrupted")):
+            with self.assertRaisesRegex(ValueError, "interrupted"):
+                self.r.apply()
+        tip = self.r.d["job"]["candidate"][0]
+        before = self.r.last_human()
+        with self.assertRaisesRegex(ValueError, "Recupera"):
+            self.sv.send(self.r, "para")
+        self.assertEqual(self.r.last_human(), before)
+        self.reset()
+        self.assertEqual(self.r.apply()["task"]["head"], tip)
+
+    def test_prevent_publishing_previously_rejected_tree_on_adjustment(self):
+        from dotchat import automation
+        from dotchat.gitops import git as repo_git
+        self.start()
+        original = "def quantity(n):\n    return n + 1\n"
+        self.propose(original)
+        self.r.apply()
+        self.review("reject")
+        self.r.apply()
+        self.propose("def quantity(n):\n    return n + 2\n")
+        self.r.apply()
+        self.review("approve")
+        accepted = self.r.apply()["task"]["head"]
+        automation.changes(self.r, accepted, "Mantener el comportamiento anterior para enteros")
+        self.r.d["work"]["auto"] = False
+        self.propose(original)
+        with self.assertRaisesRegex(ValueError, "rechazado"):
+            self.r.apply()
+        self.assertNotIn("candidate", self.r.d["job"])
+        self.assertEqual(repo_git(self.r.root, "rev-parse", self.r.d["work"]["ref"]), accepted)
+        discard(self.r)
+        self.assertIsNone(self.r.d["job"])
+
     def test_two_rejections_and_same_reviewer(self):
         self.start()
         for i in (1, 2):
@@ -390,9 +433,15 @@ class ChatTest(unittest.TestCase):
             self.assertEqual(self.r.d["job"]["mid"], self.b)
             self.r.apply()
         self.assertTrue(self.r.status()["paused"])
+        self.assertFalse(self.r.d["work"]["auto"])
+        self.assertIn("Dos rechazos", self.r.d["work"]["review_stop"])
+        notice = self.r.events()[-1]["text"]
+        for cycle in (1, 2):
+            self.assertIn(f"Revisión {cycle} ·", notice)
         self.reset()
         with self.assertRaises(ValueError):
             self.sv.resume(self.r, confirmed=True)
+        self.assertEqual(sum(e["text"] == notice for e in self.r.events()), 1)
         with self.assertRaises(ValueError):
             self.sv.begin(self.r, self.a)
 

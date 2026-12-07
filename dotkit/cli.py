@@ -17,7 +17,7 @@ from .selection import CATALOG
 from .store import Store, Conflict, StoreError
 from .views import description, render, status
 
-COMMANDS = ("doctor", "catalog", "inspect", "propose", "adopt", "start", "step", "status",
+COMMANDS = ("doctor", "catalog", "inspect", "propose", "adopt", "start", "step", "status", "changes", "withdraw",
             "pause", "resume", "reconcile", "validate", "reteam", "dashboard")
 
 

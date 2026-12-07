@@ -1,87 +1,70 @@
-# Dot Chat · Mensajería Multiagente para Equipos de Código
+# Dot Chat · Guía de trabajo en equipo
 
-Una instalación sirve para todos tus repositorios Git. La aplicación abre una **interfaz moderna estilo Telegram / WhatsApp** en ventana nativa de escritorio (sin dependencias externas, servida localmente en `127.0.0.1` con token efímero de sesión y SSE en tiempo real). El historial y la bóveda de APIs cifrada con **Windows DPAPI** se guardan localmente en `~/.dotchat`. Todo cambio formal de código sigue gobernado por el motor de AI Dot Team Kit 1.1.1.
+Dot Chat abre una ventana de escritorio con una interfaz web local en `127.0.0.1`. El nombre «Dekaz» identifica al coordinador de la sala. La aplicación no crea Dots personales ni sincroniza sus sesiones, instrucciones o memoria.
 
-## Abrir la aplicación
+## Empezar
 
-1. En Windows con Python 3.11+, abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA`.
-2. Pulsa **＋ Vincular proyecto Git** y elige la raíz de un repositorio con un commit inicial. Si aún no usa el kit, Dot Chat inspecciona el proyecto y prepara la configuración y los perfiles iniciales.
-3. Pulsa **🔑 APIs** para configurar tus conexiones. El modo **Gratis** usa modelos gratuitos de **OpenRouter** y **Ollama** local. Puedes incluir **Gemini** o **Groq** como proveedor prioritario si tu cuenta tiene capa gratuita. Al abrir la ficha de un agente puedes asignarle un proveedor explícito y probar su conexión.
-4. Escribe con naturalidad en el chat:
-   - Usa **@nombre** para dirigirte a un agente o **@equipo** para iniciar un debate entre todos los especialistas del grupo.
-   - Si un agente menciona a otro compañero (`@Brais, ¿cómo ves este caso?`), el coordinador cede la palabra automáticamente (con tope configurable de relevos).
-   - Escribe **#ruta/archivo.py** (o usa el botón `＋`) para adjuntar archivos reales del repositorio al contexto de conversación.
-   - Cambia entre los temas **✨ Pastel**, **💙 Telegram** y **🌙 Oscuro** desde el botón superior.
-5. Para cambios controlados en código, pulsa **🚀 Nueva mejora** (o **🔍 Revisar repo** y luego **Preparar mejora**). Admite archivos de código y web (`.py`, `.ts`, `.js`, `.html`, `.css`, `.json`, `.md`, `.sql`, etc.) de hasta 96 KB, tanto con archivo completo como mediante bloques `SEARCH / REPLACE`. Examina el diff coloreado directamente en la tarjeta del chat antes de confirmar.
-6. Una vez aprobada la revisión independiente, integra la rama `chat/CHAT-...` conservando su SHA y pulsa **Verificar integración** en el panel derecho.
+1. Con Python 3.11 o posterior y Git, abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde la carpeta del kit. Indica la raíz de un repositorio local con rama y al menos un commit. Una sola instalación sirve para varios proyectos.
+2. En **Vincular proyecto Git**, describe el objetivo si lo conoces. Deja marcada **Configurar el equipo automáticamente según el proyecto**. El alta crea el estado local del kit si falta. Conserva la configuración de un proyecto ya incorporado.
+3. En **Conexiones, automatización y consumo**, comprueba los proveedores, modelos y límites. Puedes compartir una conexión o elegir una distinta en **Configurar agente**. La coordinación automática de encargos viene activada por defecto.
+4. Escribe **Mejorad este proyecto** en un mensaje nuevo, sin menciones y sin responder a otro mensaje. Deja abierta la aplicación mientras el equipo trabaja.
 
-```powershell
-python -m tkinter
-python -B dotkit.pyz validate --repo C:\Proyectos\Importador
-python -B -m dotchat --repo C:\Proyectos\Importador
+| Si quieres… | Usa… | Qué sucede |
+| --- | --- | --- |
+| Consultar el avance | «Dekaz, ¿cómo va?» o «¿Qué falta?» | Dekaz consulta el estado local sin consumir una intervención ni interrumpir la tarea. |
+| Conocer una propuesta | «¿Qué mejorarías?» o **Buscar una mejora** | Se hace una consulta de lectura. Puedes examinar el borrador y decidir si empiezas. |
+| Encargar una mejora | «Mejorad este proyecto» | El equipo busca un hallazgo comprobable. Si solo hay indicios, deja el borrador para que puedas ajustarlo. |
+| Elegir el alcance personalmente | **Definir manualmente** o **Ajustar propuesta** | Indica archivo, criterios y responsables. **Autorizar e iniciar mejora** habilita ese trabajo. Para delegar los turnos restantes usa **Continuar automáticamente**. |
+| Hablar con alguien | `@nombre`, una respuesta directa o `@equipo` | Abre una conversación. Las menciones tienen prioridad y los relevos se limitan por las preferencias y el presupuesto de la ronda. |
+
+## Quién participa
+
+**Proyecto** muestra las identidades y perfiles disponibles. **Tarea** identifica a quienes tienen una responsabilidad asignada. **Ahora** muestra la intervención en curso. Despliega una ficha para ver el motivo, la entrega, cuándo participa y qué conexión utiliza. Un miembro en reserva no consume llamadas.
+
+El alta cruza el objetivo con las señales del repositorio, sus módulos, manifiestos, documentación y pruebas. El análisis por módulos lee como máximo 4.096 archivos y 16 MiB en conjunto. El equipo dispone de un catálogo ampliable de 100 especialidades. La selección automática es revisable. Si la inspección es parcial, comprueba qué faltó antes de dar por cubierta un área. Usa **Analizar equipo** entre tareas para adaptar una sala existente sin sustituir al revisor durante un ciclo.
+
+En una tarea automática, el ejecutor o la persona revisora pueden pedir una **consulta especializada** con una pregunta, un motivo y una entrega. El coordinador busca cobertura o prepara una identidad de apoyo. El asesor recibe la pregunta técnica, sus instrucciones y referencias mínimas de contexto, sin adjuntar el archivo ni el historial. Interviene por turno, sin capacidad de escribir, votar o delegar. El solicitante recupera el trabajo con el diagnóstico. La consulta consume presupuesto. Si se justifica una incorporación permanente, se intenta al terminar la tarea, con los límites vigentes.
+
+## Del mensaje a la integración
+
+1. **Inspección y conversación.** En un proyecto libre, el equipo comenta un hallazgo en tres intervenciones. La búsqueda interactiva examina hasta 256 archivos aptos de hasta 64.000 bytes de la versión guardada en Git. La ruta y el símbolo detectados se muestran localmente. La consulta transmite el mensaje, el intercambio correspondiente, la versión abreviada y un resumen de evidencias, sin adjuntar el código inspeccionado.
+2. **Permiso por tarea.** Para una mejora automática con conexiones distintas de Ollama, revisa el archivo y los destinos indicados. **Autorizar este archivo y continuar** permite compartir su contenido y los cambios durante esa tarea y sus revisiones. **Cancelar borrador** lo descarta antes de compartir el archivo. Si cambian la versión, la petición o las fichas, vuelve a comprobar el encargo. La consulta inicial ya puede haber consumido llamadas.
+3. **Cambio aislado.** Se admite un archivo de texto ordinario ya versionado de hasta 96.000 bytes por tarea. Se excluyen rutas sensibles, ocultas y extensiones incompatibles. La aplicación valida el cambio y crea una rama `chat/CHAT-…` con un índice temporal. No aplica el parche sobre tus archivos de trabajo. Si el hallazgo tiene una regla comprobable, se contrasta la edición con el punto original.
+4. **Revisión independiente.** Otro participante recibe la versión exacta y el cambio. Un rechazo devuelve el motivo al equipo para corregirlo. El chat se detiene tras dos rechazos de la misma tarea. Las pruebas y decisiones se identifican por los eventos correspondientes. Puedes ver los detalles técnicos con el botón de registro.
+5. **Tu decisión.** En **Mejora revisada**, abre **Ver cambios**. **Pedir ajustes** devuelve la entrega al equipo si queda margen para otro ciclo y exige otra revisión. **Integrar en main** muestra la rama configurada para ese proyecto y pide confirmación. Solo admite un avance rápido local en la rama de destino activa, con el directorio limpio y las versiones previstas. El kit comprueba la ascendencia y el contenido integrado antes de cerrar. No se publica en GitHub.
+
+Las comprobaciones de Python, JSON y texto son estáticas. Para un hallazgo de espera de procesos hay además un ensayo aislado con procesos de prueba controlados. Ese ensayo no ejecuta el código del proyecto. Si necesitas pruebas funcionales, ejecútalas sobre la versión revisada en un entorno autorizado antes de integrar. La aprobación de un agente no demuestra que se haya ejecutado la batería de pruebas del proyecto.
+
+## Fallos, consumo y recuperación
+
+| Aviso o situación | Qué hacer |
+| --- | --- |
+| Respuesta incompleta o inválida | El fallo carece de entrega aceptable. En modo automático, el límite explícito de salida o un formato inválido permiten un reintento breve si queda margen. Si aparece **Reintentar este turno**, conserva el encargo y las observaciones anteriores. |
+| Conexión interrumpida, cuota o resultado desconocido | Comprueba la cuenta y si terminó la operación antes de repetirla. **Descartar intento** registra un fallo técnico y libera el turno vigente. Conserva la tarea y sus revisiones. |
+| Límite de intervenciones, tiempo o salida de la ronda | Resuelve primero el trabajo pendiente. Entre turnos, **Nuevo debate** renueva la ronda y retira el borrador pendiente. Conserva el historial, el gasto acumulado y los límites de la tarea. **Ajustar** cambia los topes entre tareas. |
+| Operación del kit sin confirmar | Usa **Recuperar operación** para repetir la misma solicitud con su clave original. Comprueba el estado antes de crear otro intento. |
+| Trabajo detenido | **Pausar** vacía la cola y detiene el proceso local. Si la ejecución externa es incierta, comprueba su parada antes de **Reanudar**. La recuperación no reenvía automáticamente la llamada. |
+| Bloqueo previo a la primera entrega | **Archivar sin integrar** solo está disponible en pausa manual, tras un fallo acreditado, sin turno, entrega, revisor ni límites agotados. Exige confirmar la parada y el motivo. La retirada queda separada de los cierres y no permite saltar un rechazo. |
+
+Las salas nuevas empiezan con 20 intervenciones, 15 minutos y hasta 1.800 tokens de salida por intervención, con una reserva total de 36.000 por ronda. Las existentes conservan sus ajustes. Pasar de la consulta a la ejecución automática mantiene el consumo y el plazo de esa ronda. El límite de ejecuciones de la tarea es independiente.
+
+El coste relativo de los perfiles, las reservas de salida, el gasto mensual estimado y la cuota del proveedor son medidas distintas. Una llamada fallida también puede consumir recursos. Las tarifas reales dependen del proveedor. El modo **Gratis** puede usar OpenRouter o modelos locales de Ollama. Si priorizas Gemini o Groq, comprueba la disponibilidad de su capa gratuita en tu cuenta. Si necesitas que el contenido permanezca en el equipo, configura Ollama explícitamente en cada perfil.
+
+## Privacidad y conexiones
+
+- El historial, las propuestas y la configuración se guardan en `~/.dotchat` o en la carpeta elegida con `--data RUTA_PRIVADA`. Usa una sola sesión por directorio y mantenlo privado, fuera de los repositorios. En Windows, DPAPI protege las claves almacenadas. No compartas la base SQLite ni la URL temporal de la sesión.
+- Puedes inyectar claves mediante variables de entorno como `OPENAI_API_KEY` u `OPENROUTER_EQUIPO_API_KEY` para el alias `EQUIPO`. Reinicia después de cambiar el entorno. No pegues claves en el chat. Revisa la dirección de cualquier conexión personalizada.
+- En conversación normal, el proveedor recibe contexto reciente de la sala. Una referencia explícita `#ruta/archivo.py` puede adjuntar hasta tres archivos del mensaje, con hasta 14.000 caracteres por archivo. Revisa tú también el contenido sensible. Las menciones y los adjuntos del chat no otorgan un turno de escritura.
+- El modo `bridge` requiere un operador. Entrega el archivo privado `RUN.request` al agente designado. Escribe de forma atómica `RUN.response` en UTF-8 con una línea JSON que contenga el mismo `run`, un `request` único y `text` con la respuesta solicitada. No compartas el secreto del turno.
+- Dot Chat usa estado local. Si el proyecto comparte `team-state` entre clones mediante un remoto, sigue la [guía del motor](README.md) con el mismo remoto autorizado.
+
+## Comprobar el flujo sin usar una API real
+
+Desde la carpeta del kit, ejecuta las pruebas en repositorios temporales con respuestas controladas.
+
+```sh
+python -B -m unittest discover -s tests -p "test_automation.py" -v
 python -B -m unittest discover -s tests -v
 ```
 
-El directorio predeterminado de datos es `~/.dotchat`. Puedes indicar otro con `--data RUTA_PRIVADA`. Mantén una sesión y una ubicación por instalación. Guarda esa carpeta fuera de los repositorios y sin sincronizar. No hace falta crear Dots personales. No hay una conexión automática con la identidad ni la memoria de Dekaz.
-
-### Consulta al equipo en cualquier proyecto
-
-En un grupo sin tarea activa, una petición general de mejora abre una consulta de tres intervenciones. El kit usa las competencias previstas en el proyecto y su plan vigente. Selecciona un participante de ejecución y otro del perfil habilitado para verificar. Si falta uno, señala el perfil. Puedes reutilizar agentes del catálogo. El mismo flujo sirve para proyectos existentes y nuevos, incluso si sus participantes usan distintos proveedores. Las tres intervenciones cuentan para el presupuesto y pueden generar costes según las conexiones elegidas.
-
-1. El responsable pregunta a quien revisa. La consulta queda vinculada al commit de la rama de integración.
-2. El revisor recibe un informe de inspección local y la pregunta anterior. El chat muestra la ruta, línea, versión y tamaño de la muestra. Se examinan hasta 32 archivos de código versionados de hasta 64 000 bytes cada uno, sin ejecutar el proyecto. Se excluyen rutas sensibles, dependencias habituales, enlaces y cambios sin confirmar. Las reglas detectan, entre otros indicios, valores mutables predeterminados en Python y marcas de trabajo pendiente en distintos lenguajes. La muestra no constituye una auditoría completa.
-3. El responsable recibe la respuesta del revisor y resume una propuesta. Si el adaptador admite el archivo, **Preparar mejora** rellena el formulario con el hallazgo local. Revisa y ajusta los criterios antes de autorizar el equipo. Si cambia la versión, vuelve a solicitar la consulta. La revisión formal del cambio requiere el SHA de la entrega posterior.
-
-Los conectores reciben la petición de esa ronda, sus intervenciones, el identificador corto de versión y descripciones generadas por las reglas. Las rutas detectadas y el contenido de los archivos se quedan en el equipo durante esta consulta. El modo **bridge** conserva su operador manual. **Reintentar** retoma la intervención fallida con las mismas identidades. **Detener** cancela la continuación. Usa **Consultar al equipo** cuando tu frase libre no active el flujo.
-
-### Si no recibes respuesta
-
-Comprueba qué agente y proveedor aparecen sobre el cuadro de texto. Fuera de la consulta al equipo, en una conversación sin menciones se elige al responsable de un turno vinculado o al primer participante de desarrollo disponible. Si no lo hay, responde el primer miembro del grupo. Las menciones y las respuestas directas tienen preferencia sobre la consulta automática. Una mención desconocida bloquea el envío. Cuando hay un turno de trabajo pendiente, se conserva la aclaración para el siguiente paso seguro.
-
-Si el proveedor devuelve un límite de cuota, el chat lo identifica e indica cuándo reintentar si recibe esa información. **Reintentar** conserva el número del último mensaje sin respuesta. **Nuevo debate** renueva las intervenciones, la reserva de salida y el tiempo de la ronda entre turnos. El historial y los límites de la tarea se conservan. Si hay una ejecución, propuesta o pausa pendiente, resuélvela antes. El modo **bridge** espera al operador externo.
-
-## Proveedores y privacidad
-
-El operador elige el destino antes de enviar una mención. Usa variables de entorno del usuario o un gestor de secretos que las inyecte en el proceso. Reinicia la aplicación después de configurar una conexión. Un alias identifica una conexión reutilizable. Nunca escribas claves en el historial, el modelo ni los documentos. El [ejemplo de ficha](dotchat/example.json) solo contiene metadatos.
-
-| Proveedor | Alias DEFAULT | Modelo y alcance |
-|---|---|---|
-| openrouter | OPENROUTER_API_KEY | Identificador del proveedor. El ejemplo usa openrouter/free. |
-| openai | OPENAI_API_KEY | Modelo compatible con Chat Completions y max_tokens. |
-| groq | GROQ_API_KEY | Modelo compatible con su API de chat. |
-| ollama | Sin clave | Modelo ya instalado en 127.0.0.1, puerto 11434. |
-| lobehub | LOBEHUB_API_KEY | Instalación local 2.3.7 en el puerto 3210. Formato agente/proveedor/modelo. |
-| bridge | Sin clave de red | Intercambio supervisado con ejecuciones externas independientes, descrito debajo. |
-
-Un segundo alias, por ejemplo **EQUIPO**, busca OPENROUTER_EQUIPO_API_KEY en OpenRouter. Los nombres de proveedor tienen destinos fijos. No hay redirecciones ni ejecución de comandos de modelos. Las llamadas a servicios externos pueden generar costes según la cuenta. No se activa ningún servicio de pago durante el arranque.
-
-Cada invocación recibe sus instrucciones, datos de la tarea y hasta 24 eventos recientes del grupo, con mensajes acotados y la referencia de respuesta. Los agentes operativos reciben además el archivo elegido y, en revisión, el diff. Los invitados pueden leer lo que se haya escrito en el grupo. No compartas contenido confidencial con un proveedor sin autorización. El filtro de claves conocidas no detecta todos los secretos.
-
-El adaptador es interno al proceso de escritorio. No abre puertos. Se apoya en la cuenta local y en el acceso privado a su directorio de datos. Las identidades estables se asignan en el catálogo, con un ID de ejecución distinto y, cuando existe, el ID de petición del proveedor. El operador es de confianza. Una persona con acceso a la misma cuenta o a la base de datos podría alterar los recibos. No lo uses en una máquina multiusuario sin aislar las cuentas. En Windows las credenciales de turno se protegen mediante DPAPI. En otros sistemas protege el directorio privado con los permisos del usuario. El historial y las propuestas se almacenan en texto local. No compartas la base de datos.
-
-## Trabajo permitido
-
-- La versión inicial vincula exclusivamente proyectos locales. Si hay estado compartido remoto, usa la CLI con el mismo remoto autorizado. El chat no publica `team-state`.
-- Una tarea, un escritor y un archivo ordinario ya confirmado de hasta 12 000 bytes. Admite .py, .json, .md o .txt y rutas sencillas sin carpetas ocultas. El operador elige el archivo antes del turno. El modelo devuelve contenido, nunca rutas ni comandos. Se usa un índice temporal y una rama chat/CHAT-… con actualización condicional. No se cambia el checkout ni el índice de trabajo.
-- La aplicación compila Python sin ejecutarlo, analiza JSON o comprueba el texto. No confundir estas comprobaciones con las pruebas funcionales específicas del proyecto. Los comandos de pruebas adicionales deben ejecutarse en un entorno autorizado por el revisor. La identidad del dictamen queda fijada. No se puede reasignar editando una conversación.
-- El presupuesto del catálogo mide coste relativo. Cada ronda tiene límites configurables de intervenciones, salida y tiempo. Las consultas de estado y el cierre en Git no consumen llamadas al modelo. Los fallos consumen reserva. La API de LobeHub y el puente no garantizan el máximo de salida. El gasto mensual que muestra Dot Chat es orientativo. Los proveedores aplican sus propios costes y cuotas.
-
-## Detener y recuperar
-
-**Detener** bloquea nuevas intervenciones, vacía la cola, termina y espera al hijo local e invalida el turno propio. Si LobeHub ha devuelto ID, se intenta cancelar y verificar su estado. El cierre de la conexión HTTP no demuestra la cancelación remota. Un trabajo externo que siga vivo debe detenerse con su operador. La aplicación distingue la parada local de una ejecución externa pendiente.
-
-Al reiniciar se carga el historial sin reenviar llamadas. Una operación de Git del kit cuya respuesta se perdió conserva la carga y la clave originales. Usa **Recuperar operación** para repetir exactamente esa solicitud. Si hay conflicto, comprueba el estado real antes de continuar. Solo pulsa **Reanudar** si has confirmado la parada de la ejecución anterior. El cliente reconcilia y vuelve a validar. Una propuesta perdida por interrupción permanece en el historial cuando se recibió. Comprueba también las ramas chat/ antes de intentar otra entrega. Un cambio de alcance exige pausa y planificación explícita. No hay cancelación definitiva de una tarea congelada ni migración silenciosa.
-
-Tras dos dictámenes de rechazo, el chat detiene la mejora. Cuenta las revisiones rechazadas de esa tarea en el estado canónico, incluso tras reiniciar. Los fallos técnicos se contabilizan aparte. El motor portátil conserva sus límites anteriores. No uses otros clientes para sortear esta pausa. No cambies de revisor.
-
-## Puente supervisado y pruebas
-
-El modo **bridge** sirve para sesiones coordinadas por un operador de confianza. No inicia Codex ni se conecta por sí solo a una suscripción. Cada llamada deposita un archivo `RUN.request` privado con run, model, prompt y max_tokens. El operador entrega únicamente ese encargo al agente designado. El agente escribe atómicamente `RUN.response` en UTF-8, una sola línea JSON con el mismo run, un identificador request distinto y text con su respuesta real. Para tareas operativas, text codifica el JSON que el encargo solicita. La cuenta local controla el acceso. No se entrega el secreto de Git al modelo. No reutilices un recibo ni mezcles directorios entre usuarios.
-
-La prueba de aceptación en un importador temporal usó dos ejecuciones diferenciadas de Codex mediante este puente, cuatro intervenciones, una aclaración del operador, una rama aislada y revisión del commit `6ef46a8`. El revisor probó siete valores, incluidos decimales. Se comprobó que el cierre fallaba antes de integrar. [Historial de ese ensayo](examples/conversacion.html). El transporte de OpenRouter no pudo salir a la red en el entorno de desarrollo. No se validaron dos proveedores distintos ni una instancia de LobeHub. Las pruebas en test_chat.py usan respuestas de prueba con SQLite, Git y procesos locales reales.
-
-## Decisión de arquitectura
-
-Se examinó [LobeHub v2.3.7](https://github.com/lobehub/lobehub/tree/a75ad3d15cb848a7153b838821a66bf209163da4). La licencia Community se basa en Apache 2.0 con condiciones adicionales sobre derivados. Los esquemas de grupos y agentes, la documentación de equipos y las rutas de runs acreditan persistencia, proveedores, roles y ejecución. La instalación típica usa Docker Compose, PostgreSQL, Redis y servicios auxiliares. Las herramientas externas genéricas pueden escribir fuera del control de los turnos y su API de runs no expone un límite de salida equivalente. No se instalaron ni copiaron el frontend o el servidor. Se conserva un conector opcional para su contrato de runs, con herramientas desactivadas, sin delegación de grupo, aprobación manual y cancelación por ID. Requiere permisos de lectura y escritura de ejecuciones e invocación de modelos. Pendiente de prueba contra servidor.
-
-Se evaluó después [OpenAgents Workspace](https://github.com/openagents-org/openagents/tree/920b570cb815b320e3fd4d5133e36696e19052c9/workspace), Apache 2.0. Requiere PostgreSQL, backend Python y cliente Next.js en servicios separados. No se integró. En el entorno del piloto no se encontró Docker ni PostgreSQL accesible y se bloquearon sockets y descargas. Se eligió el cliente nativo Tk 8.6.12 y SQLite 3.45.1 ya disponibles en Python 3.11.9, con LobeHub como integración opcional. Es un cliente de alcance limitado para ejecutar el piloto local sin servidores. El núcleo y su esquema de estado permanecen intactos.
+El primer comando recorre el encargo, la revisión, el rechazo, la corrección, la integración confirmada y las consultas de apoyo. El segundo añade las pruebas de selección, límites, recuperación y presentación. Estos ensayos no certifican la disponibilidad de una cuenta ni la respuesta de un servicio externo.

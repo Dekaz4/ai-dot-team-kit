@@ -38,9 +38,12 @@ def status(s, now):
                                     "base", "cycle", "attempts", "reviewer", "approval")}
         task.update(writers=t["writers"], runs_used=len(t["runs"]), last_review=t["reviews"][-1] if t["reviews"] else None,
                     last_run=t["runs"][-1] if t["runs"] else None)
+        if t.get("changes"):
+            task["last_change"] = t["changes"][-1]
     return dict(project=c["brief"]["project"], target=c["target"], paused=s["paused"],
                 available=list(c["profiles"]), required=task_profiles(t["plan"] | {"execute": t["writers"]}) if t else [],
                 running=live, expired=bool(claim and not live), task=task, closed=len(s["history"]),
+                withdrawn=len(s.get("withdrawn", [])),
                 last_closure=s["history"][-1]["closure"] if s["history"] else None,
                 limits=c["limits"], warnings=c["warnings"])
 
@@ -84,6 +87,8 @@ def render(s):
         board += ["", "### Turno", ""]
         if t["claim"]:
             q = t["claim"]
+            if "advice" in q:
+                board += ["**Consulta de solo lectura** · " + clean(q["topic"]), ""]
             board.append(f"{q['actor']} · {q['run']} · Vencimiento Unix {q['expires']}. Consulta status para confirmar su vigencia.")
         else:
             board.append("Sin ejecución reclamada.")
@@ -91,10 +96,20 @@ def render(s):
             rev = t["reviews"][-1]
             board += ["", f"Último dictamen de {rev['actor']} sobre `{rev['sha']}` · {rev['decision']}",
                       "", clean(rev["evidence"])]
+        if t.get("changes"):
+            change = t["changes"][-1]
+            board += ["", f"Últimos ajustes solicitados sobre `{change['sha']}` · " + clean(change["reason"])]
+        for run in t["runs"]:
+            if "advice" in run and run.get("evidence"):
+                board += ["", f"Consulta de {run['actor']} sobre `{run['head']}` · {clean(run['topic'])}",
+                          "", clean(run["evidence"])]
     else:
         board.append("Sin mejora activa.")
     backlog = ["# Mejoras", "", "## En curso", "", clean(t["title"]) if t else "Ninguna.", "", "## Integradas", ""]
     backlog += [f"- {z['id']} · {clean(z['title'])} · `{z['closure']['integrated']}`" for z in s["history"]]
+    if s.get("withdrawn"):
+        backlog += ["", "## Retiradas sin integración", ""]
+        backlog += [f"- {z['id']} · {clean(z['title'])} · {clean(z['withdrawal']['reason'])}" for z in s["withdrawn"]]
     decisions = ["# Decisiones y operaciones", ""] + [
         f"- {d['at']} · {d['cmd']} · {clean(d['detail'])}" for d in s["decisions"]]
     result = {".team/" + n + ".md": "\n".join(lines).strip() + "\n" for n, lines in

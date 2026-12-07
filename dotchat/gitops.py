@@ -110,10 +110,13 @@ def apply_edits(base_code, edits):
     for item in edits:
         if not isinstance(item, dict) or "search" not in item or "replace" not in item:
             raise ValueError("Cada edición requiere campos search y replace")
-        needle = str(item["search"])
-        repl = str(item["replace"])
+        needle, repl = item["search"], item["replace"]
+        if not isinstance(needle, str) or not isinstance(repl, str):
+            raise ValueError("Los bloques search y replace deben ser texto")
         if not needle or needle not in updated:
             raise ValueError("Un bloque search no coincide exactamente con el archivo actual")
+        if updated.find(needle) != updated.rfind(needle):
+            raise ValueError("El bloque search es ambiguo. Incluye contexto que identifique una sola ubicación.")
         updated = updated.replace(needle, repl, 1)
     return updated
 

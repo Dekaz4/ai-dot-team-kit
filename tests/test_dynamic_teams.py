@@ -1,0 +1,162 @@
+"""Local Git fixtures only. No real identities, credentials or model calls."""
+from copy import deepcopy
+from pathlib import Path
+import tempfile
+import unittest
+
+from dotchat.gitops import git
+from dotchat.store import StoreDB
+from dotchat import teams
+from dotkit.cli import dispatch
+from dotkit.config import plan_for
+from dotkit.selection import CATALOG, select_team
+
+
+class AutomaticTeams(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(prefix="dotteam-")
+        self.addCleanup(td.cleanup)
+        self.base = Path(td.name)
+        self.db = StoreDB(self.base / "session")
+        self.addCleanup(self.db.close)
+
+    def project(self, name, files):
+        repo = self.base / name
+        repo.mkdir()
+        git(repo, "init", "-b", "main")
+        for path, text in files.items():
+            dest = repo / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding="utf8")
+        git(repo, "add", "--", *files)
+        git(repo, "commit", "-m", "base")
+        return repo
+
+    def test_managed_team_refreshes_once_when_scope_changes(self):
+        repo = self.project("scope", {"README.md":"Guía de uso"})
+        room = self.db.register_or_adopt(repo)
+        (repo/"ui.html").write_text("<form><button>Guardar</button></form>")
+        git(repo,"add","ui.html")
+        git(repo,"commit","-m","new client")
+        teams.refresh_if_changed(room)
+        self.assertIn("frontend", room.status()["available"])
+        self.assertEqual(room.d["team_scan"], git(repo,"rev-parse","HEAD"))
+        before = room.status()["state_commit"], list(room.d["members"])
+        teams.refresh_if_changed(room)
+        self.assertEqual(before, (room.status()["state_commit"], room.d["members"]))
+
+    def test_docs_only_names_and_unused_dependencies_do_not_invent_roles(self):
+        root = self.project("game-mobile-backend", {"README.md": "Objetivo de la guía", "package.json": '{"dependencies":{"stripe":"latest"}}'})
+        room = self.db.register_or_adopt(root)
+        self.assertEqual(set(room.status()["available"]), {"docs", "review"})
+        self.assertEqual(len(room.d["members"]), 2)
+        self.assertEqual(set(teams.describe_team(room)["needs"]), {"docs"})
+        self.assertEqual(len(teams.SPECIALTIES), 100)
+        self.assertFalse(room.status()["running"])
+
+    def test_scans_beyond_initial_samples_avoids_secrets_and_selects_one_writer(self):
+        files = {f"module/x{i:03}.py": "k = 42\n" for i in range(40)}
+        files.update({"module/zz.py": "import sqlite3\ncon=sqlite3.connect('orders.db')\n",
+                      "app/views.html": "<form></form>",
+                      "worker/tasks.py": "import subprocess\nsubprocess.run(['worker'])\n",
+                      "gateway/api.py": "app = FastAPI()\nstripe.PaymentIntent.create()\n",
+                      "feedback/events.js": "const source = new EventSource('/feed');",
+                      "credentials.py": "NavMeshAgent()\n",
+                      "test_game.py": "import pygame\npygame.init()\n",
+                      "sample.py": 'regex = r"MonoBehaviour"\n# import SwiftUI\n'})
+        repo = self.project("shop", files)
+        room = self.db.register_or_adopt(repo)
+        st, state = room.state()
+        self.assertTrue({"frontend", "backend", "systems", "pagos", "transacciones-sqlite",
+                         "transmision-de-eventos-sse", "review"} <= set(st["available"]))
+        self.assertTrue({"game", "mobile", "navegacion-y-rutas", "graphics"}.isdisjoint(st["available"]))
+        self.assertEqual(len(room.d["members"]), len(st["available"]))
+        before = list(room.d["members"])
+        self.assertIs(self.db.register_or_adopt(repo), room)
+        self.assertEqual(before, room.d["members"])
+        self.assertTrue(all(self.db.members[k]["provider"] == "free" for k in before))
+        b = state["config"]["brief"]
+        self.assertIn("module/zz.py", b["work"]["transacciones-sqlite"]["reason"])
+        self.assertTrue(any("parcial" in t for t in b["evidence"]))
+        needs = teams.task_needs(room, {"path": "module/zz.py", "fact": "error de conexión"})
+        self.assertEqual(needs, ["transacciones-sqlite"])
+        plan = plan_for(state["config"], needs)
+        mapping = teams.bindings_for(room, plan)
+        self.assertEqual(set(mapping), {"transacciones-sqlite", "review"})
+        self.assertEqual(len(set(mapping.values())), 2)
+
+    def test_ux_graphics_and_independent_room_settings(self):
+        left = self.db.register_or_adopt(self.project("a", {"view.html": "<p>Hola</p>"}), objective="Mejorar la usabilidad sin crear iconos")
+        right = self.db.register_or_adopt(self.project("b", {"view.html": "<p>Hola</p>"}), objective="Crear iconos para el menú")
+        self.assertIn("ux", left.status()["available"])
+        self.assertNotIn("graphics", left.status()["available"])
+        self.assertIn("graphics", right.status()["available"])
+        self.assertTrue(set(left.d["members"]).isdisjoint(right.d["members"]))
+        one = next(x for x in left.d["members"] if self.db.members[x]["profile"] == "ux")
+        right.attach(one)
+        copied = teams.isolate_member(right, one)
+        self.assertNotEqual(copied, one)
+        self.db.update_member(copied, name="Nueva")
+        self.assertNotEqual(self.db.members[one]["name"], "Nueva")
+        self.assertEqual(teams.isolate_member(right, copied), copied)
+        old = list(right.d["members"])
+        result = teams.reassess(right, "Crear iconos para el menú y mejorar la accesibilidad")
+        self.assertTrue(set(old).issubset(right.d["members"]))
+        self.assertIn("accesibilidad", result["needs"])
+        self.assertTrue(dispatch(right.root, "validate")["valid"])
+
+    def test_read_only_consult_is_deduplicated_and_admitted_only_between_tasks(self):
+        repo = self.project("design", {"view.html": "<p>Hola</p>"})
+        room = self.db.register_or_adopt(repo)
+        config = room.state()[1]["config"]
+        plan = plan_for(config, ["frontend"])
+        room.start("Prueba", ["Verificar la vista"], ["frontend"], "view.html", teams.bindings_for(room, plan))
+        head = room.status()["state_commit"]
+        first = teams.prepare_specialist(room, "SQLite", "Hay dos escritores", "¿Qué transacción había?", requester="Uno", persistent=True)
+        second = teams.prepare_specialist(room, "transacciones SQLite", "Duplicado", "Qué transacción había", requester="Dos")
+        self.assertIs(second, first)
+        self.assertNotIn(first["mid"], room.d["members"])
+        self.assertEqual(first["state"], "queued")
+        self.assertTrue(first["read_only"])
+        self.assertEqual(first["sha"], room.status()["task"]["head"])
+        self.assertEqual(room.status()["state_commit"], head)
+        self.assertEqual(len(teams.describe_team(room)["specialists"]), 1)
+        first["state"] = "done"
+        with self.assertRaisesRegex(ValueError, "entre tareas"):
+            teams.apply_pending(room)
+        with self.assertRaisesRegex(ValueError, "entre tareas"):
+            teams.reassess(room)
+        self.assertEqual(room.status()["state_commit"], head)
+        with self.assertRaises(ValueError):
+            teams.prepare_specialist(room, "review", "Quiero cambiar", "¿Otra revisión?")
+
+    def test_persist_custom_role_without_publishing_conversation_or_increasing_budget(self):
+        room = self.db.register_or_adopt(self.project("shop", {"app.py": "def load(): return 10\n"}))
+        original = room.state()[1]["config"]
+        item = teams.prepare_specialist(room, "Normalización de inventarios", "Consulta interna de Diego",
+                                        "¿Cómo se comparan los importes?", persistent=True)
+        item["state"] = "done"
+        self.assertEqual(teams.apply_pending(room), [item["profile"]])
+        self.assertEqual(teams.apply_pending(room), [])
+        self.assertIn(item["mid"], room.d["members"])
+        self.assertIn(item["profile"], room.status()["available"])
+        self.assertNotIn("Consulta interna", git(room.root, "show", "team-state:.team/TEAM.md"))
+        self.assertEqual(room.state()[1]["config"]["brief"]["budget"], original["brief"]["budget"])
+        self.assertTrue(dispatch(room.root, "validate")["valid"])
+
+    def test_equivalent_optional_profiles_do_not_multiply_search(self):
+        skills = [f"special{i}" for i in range(12)]
+        profiles = {}
+        for skill in skills:
+            for j in range(5):
+                profiles[f"{skill}-{j}"] = dict(deepcopy(CATALOG["backend"]), skills=[skill], cost=5-j)
+        result = select_team(dict(project="Módulos", objective="Revisar módulos", needs=skills, task_needs=skills[:1],
+                                  evidence=["Doce módulos independientes"], risk="medium", complexity="high",
+                                  tools=[], constraints=[], budget=13, catalog=profiles))
+        self.assertEqual(set(result["profiles"]), {"review", *(k+"-4" for k in skills)})
+        self.assertEqual(result["cost"], 13)
+        self.assertFalse(result["warnings"])
+
+
+if __name__ == "__main__":
+    unittest.main()

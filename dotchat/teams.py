@@ -1,0 +1,615 @@
+"""Evidence-based project profiles and room-local, on-demand specialists."""
+from collections import defaultdict, deque
+from copy import deepcopy
+from io import StringIO
+from pathlib import PurePosixPath
+import re
+import tokenize
+import unicodedata
+
+from dotkit.cli import dispatch
+from dotkit.config import check, digest, make_config
+from dotkit.inspection import _LANG, _SENSITIVE, _SKIP, _git
+from dotkit.selection import CATALOG
+from .store import AGENT_TEMPLATES, safe
+
+
+def _slug(text):
+    plain = unicodedata.normalize("NFKD", text.casefold()).encode("ascii", "ignore").decode()
+    return re.sub("[^a-z0-9]+", "-", plain).strip("-")
+
+
+# This is a lookup index. Only specialists needed for concrete work enter the solver.
+_AREAS = (
+    ("product", "Análisis de requisitos · procesos de negocio · métricas de producto · priorización · análisis funcional"),
+    ("architecture", "Arquitectura modular · sistemas distribuidos · contratos entre servicios · modernización de sistemas · compatibilidad de versiones"),
+    ("frontend", "Componentes · gestión de estado · formularios · renderizado en servidor · compatibilidad entre navegadores"),
+    ("ux", "Investigación UX · diseño de interacción · accesibilidad · diseño de interfaces · redacción de interfaz"),
+    ("backend", "API HTTP · tareas en segundo plano · colas · procesamiento por lotes · control de concurrencia"),
+    ("backend", "Webhooks · sincronización de calendarios · pagos · importación de archivos · transmisión de eventos SSE"),
+    ("data", "Modelado relacional · optimización SQL · migraciones · transacciones SQLite · cachés"),
+    ("data", "Ingeniería de datos · calidad de datos · analítica de producto · visualización de datos · estadística aplicada"),
+    ("backend", "Selección de modelos · evaluación de respuestas · recuperación documental · coordinación de agentes · control de consumo de IA"),
+    ("mobile", "Android · iOS · desarrollo multiplataforma · sincronización sin conexión · publicación móvil"),
+    ("systems", "Integración con Windows · integración con Linux · integración con macOS · empaquetado de escritorio · gestión de procesos"),
+    ("systems", "Integración continua · contenedores · infraestructura como código · despliegue progresivo · gestión de versiones"),
+    ("performance", "Observabilidad · pruebas de carga · perfilado de CPU · análisis de memoria · recuperación ante fallos"),
+    ("security", "Identidad y acceso · gestión de secretos · revisión de dependencias · protección de datos · aislamiento de ejecuciones"),
+    ("review", "Revisión técnica independiente · pruebas unitarias · pruebas de integración · pruebas de extremo a extremo · pruebas de contratos"),
+    ("game", "Programación de mecánicas · navegación y rutas · física · redes multijugador · programación de motores"),
+    ("performance", "Renderizado · sombreadores · perfilado de GPU · gestión de memoria de vídeo · optimización de escenas"),
+    ("graphics", "Ilustración 2D · modelado 3D · animación · diseño de iconos · diseño de sonido"),
+    ("docs", "Documentación de API · guías de instalación · manuales operativos · internacionalización · localización lingüística"),
+    ("systems", "Automatización de escritorio · integración con ERP · flujos de aprobación · validación de pedidos · conciliación de registros"),
+)
+SPECIALTIES = {_slug(label): (label, family) for family, row in _AREAS for label in row.split(" · ")}
+_ALIASES = {
+    "sqlite": "transacciones-sqlite", "sqlite3": "transacciones-sqlite",
+    "sse": "transmision-de-eventos-sse", "server-sent-events": "transmision-de-eventos-sse",
+    "pathfinding": "navegacion-y-rutas", "gpu": "perfilado-de-gpu", "payments": "pagos",
+    "accessibility": "accesibilidad", "webhook": "webhooks", "postgres": "modelado-relacional",
+    "sql": "optimizacion-sql", "android": "android", "ios": "ios", "qa": "review",
+}
+_NAMES = ("Alba", "Berto", "Celia", "Dani", "Eva", "Félix", "Gael", "Helena", "Iván", "Julia", "Leo",
+          "Mar", "Nico", "Olga", "Pablo", "Roi", "Sara", "Teo", "Uxía", "Valeria", "Xoel", "Zoe",
+          "Amaro", "Bela", "Carla", "Darío", "Elena", "Fer", "Gala", "Hugo", "Inés", "Joel",
+          "Lara", "Martín", "Nerea", "Óscar", "Paula", "Raúl", "Silvia", "Tomás", "Vera", "Xiana")
+# A dependency or a filename alone is insufficient to infer a service or a paid integration.
+_SIGNALS = {
+    "backend": r"@(?:app|router)\.(?:get|post|put|delete)\(|\b(?:FastAPI|Flask|express|APIRouter|HTTPServer|ThreadingHTTPServer)\s*\(|\bhttp\.HandleFunc\(",
+    "frontend": r"document\.(?:getElementById|querySelector)|\b(?:useState|createApp|createRoot)\(|<(?:button|input|form|main)\b",
+    "systems": r"\b(?:subprocess\.(?:run|Popen|check_output|call)|Start-Process|Invoke-Command|child_process\.exec)\b",
+    "game": r"\b(?:extends\s+(?:Node\w*|Control|CharacterBody\w+)|MonoBehaviour|_physics_process|pygame\.init|gd_scene)\b",
+    "mobile": r"\b(?:androidx\.compose|SwiftUI|FlutterActivity|ReactNativeHost|AppCompatActivity|ActivityCompat)\b",
+    "data": r"\b(?:SELECT\s+\S+.{0,100}\s+FROM|CREATE\s+TABLE|INSERT\s+INTO|psycopg\w*\.connect|create_engine\()\b",
+    "transacciones-sqlite": r"\b(?:sqlite3\.connect|SQLiteDatabase\.open|SqliteConnection|better-sqlite3)\b",
+    "transmision-de-eventos-sse": r"text/event-stream|new\s+EventSource\s*\(",
+    "pagos": r"stripe\.(?:checkout|PaymentIntent|paymentIntents)|\bpaypal\.Buttons\(|\bcreatePaymentIntent\(",
+    "webhooks": r"constructEvent\(|\bverify_webhook_signature\(|@\w+\.(?:post|route)\(['\"]/webhooks?",
+    "navegacion-y-rutas": r"\b(?:NavigationAgent[23]D|NavMeshAgent|AStarGrid2D|AStar[23]D)\b",
+    "colas": r"\b(?:Celery\(|BullMQ|amqplib\.connect\(|basic_consume\(|KafkaConsumer\()",
+    "seleccion-de-modelos": r"\b(?:select_route|route_model|model_candidates)\b",
+    "identidad-y-acceso": r"\b(?:OAuth2PasswordBearer|jwt\.decode|authorizeRedirect|login_required|RequiresAuthentication)\b",
+    "coordinacion-de-agentes": r"\b(?:auto_handoff|task_profiles|select_team|agent_handoff)\b",
+    "internacionalizacion": r"\b(?:i18n\.t\(|gettext\(|useTranslation\()",
+}
+_SIGNALS = {k: re.compile(v, re.I) for k, v in _SIGNALS.items()}
+_WEB = {"html", "htm", "css", "scss", "jsx", "tsx", "vue", "svelte"}
+_DOCS = {"md", "mdx", "rst", "adoc", "txt"}
+_OPS = {"ps1", "sh", "bash", "cmd", "bat"}
+_CODE = set(_LANG) | _WEB | _OPS | {"pyw", "gdshader", "tscn"}
+_BUDGET_BYTES = 16 * 1024 * 1024
+_BUDGET_FILES = 4096
+_TEST = re.compile(r"(^|/)(?:tests?|spec|__tests__)/|(^|/)test_|[._](?:test|spec)\.", re.I)
+
+
+def _objective_roles(objective):
+    text = " " + _slug(objective).replace("-", " ") + " "
+    if not text.strip():
+        return []
+    # Only explicit user intent can activate creation of visual assets.
+    rules = {
+        "ux": r" ux | usabilidad | experiencia de usuario | flujo de usuario | interfaz intuitiva ",
+        "graphics": r" (?:crear|disenar|dibujar|generar|necesito|crea|disena) (?:nuevos? |un |una |los |las )?(?:iconos?|ilustraciones?|sprites?|texturas?|logotipos?|recursos graficos|assets visuales) ",
+        "performance": r" rendimiento | optimizar | fps | latencia | reducir el consumo ",
+        "security": r" seguridad | vulnerabilidades | privacidad ",
+        "docs": r" documentacion | documentar | guia de instalacion ",
+        "frontend": r" frontend | pagina web | cliente web ",
+        "backend": r" backend | servicio http ",
+        "mobile": r" aplicacion movil | app movil ",
+        "game": r" jugabilidad | mecanicas de juego ",
+    }
+    # Negative requirements are constraints, not requests to hire.
+    positives = re.split(r" (?:sin(?! conexion)|excepto|excluir|evitar|no) ", text)[0] + " "
+    names = [k for k in SPECIALTIES if " " + k.replace("-", " ") + " " in positives]
+    names = [k for k in names if not any(k != other and k in other for other in names)]
+    names.extend(k for k, pattern in rules.items() if re.search(pattern, positives))
+    families = {SPECIALTIES[k][1] for k in names if k in SPECIALTIES}
+    return [k for k in names if k not in families and k != "revision-tecnica-independiente"]
+
+
+def _extension_role(path, game=False):
+    file = PurePosixPath(path.lower())
+    ext = file.suffix[1:]
+    if ext in _DOCS:
+        return "docs"
+    if ext in _WEB:
+        return "frontend"
+    if ext in _OPS or file.name in ("dockerfile", "makefile") or path.startswith(".github/workflows/"):
+        return "systems"
+    if ext in ("gd", "gdshader") or game and ext in ("cs", "cpp", "lua"):
+        return "game"
+    if ext in ("swift", "dart") or ext == "kt" and "android" in path.lower():
+        return "mobile"
+    if ext == "sql":
+        return "data"
+    return None
+
+
+def _tree(root, sha):
+    """Breadth-first file sampling across modules. Only immutable, regular Git blobs."""
+    groups, skipped = defaultdict(deque), 0
+    for index, row in enumerate(_git(root, "ls-tree", "-rlz", "--full-tree", sha).split(b"\0")):
+        if index >= 50000:
+            skipped += 1
+            break
+        if not row.startswith((b"100644 blob ", b"100755 blob ")):
+            continue
+        meta, raw_path = row.split(b"\t", 1)
+        _, _, oid, n = meta.split()
+        path = raw_path.decode("utf8", "replace")
+        p = PurePosixPath(path.lower())
+        if (not path.isprintable() or len(path) > 200 or _SENSITIVE.search(path)
+                or _SKIP.intersection(p.parts) or any(x.startswith(".") and x != ".github" for x in p.parts)
+                or not re.fullmatch(r"[\w+ ./@-]+", path)):
+            continue
+        if p.suffix[1:] not in _CODE | _DOCS and not _extension_role(path):
+            continue
+        if not 0 < int(n) <= 256000:
+            skipped += 1
+            continue
+        module = "/".join(p.parts[:-1][:2]) or "."
+        groups[module].append((oid, path, module, int(n)))
+    queue = deque(groups.values())
+    files, cost = [], 0
+    while queue and len(files) < _BUDGET_FILES:
+        group = queue.popleft()
+        row = group.popleft()
+        if group:
+            queue.append(group)
+        if cost + row[-1] > _BUDGET_BYTES:
+            skipped += 1
+            continue
+        files.append(row)
+        cost += row[-1]
+    return files, len(groups), skipped + sum(map(len, queue))
+
+
+def _bodies(root, rows):
+    for start in range(0, len(rows), 96):
+        batch = rows[start:start+96]
+        raw = _git(root, "cat-file", "--batch", data=b"".join(x[0] + b"\n" for x in batch))
+        cursor = 0
+        for oid, path, module, n in batch:
+            end = raw.index(b"\n", cursor)
+            check(raw[cursor:end].split() == [oid, b"blob", str(n).encode()], "Objeto Git distinto al inventariado")
+            cursor = end + n + 2
+            body = raw[end+1:cursor-1]
+            if b"\0" not in body:
+                yield path, module, body.decode("utf8", "replace")
+
+
+def _profile(key, label=None):
+    if key in CATALOG:
+        return deepcopy(CATALOG[key])
+    title, family = SPECIALTIES.get(key, (label or key.replace("-", " ").capitalize(), "backend"))
+    # A specialist works on its own skill, never a second, implicit review authority.
+    p = deepcopy(CATALOG[family])
+    p.update(name=title, skills=[key], phases=["define", "execute", "close"],
+             reason=f"El alcance requiere experiencia en {title}.",
+             responsibility=f"Analizar y resolver el trabajo de {title} dentro del alcance autorizado.",
+             deliverable=f"Cambio de {title} con un caso reproducible y una prueba de regresión.",
+             activate=f"Al cambiar el comportamiento relacionado con {title}.")
+    return p
+
+
+def _code_signals(path, body):
+    """Ignore quoted Python examples, comments and the analyser's own regexps."""
+    if path.lower().endswith((".py", ".pyw")):
+        tokens = []
+        try:
+            for token in tokenize.generate_tokens(StringIO(body).readline):
+                if token.type in (tokenize.COMMENT, tokenize.STRING):
+                    # Embedded views, MIME types and SQL statements may live in literals.
+                    if token.type == tokenize.COMMENT or token.string.lower().startswith(("r", "fr", "rf")):
+                        token = token._replace(string="\n" * token.string.count("\n"))
+                    elif not re.search(r"text/event-stream|<(?:button|form|input|main)\b|\b(?:SELECT |CREATE TABLE |INSERT INTO )", token.string, re.I):
+                        token = token._replace(string="\n" * token.string.count("\n"))
+                tokens.append(token)
+            body = tokenize.untokenize(tokens)
+        except (tokenize.TokenError, SyntaxError, ValueError):
+            return {}
+    return {k: body.count("\n", 0, match.start()) + 1 for k, pat in _SIGNALS.items() if (match := pat.search(body))}
+
+
+def _scan(root, snap):
+    files, module_count, skipped = _tree(root, snap["commit"])
+    hits, modules, tests, docs, scanned = {}, defaultdict(set), [], [], 0
+    game = "Godot" in snap["tools"]
+    for path, module, body in _bodies(root, files):
+        scanned += 1
+        if _TEST.search(path):
+            tests.append(path)
+            continue
+        role = _extension_role(path, game)
+        if role == "docs":
+            docs.append(path)
+            continue
+        signals = _code_signals(path, body)
+        if role:
+            signals.setdefault(role, 1)
+        elif not signals:
+            # A library or command line utility is not automatically a web service.
+            ext = PurePosixPath(path).suffix[1:].lower()
+            if ext in _CODE:
+                signals["software"] = 1
+        for skill, line in signals.items():
+            modules[module].add(skill)
+            hits.setdefault(skill, (path, line))
+    if len(hits) > 1:
+        hits.pop("software", None)
+    if "transacciones-sqlite" in hits and "data" in hits and hits["data"][0] == hits["transacciones-sqlite"][0]:
+        hits.pop("data")
+    if not hits:
+        if docs:
+            hits["docs"] = (docs[0], 1)
+        elif tests:
+            hits["pruebas-unitarias"] = (tests[0], 1)
+    coverage = "parcial" if skipped or scanned != len(files) or snap.get("truncated") else "local"
+    overview = [f"Inspección {coverage} de {scanned} archivos en {module_count} módulos. "
+                f"{len(tests)} pruebas y {len(docs)} documentos. {skipped + len(files) - scanned} archivos pendientes por límites de lectura."]
+    # Expose candidate interactions, never claim that a static signal is a tested flow.
+    for module, skills in sorted(modules.items()):
+        related = sorted(set(hits) & skills)
+        if len(related) > 1:
+            overview.append(f"Recorrido por comprobar en {module} · " + ", ".join(related))
+            if len(overview) >= 12:
+                break
+    return hits, overview
+
+
+def build_brief(root, project_name, snap, branch, objective=""):
+    """Create a validated kit brief from local evidence without sending a repository to a provider."""
+    name = safe((project_name or PurePosixPath(str(root).replace("\\", "/")).name or "Proyecto").strip()[:80])
+    goal = safe(" ".join(objective.split())[:1000]) if objective.strip() else ""
+    hits, overview = _scan(root, snap)
+    requested = _objective_roles(goal)
+    needs = list(dict.fromkeys([*requested, *sorted(hits)]))
+    if not needs:
+        raise ValueError("No se identificó trabajo verificable. Indica el objetivo del proyecto para elegir los perfiles.")
+    if len(needs) > 1 and "software" in needs:
+        needs.remove("software")
+    evidence = [f"Rama {branch} · {snap['tracked']} archivos versionados.", *overview]
+    if snap.get("dirty"):
+        evidence.append("Hay cambios locales. La inspección se limita a la versión guardada en Git.")
+    if snap.get("manifests"):
+        evidence.append("Manifiestos detectados · " + ", ".join(snap["manifests"][:6]))
+    if snap.get("signals"):
+        requirements = sum(r["kind"] == "doc" for r in snap["signals"])
+        if requirements:
+            evidence.append(f"Documentación con {requirements} indicios de objetivos o restricciones que conviene contrastar.")
+    profiles, work = {}, {}
+    for skill in needs:
+        profile = _profile(skill, "Desarrollo de software" if skill == "software" else None)
+        if skill not in CATALOG:
+            profiles[skill] = profile
+        if skill in hits:
+            path, line = hits[skill]
+            why = f"{profile['name']} · evidencia en {path}, línea {line}."
+        else:
+            why = f"El objetivo solicitado requiere {profile['name']}."
+        work[skill] = dict(reason=why, deliverable=profile["deliverable"])
+    primary = needs[0]
+    return dict(project=name, target=branch, commit=snap["commit"],
+                objective=goal or f"Mantener y comprobar las funciones versionadas de {name}.",
+                evidence=evidence, constraints=["Una mejora y un turno por proyecto. Revisar la versión exacta antes de integrar."],
+                tools=sorted(set(snap["tools"]) | {"Git"}), needs=needs, task_needs=[primary],
+                risk="high" if set(needs) & {"pagos", "security", "identidad-y-acceso", "webhooks"} else "medium",
+                complexity="high" if len(needs) > 4 else "medium" if len(needs) > 1 else "low",
+                catalog=profiles, work=work,
+                budget=max(10, 1 + sum(_profile(k)["cost"] for k in needs)))
+
+
+def _bound(room, profiles):
+    choices = {}
+    for mid in room.d["members"]:
+        role = room.store.members[mid]["profile"]
+        if role in profiles:
+            choices.setdefault(role, mid)
+    for role, mid in (room.d.get("work") or {}).get("bindings", {}).items():
+        if mid in room.d["members"] and role in profiles and room.store.members[mid]["profile"] == role:
+            choices[role] = mid
+    return choices
+
+
+def _member(room, key, profile, *, advisor=False, connection=None):
+    store = room.store
+    template = next((t for t in AGENT_TEMPLATES if t["profile"] == key), {})
+    names = {store.members[x]["name"].casefold() for x in room.d["members"]}
+    names.update(x["name"].casefold() for x in room.d.get("specialists", []))
+    start = int(digest(key)[:4], 16) % len(_NAMES)
+    order = _NAMES[start:] + _NAMES[:start]
+    base = template.get("name") or next((n for n in order if n.casefold() not in names), order[0])
+    name, i = base, 1
+    while name.casefold() in names:
+        i += 1
+        name = base[:26] + str(i)
+    mode = ("Asesora solo en lectura. Devuelve un diagnóstico con evidencia. "
+            "No implementes, apruebes, delegues ni solicites más agentes." if advisor else
+            "Trabaja solo en las fases asignadas y comunica únicamente acciones verificadas.")
+    instructions = " ".join((profile["responsibility"], profile["deliverable"], profile["activate"]))
+    link = connection or {}
+    return store.member(name, key, link.get("provider", store.preferred_agent_provider()),
+                        link.get("alias", "DEFAULT"), link.get("model", "auto"),
+                        (mode + " " + instructions)[:2000], custom_url=link.get("custom_url", ""),
+                        avatar=template.get("avatar", ""), color=template.get("color", ""))
+
+
+def isolate_member(room, mid):
+    """Copy on write when a legacy roster identity belongs to several projects."""
+    store = room.store
+    check(mid in room.d["members"], "El agente no pertenece a la sala")
+    if not any(mid in other.d["members"] for other in store.rooms.values() if other.id != room.id):
+        return mid
+    _between(room)
+    member = store.members[mid]
+    copy = store.member(**{k: member[k] for k in ("name", "profile", "provider", "alias", "model",
+                                                   "instructions", "avatar", "color", "custom_url")})
+    room.d["members"][room.d["members"].index(mid)] = copy
+    for x in room.d.get("specialists", []):
+        if x["mid"] == mid:
+            x["mid"] = copy
+    room.d["draft"] = None
+    room.save()
+    return copy
+
+
+def _between(room):
+    status, state = room.state()
+    check(not any(room.d.get(k) for k in ("job", "work", "queue", "blocked", "pending"))
+          and not status["task"] and not status["paused"] and not status["running"],
+          "El equipo se configura entre tareas, con la sala en reposo.")
+    return state["config"]
+
+
+def ensure_team(store, room):
+    """Populate missing profiles between tasks without editing another room's roster."""
+    check(room.store is store, "El grupo pertenece a otra sesión")
+    status, state = room.state()
+    profiles = state["config"]["profiles"]
+    chosen = _bound(room, profiles)
+    if status["task"] or status["paused"] or any(room.d.get(k) for k in ("job", "blocked", "pending", "queue", "work")):
+        return chosen
+    additions = []
+    for role, profile in profiles.items():
+        if role in chosen:
+            continue
+        # Reuse an isolated provisional identity only after admission in the canonical config.
+        previous = next((s for s in room.d.get("specialists", []) if s["profile"] == role
+                         and s["mid"] in store.members and s.get("persistent")), None)
+        if previous and previous["mid"] not in room.d["members"]:
+            mid = previous["mid"]
+            store.update_member(mid, instructions=" ".join((profile["responsibility"], profile["deliverable"],
+                                                           profile["activate"]))[:2000])
+        else:
+            mid = _member(room, role, profile)
+        room.attach(mid)
+        chosen[role] = mid
+        additions.append(f"@{store.members[mid]['name']} · {profile['name']}. {profile['deliverable']}")
+    if additions:
+        room.event("Dekaz", "He configurado los perfiles necesarios para este proyecto.\n" + "\n".join(additions)[:6000],
+                   team_change=True)
+    return chosen
+
+
+def bindings_for(room, plan):
+    roles = [*plan["execute"], plan["verify"]]
+    chosen = _bound(room, roles)
+    if set(roles) != set(chosen):
+        ensure_team(room.store, room)
+        chosen = _bound(room, roles)
+    missing = sorted(set(roles) - set(chosen))
+    check(not missing, "Faltan perfiles para esta tarea · " + ", ".join(missing))
+    check(len(set(chosen.values())) == len(roles), "La revisión necesita otra identidad")
+    return chosen
+
+
+def task_needs(room, report):
+    """Prioritise the actual finding, not the first language or every project role."""
+    b = room.state()[1]["config"]["brief"]
+    available = set(b["needs"])
+    report = report or {}
+    path = report.get("path", "")
+    detail = " ".join(str(report.get(k, "")) for k in ("fact", "title", "skill", "symbol"))
+    candidates = []
+    if report.get("skill"):
+        candidates.append(report["skill"])
+    if "subprocess" in detail.casefold() or "proceso externo" in detail.casefold():
+        candidates.extend(("systems", "automation"))
+    if _TEST.search(path):
+        candidates.extend(("pruebas-unitarias", "pruebas-de-integracion"))
+    candidates.extend(_objective_roles(detail))
+    candidates.append(_extension_role(path, "game" in available))
+    matches = [key for key, entry in b.get("work", {}).items() if path and path + "," in entry["reason"]]
+    candidates.extend(sorted(matches, key=lambda k: k in CATALOG))
+    if PurePosixPath(path).suffix.lower() in (".py", ".go", ".rb", ".php", ".java"):
+        candidates.extend(("backend", "software"))
+    if PurePosixPath(path).suffix.lower() in (".js", ".ts"):
+        candidates.extend(("frontend", "backend", "software"))
+    return next(([k] for k in candidates if k in available), b["task_needs"][:])
+
+
+def describe_team(room, state=None):
+    """Whitelisted presentation data. Never expose credentials, raw jobs or claim tokens."""
+    state = state or room.state()[1]
+    config = state["config"]
+    brief = config["brief"]
+    roles = config["profiles"]
+    bound = _bound(room, roles)
+    profiles = []
+    for key, p in roles.items():
+        member = room.store.members.get(bound.get(key), {})
+        profiles.append(dict(id=key, mid=bound.get(key), agent=member.get("name", ""),
+                             **{k: p[k] for k in ("name", "reason", "responsibility", "deliverable",
+                                                 "activate", "skills", "phases", "tools", "cost")}))
+    fields = ("id", "profile", "name", "mid", "skill", "reason", "question", "delivery", "requester",
+              "evidence", "sha", "state", "persistent", "result", "admission")
+    specialists = [{k: s[k] for k in fields if k in s} for s in room.d.get("specialists", [])]
+    return dict(profiles=profiles, specialists=specialists, cost=config["cost"], warnings=config["warnings"],
+                **{k: brief[k] for k in ("evidence", "objective", "needs", "task_needs", "budget")})
+
+
+def _plain(text, limit=500):
+    check(isinstance(text, str), "El encargo del especialista debe ser texto")
+    return safe(" ".join(text.split()), max_len=limit)
+
+
+def prepare_specialist(room, skill, reason, question, *, requester="", evidence="", delivery="", persistent=False):
+    """Stage a read-only diagnostic, without adding rights to a frozen task."""
+    status, state = room.state()
+    task = status["task"]
+    c = state["config"]
+    skill = _plain(skill, 100)
+    reason, question = _plain(reason), _plain(question, 800)
+    key = _slug(skill)
+    key = _ALIASES.get(key, key)
+    if key not in CATALOG and key not in SPECIALTIES and key not in c["profiles"]:
+        key = "expert-" + (key[:47] or digest(skill)[:16])
+    family = SPECIALTIES.get(key, (None, key))[1]
+    check({family, key}.isdisjoint(c["brief"].get("exclude", [])), "El proyecto excluye esta especialidad")
+    if family == "graphics":
+        check(any(SPECIALTIES.get(k, (None, k))[1] == "graphics" for k in c["brief"]["needs"]),
+              "El proyecto no contempla la entrega de recursos gráficos.")
+    check(key != "review" and (key not in c["profiles"] or "verify" not in c["profiles"][key]["phases"]),
+          "Una consulta especializada no sustituye la revisión")
+    sha = task["head"] if task else _git(room.root, "rev-parse", "refs/heads/" + c["target"]).decode().strip()
+    scope = task["id"] if task else None
+    ref = digest([room.id, scope, sha, key, _slug(question)])[:28]
+    records = room.d.setdefault("specialists", [])
+    for item in records:
+        if item["id"] == ref:
+            return item
+    current = _bound(room, c["profiles"])
+    covered = next((role for role, p in c["profiles"].items() if key in p["skills"]
+                    and role in current and "verify" not in p["phases"]), None)
+    role = covered or key
+    profile = c["profiles"].get(role) or _profile(key, skill)
+    result = _plain(delivery, 700) if delivery else f"Diagnóstico de {profile['name']} con evidencia y una prueba reproducible."
+    info = dict(id=ref, profile=role, skill=skill, reason=reason, question=question, task=scope,
+                delivery=result, requester=_plain(requester, 120) if requester else "",
+                evidence=_plain(evidence, 700) if evidence else "", sha=sha, state="queued",
+                persistent=bool(persistent), read_only=True)
+    mid = current.get(role)
+    assigned = (room.d.get("work") or {}).get("bindings", {}).values()
+    link = room.store.members[requester] if requester in assigned else None
+    # Do not let an author consult themselves or borrow the reviewer's authority.
+    if mid and (mid in assigned or requester in (mid, "member-" + mid, room.store.members[mid]["name"], "@" + room.store.members[mid]["name"])
+                or task and task.get("reviewer") == "member-" + mid):
+        mid = None
+    if not mid:
+        mid = next((x["mid"] for x in reversed(records)
+                    if x["profile"] == role and x["mid"] in room.store.members
+                    and x["mid"] not in room.d["members"]
+                    and (not link or all(room.store.members[x["mid"]].get(k) == link.get(k)
+                                         for k in ("provider", "model", "alias", "custom_url")))), None)
+    if not mid:
+        mid = _member(room, role, profile, advisor=True, connection=link)
+    info.update(mid=mid, name=room.store.members[mid]["name"])
+    records.append(info)
+    room.save()
+    return info
+
+
+def _reconfigure(room, current, brief, snap, reason):
+    """Do not alter a task, user preferences, or any existing consumption cap."""
+    config, _ = make_config(brief, snap)
+    if config == current:
+        return False
+    status, state = room.state()
+    check(not status["task"] and not status["paused"] and state["config"] == current,
+          "Cambió el proyecto mientras se analizaba el equipo.")
+    op = "team-" + digest([status["state_commit"], brief, reason])[:28]
+    dispatch(room.root, "reteam", dict(op=op, reason=reason, brief=brief), remote=room.d["remote"])
+    room.d["draft"] = None
+    room.event("Dekaz", reason, key=room.id + "-" + op, team_change=True)
+    return True
+
+
+def reassess(room, objective=""):
+    """Refresh evidence between tasks. Existing roles, aliases, exclusions and limits are retained."""
+    c = _between(room)
+    old = c["brief"]
+    snap = dispatch(room.root, "inspect", remote=room.d["remote"], target=c["target"])
+    analysis = build_brief(room.root, old["project"], snap, c["target"], objective or old["objective"])
+    brief = deepcopy(old)
+    brief.update(target=c["target"], commit=snap["commit"], limits=c["limits"])
+    for field in ("needs", "constraints", "tools"):
+        brief[field] = list(dict.fromkeys([*old[field], *analysis[field]]))
+    # Retain custom assignments and their evidence instead of redefining them on every scan.
+    for field in ("catalog", "work"):
+        brief[field] = {**analysis[field], **old.get(field, {})}
+    brief["objective"] = analysis["objective"]
+    brief["evidence"] = list(dict.fromkeys([*old["evidence"], *analysis["evidence"]]))
+    brief["task_needs"] = analysis["task_needs"] if objective else old["task_needs"]
+    levels = ("low", "medium", "high")
+    for field in ("risk", "complexity"):
+        brief[field] = max(old[field], analysis[field], key=levels.index)
+    if set(old["needs"]) != set(brief["needs"]):
+        brief["require"] = list(dict.fromkeys([*old.get("require", []), *c["profiles"]]))
+    if set(old["needs"]) != set(brief["needs"]) or brief["objective"] != old["objective"]:
+        _reconfigure(room, c, brief, snap, "He actualizado el equipo al comprobar cambios en el alcance del proyecto.")
+    ensure_team(room.store, room)
+    room.d.update(managed_team=True, team_scan=snap["commit"])
+    room.save()
+    return describe_team(room)
+
+
+def refresh_if_changed(room):
+    """Rescan a managed project at task boundaries, once per target revision."""
+    if not room.d.get("managed_team"):
+        return
+    current = _between(room)
+    head = _git(room.root, "rev-parse", "refs/heads/" + current["target"]).decode("ascii").strip()
+    if head != (room.d.get("team_scan") or current["brief"].get("commit")):
+        reassess(room)
+    else:
+        ensure_team(room.store, room)
+
+
+def apply_pending(room):
+    """Apply justified persistent specialists between tasks. Never silently reprice a project."""
+    pending = [x for x in room.d.get("specialists", []) if x.get("persistent")
+               and x["state"] == "done" and x.get("admission") != "active"]
+    if not pending:
+        return []
+    c = _between(room)
+    snap = dispatch(room.root, "inspect", remote=room.d["remote"], target=c["target"])
+    brief = deepcopy(c["brief"])
+    brief.update(target=c["target"], commit=snap["commit"], limits=c["limits"])
+    roles = []
+    for request in pending:
+        key = request["profile"]
+        if key in c["profiles"]:
+            roles.append(key)
+            continue
+        if key in brief.get("exclude", []):
+            request["admission"] = "excluded"
+            continue
+        if key in roles:
+            continue
+        # Private messages, provider settings, names and prompts never enter the shared Git state.
+        template = _profile(key)
+        if key not in CATALOG:
+            brief.setdefault("catalog", {}).setdefault(key, template)
+        if key not in brief["needs"]:
+            brief["needs"].append(key)
+        brief.setdefault("work", {})[key] = dict(
+            reason=f"Consulta técnica registrada en {request['sha'][:10]} sobre {template['name']}.",
+            deliverable=template["deliverable"])
+        roles.append(key)
+    if set(roles) - set(c["profiles"]):
+        brief["require"] = list(dict.fromkeys([*brief.get("require", []), *c["profiles"], *roles]))
+        try:
+            _reconfigure(room, c, brief, snap, "He incorporado los perfiles con trabajo posterior confirmado.")
+        except ValueError as exc:
+            for x in pending:
+                x["admission"] = "pending"
+            room.event("Dekaz", "Incorporación pendiente. " + str(exc)[:220],
+                       key="pending-team-" + digest([room.id, roles, c["cost"], c["brief"]["budget"]]))
+            return []
+    ensure_team(room.store, room)
+    for x in pending:
+        if x["profile"] in roles:
+            x["admission"] = "active"
+    room.save()
+    return list(dict.fromkeys(roles))

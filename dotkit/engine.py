@@ -7,6 +7,14 @@ from .config import (PHASES, check, digest, ident, plan_for, string, strings,
 from .proof import SHA
 
 
+def check_delivery_tree(t, tree):
+    """Run the same content checks before branch publication and at final receipt."""
+    check(not any(rev["tree"] == tree and rev["decision"] == "reject" for rev in t["reviews"]),
+          "El contenido rechazado debe cambiar")
+    check(not any(rev["tree"] == tree for rev in t.get("changes", [])),
+          "La entrega debe incorporar los ajustes pedidos")
+
+
 def create(config, remote):
     return dict(kind="ai-dot-team-kit", schema=1, remote=remote, config=config,
                 active=None, history=[], paused=None, ledger={}, decisions=[])
@@ -25,6 +33,13 @@ def freeze(c, t):
     return digest([c, t["id"], t["title"], t["criteria"], t["needs"], t["base"], t["plan"]])
 
 
+def assignment(t):
+    """A different task identifier does not reset a blocked assignment."""
+    def normal(v):
+        return " ".join(v.casefold().split())
+    return digest([normal(t["title"]), sorted(normal(x) for x in t["criteria"])])
+
+
 def start(s, task, proof):
     check(not s["active"] and not s["paused"], "Ya hay una mejora en marcha o el proyecto está en pausa")
     check(set(task) == {"id", "title", "criteria", "needs"}, "Se requieren id, title, criteria y needs")
@@ -32,6 +47,8 @@ def start(s, task, proof):
     check(all(item["id"] != tid for item in s["history"]), "Este identificador ya se cerró")
     string(task["title"], "title")
     strings(task["criteria"], "criteria")
+    check(all(old["id"] != tid and assignment(old) != assignment(task) for old in s.get("withdrawn", [])),
+          "El encargo retirado conserva sus límites. Define un alcance diferente.")
     c = s["config"]
     plan = plan_for(c, task["needs"])
     base = proof.target()
@@ -67,16 +84,30 @@ def claim(s, r, now):
     check(t["owner"] == r["profile"] and t["phase"] == r["phase"], "Fase o perfil fuera de turno")
     actor, run = ident(r["actor"], "actor").lower(), ident(r["run"], "run")
     check(not any(x["run"] == run for x in t["runs"]), "Esta ejecución ya participó")
+    check(not any(x["actor"] == actor and ("advice" in x) != ("advice" in r) for x in t["runs"]),
+          "El asesor de solo lectura no puede asumir un turno operativo en la misma tarea")
     phase = t["phase"]
-    if phase == "verify":
+    advice = {}
+    if "advice" in r:
+        request_id = ident(r["advice"], "advice")
+        check(phase in ("execute", "verify") and r.get("sha") == t["head"],
+              "La consulta exige una tarea en ejecución o revisión y su versión exacta")
+        check(not any(x.get("advice") == request_id for x in t["runs"]), "La consulta ya se ha tramitado")
+        # Reserve one execution per outstanding writer plus verification and closure.
+        pending = len(t["writers"]) - t["index"] if phase == "execute" else 0
+        check(len(t["runs"]) + pending + 3 <= s["config"]["limits"]["max_runs"],
+              "No quedan turnos para consultar sin comprometer la entrega")
+        advice = dict(advice=request_id, topic=string(r["topic"], "topic"))
+    elif phase == "verify":
         check(not any(x["actor"] == actor and x["phase"] == "execute" for x in t["runs"]),
               "La ejecución y la revisión deben ser independientes")
         check(t["reviewer"] in (None, actor), "El revisor designado no puede cambiar")
         t["reviewer"] = actor
     elif phase == "execute":
         check(t["reviewer"] != actor, "El revisor no puede implementar")
-    t["attempts"] += 1
-    details = dict(actor=actor, run=run, phase=phase, profile=t["owner"], head=t["head"],
+    if not advice:
+        t["attempts"] += 1
+    details = dict(**advice, actor=actor, run=run, phase=phase, profile=t["owner"], head=t["head"],
                    cycle=t["cycle"], started=now, expires=now + 60 * s["config"]["limits"]["lease_minutes"])
     t["runs"].append(dict(**details, outcome="running"))
     secret = r["secret"]
@@ -107,12 +138,15 @@ def finish(s, r, now, proof):
           secrets.compare_digest(turn["token_hash"], digest([r.get("token"), t["id"], turn["run"]])),
           "Reclamación ausente o caducada")
     check(now < turn["expires"], "Turno caducado. Ejecuta reconcile y comprueba que se ha detenido.")
+    if "advice" in turn:
+        check(set(r) <= {"op", "action", "task", "run", "token", "evidence"},
+              "Una consulta es de solo lectura. No puede entregar, votar ni abrir otra consulta.")
     evidence = string(r["evidence"], "evidence")
     record = dict(profile=turn["profile"], actor=turn["actor"], run=turn["run"],
                   cycle=t["cycle"], evidence=evidence, at=now)
     t["claim"] = None
     t["runs"][-1].update(outcome=r["action"], ended=now, evidence=evidence)
-    if r["action"] == "fail":
+    if r["action"] == "fail" or "advice" in turn:
         check_budget(s)
         return
     phase = t["phase"]
@@ -122,8 +156,7 @@ def finish(s, r, now, proof):
     elif phase == "execute":
         sha = r["sha"]
         tree = proof.delivery(t["head"], sha, t["base"])
-        check(not any(rev["tree"] == tree and rev["decision"] == "reject" for rev in t["reviews"]),
-              "El contenido rechazado debe cambiar")
+        check_delivery_tree(t, tree)
         t["deliveries"].append(dict(**record, sha=sha, tree=tree))
         t["head"] = sha
         if t["index"] + 1 < len(t["writers"]):
@@ -145,6 +178,8 @@ def finish(s, r, now, proof):
         if decision == "approve":
             check(not any(x["decision"] == "reject" and x["tree"] == tree for x in t["reviews"]),
                   "No se puede aprobar contenido ya rechazado")
+            check(not any(x["tree"] == tree for x in t.get("changes", [])),
+                  "No se puede aprobar el contenido pendiente de ajustes")
             t["approval"] = review
             advance(t, "close")
         elif another_cycle(s, "Rechazo de la revisión"):
@@ -159,6 +194,43 @@ def finish(s, r, now, proof):
         s["history"].append(t)
         s["active"] = None
     check_budget(s)
+
+
+def request_changes(s, r, now, proof):
+    t = s["active"]
+    check(t and not s["paused"] and not t["claim"] and t["phase"] == "close" and t["approval"],
+          "Solo se pueden pedir ajustes a una versión aprobada sin turno ni pausa")
+    check(r.get("task") == t["id"] and r.get("sha") == t["head"] == t["approval"]["sha"],
+          "Los ajustes corresponden a otra tarea o versión")
+    check(proof.target() == t["base"] and proof.tree(t["head"]) == t["approval"]["tree"],
+          "El destino o la versión aprobada han cambiado. Comprueba la integración.")
+    limits = s["config"]["limits"]
+    check(t["cycle"] < limits["max_cycles"] and
+          len(t["runs"]) + len(t["writers"]) + 2 <= limits["max_runs"],
+          "No queda un ciclo completo para ajustar, revisar y cerrar")
+    change = dict(sha=t["head"], tree=t["approval"]["tree"], cycle=t["cycle"], at=now,
+                  reason=string(r["reason"], "reason"))
+    t.setdefault("changes", []).append(change)
+    another_cycle(s, "Ajustes solicitados")
+    advance(t, "execute")
+
+
+def withdraw(s, r, now, proof):
+    """Retire an undeliverable assignment, never a rejected or approved revision."""
+    t = s["active"]
+    check(t and not t["claim"] and s["paused"] and s["paused"]["kind"] == "manual"
+          and r.get("stopped") is True, "Pausa manual y parada confirmada obligatorias para retirar el encargo")
+    check(r.get("task") == t["id"] and r.get("sha") == t["head"] == t["base"] == proof.target(),
+          "Se requiere el encargo original sin integrar ni modificar el destino")
+    check(t["runs"] and t["runs"][-1]["outcome"] == "fail" and t["runs"][-1].get("evidence")
+          and not t["deliveries"] and not t["reviews"] and not t["reviewer"] and not t["approval"]
+          and t["attempts"] < s["config"]["limits"]["max_attempts"]
+          and len(t["runs"]) < s["config"]["limits"]["max_runs"],
+          "Solo se permite retirar un bloqueo acreditado antes de la primera entrega, sin agotar límites")
+    t.update(withdrawal=dict(at=now, reason=string(r["reason"], "reason"), run=t["runs"][-1]["run"]),
+             config_hash=digest(s["config"]))
+    s.setdefault("withdrawn", []).append(t)
+    s.update(active=None, paused=None)
 
 
 def transition(s, cmd, r, now, proof):
@@ -178,6 +250,10 @@ def transition(s, cmd, r, now, proof):
         check_budget(s)
     elif cmd == "start":
         start(s, r["task"], proof)
+    elif cmd == "changes":
+        request_changes(s, r, now, proof)
+    elif cmd == "withdraw":
+        withdraw(s, r, now, proof)
     elif cmd == "reconcile":
         check(not s["paused"], "El proyecto está en pausa")
         if t and t["claim"] and now >= t["claim"]["expires"]:
@@ -206,6 +282,27 @@ def transition(s, cmd, r, now, proof):
 
 
 def validate_versions(t):
+    consults = set()
+    advisors = {x["actor"] for x in t["runs"] if "advice" in x}
+    check(not advisors.intersection(x["actor"] for x in t["runs"] if "advice" not in x),
+          "Un asesor aparece en un turno operativo")
+    for run in t["runs"]:
+        if "advice" in run:
+            aid = ident(run["advice"], "advice")
+            string(run["topic"], "topic")
+            check(aid not in consults and run["phase"] in ("execute", "verify")
+                  and run["outcome"] in ("running", "fail", "finish", "interrupted")
+                  and (run["outcome"] not in ("fail", "finish") or run.get("evidence")),
+                  "Consulta duplicada o inválida")
+            consults.add(aid)
+    changes = set()
+    for change in t.get("changes", []):
+        string(change["reason"], "reason")
+        check(change["cycle"] not in changes and 1 <= change["cycle"] < t["cycle"] and any(
+            review["decision"] == "approve" and review["sha"] == change["sha"]
+            and review["tree"] == change["tree"] and review["cycle"] == change["cycle"]
+            for review in t["reviews"]), "Ajuste sin aprobación previa de la versión exacta")
+        changes.add(change["cycle"])
     head = t["base"]
     revisions = sorted(t["deliveries"] + t["revalidations"], key=lambda x: x["cycle"])
     for entry in revisions:
@@ -214,11 +311,11 @@ def validate_versions(t):
                 x["decision"] == "approve" and x["sha"] == head and x["cycle"] == entry["cycle"] - 1
                 for x in t["reviews"]), "Revalidación sin versión aprobada")
         else:
-            check(any(x["run"] == entry["run"] and x["phase"] == "execute" and x["head"] == head
+            check(any("advice" not in x and x["run"] == entry["run"] and x["phase"] == "execute" and x["head"] == head
                       and x["outcome"] == "finish" for x in t["runs"]), "Falta la ejecución de la entrega")
         head = entry["sha"]
     check(t["head"] == head, "La versión no coincide con la última entrega o revalidación")
-    verified = [x for x in t["runs"] if x["phase"] == "verify" and x["outcome"] == "finish"]
+    verified = [x for x in t["runs"] if "advice" not in x and x["phase"] == "verify" and x["outcome"] == "finish"]
     check(len(verified) == len(t["reviews"]), "Revisiones incompletas")
     for run, review in zip(verified, t["reviews"]):
         check(run["head"] == review["sha"] and run["run"] == review["run"]
@@ -234,6 +331,15 @@ def validate(s):
     check(s["paused"] is None or s["paused"]["kind"] in ["manual", "expired", "attempts", "budget", "cycles"],
           "Pausa desconocida")
     ids = set()
+    for old in s.get("withdrawn", []):
+        validate_versions(old)
+        check(old["id"] not in ids and old["claim"] is None and not old["deliveries"]
+              and not old["reviews"] and not old["reviewer"] and not old["approval"] and "closure" not in old
+              and old["base"] == old["head"] and old["runs"] and old["runs"][-1]["outcome"] == "fail"
+              and old["withdrawal"]["run"] == old["runs"][-1]["run"] and old["runs"][-1]["evidence"],
+              "Retirada sin bloqueo verificable o con entrega previa")
+        string(old["withdrawal"]["reason"], "reason")
+        ids.add(old["id"])
     for old in s["history"]:
         validate_versions(old)
         check(old["id"] not in ids and old["claim"] is None, "Historial incoherente")
@@ -270,7 +376,8 @@ def validate(s):
     claim_data = t["claim"]
     if claim_data:
         check(not s["paused"] and running == [t["runs"][-1]]
-              and all(claim_data[k] == running[0][k] for k in claim_data if k != "token_hash")
+              and {k: v for k, v in claim_data.items() if k != "token_hash"}
+                  == {k: v for k, v in running[0].items() if k != "outcome"}
               and len(claim_data["token_hash"]) == 64
               and claim_data["profile"] == t["owner"] and claim_data["head"] == t["head"]
               and claim_data["phase"] == t["phase"] and claim_data["cycle"] == t["cycle"],
@@ -283,6 +390,8 @@ def validate(s):
         phase = r["phase"]
         check(phase in PHASES and r["profile"] in (
             t["plan"][phase] if phase == "execute" else [t["plan"][phase]]), "Ejecución fuera del plan")
+        if "advice" in r:
+            continue
         if phase == "execute":
             check(r["actor"] != t["reviewer"], "Revisión propia")
         if phase == "verify":
