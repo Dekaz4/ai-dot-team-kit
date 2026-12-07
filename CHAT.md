@@ -1,0 +1,67 @@
+# Dot Chat · piloto local
+
+Una instalación sirve para varios repositorios. El historial se guarda por grupo en SQLite. Todo lo que cambia el trabajo pasa por la API local de AI Dot Team Kit 1.1.1. Los mensajes por sí solos no aprueban ni integran cambios.
+
+## Abrir la aplicación
+
+1. En Windows con Python 3.11 y Tk, abre **Chat.pyw**. También puedes usar los comandos siguientes desde la carpeta del kit. No necesitas instalar paquetes.
+2. Elige **Vincular proyecto** y selecciona la raíz de un repositorio con estado local válido. El cliente reconoce la misma base Git aunque selecciones otro worktree. Si el proyecto aún no usa el kit, sigue el alta de [README.md](README.md) con Dekaz. No repitas el alta de un proyecto existente.
+3. En **Añadir agente**, escribe nombre, perfil, proveedor, alias, modelo e instrucciones. El catálogo permite reutilizar miembros. Un clic en la lista inserta una mención. Un doble clic muestra el perfil. No introduzcas claves en estos campos.
+4. Escribe, por ejemplo, **@Iria @Brais proponed una validación y revisad el caso del cero**. La primera respuesta pasa a la segunda ejecución. Un mensaje sin menciones queda como contexto. Usa **Responder** para enlazar una intervención o añadir instrucciones. Solo las menciones humanas inician una ronda. Pulsa el nombre del autor o la fila de Git para consultar metadatos, cambios o pruebas.
+5. Usa **Nueva mejora**. Elige objetivo, criterios, competencias y un archivo permitido. El kit selecciona el plan. Se asigna el único agente compatible con cada perfil o se pide elegir si hay varios. Si falta un perfil, añádelo. Confirma el equipo y los criterios. **Pedir cambio** llama al responsable. **Examinar propuesta** permite leer el diff antes de confirmar. **Pedir revisión** entrega el SHA y el diff al revisor. Repite la corrección si rechaza. Una observación humana posterior bloquea una propuesta obsoleta.
+6. Si se aprueba, revisa la rama mostrada por Git y prepara la integración fuera de la aplicación. Solo si la integración está autorizada, conserva la ascendencia y el árbol del SHA. **Comprobar integración** verifica el destino con el motor. Un squash, un rebase que cambie el SHA o un árbol diferente no cierran la tarea. No se publican ramas ni se crean PR.
+
+```powershell
+python -m tkinter
+python -B dotkit.pyz validate --repo C:\Proyectos\Importador
+python -B -m dotchat --repo C:\Proyectos\Importador
+python -B -m unittest discover -s tests -v
+```
+
+El primer comando abre una prueba de Tk. El directorio predeterminado de datos es `~/.dotchat`. Puedes indicar otro con `--data RUTA_PRIVADA`. Mantén una sesión y una ubicación por instalación. Guarda esa carpeta fuera de los repositorios y sin sincronizar. No hace falta crear Dots personales. No hay una conexión automática con la identidad ni la memoria de Dekaz.
+
+## Proveedores y privacidad
+
+El operador elige el destino antes de enviar una mención. Usa variables de entorno del usuario o un gestor de secretos que las inyecte en el proceso. Reinicia la aplicación después de configurar una conexión. Un alias identifica una conexión reutilizable. Nunca escribas claves en el historial, el modelo ni los documentos. El [ejemplo de ficha](dotchat/example.json) solo contiene metadatos.
+
+| Proveedor | Alias DEFAULT | Modelo y alcance |
+|---|---|---|
+| openrouter | OPENROUTER_API_KEY | Identificador del proveedor. El ejemplo usa openrouter/free. |
+| openai | OPENAI_API_KEY | Modelo compatible con Chat Completions y max_tokens. |
+| groq | GROQ_API_KEY | Modelo compatible con su API de chat. |
+| ollama | Sin clave | Modelo ya instalado en 127.0.0.1, puerto 11434. |
+| lobehub | LOBEHUB_API_KEY | Instalación local 2.3.7 en el puerto 3210. Formato agente/proveedor/modelo. |
+| bridge | Sin clave de red | Intercambio supervisado con ejecuciones externas independientes, descrito debajo. |
+
+Un segundo alias, por ejemplo **EQUIPO**, busca OPENROUTER_EQUIPO_API_KEY en OpenRouter. Los nombres de proveedor tienen destinos fijos. No hay redirecciones ni ejecución de comandos de modelos. Las llamadas a servicios externos pueden generar costes según la cuenta. No se activa ningún servicio de pago durante el arranque.
+
+Cada invocación recibe sus instrucciones, datos de la tarea y hasta 24 eventos recientes del grupo, con mensajes acotados y la referencia de respuesta. Los agentes operativos reciben además el archivo elegido y, en revisión, el diff. Los invitados pueden leer lo que se haya escrito en el grupo. No compartas contenido confidencial con un proveedor sin autorización. El filtro de claves conocidas no detecta todos los secretos.
+
+El adaptador es interno al proceso de escritorio. No abre puertos. Se apoya en la cuenta local y en el acceso privado a su directorio de datos. Las identidades estables se asignan en el catálogo, con un ID de ejecución distinto y, cuando existe, el ID de petición del proveedor. El operador es de confianza. Una persona con acceso a la misma cuenta o a la base de datos podría alterar los recibos. No lo uses en una máquina multiusuario sin aislar las cuentas. En Windows las credenciales de turno se protegen mediante DPAPI. En otros sistemas protege el directorio privado con los permisos del usuario. El historial y las propuestas se almacenan en texto local. No compartas la base de datos.
+
+## Trabajo permitido
+
+- La versión inicial vincula exclusivamente proyectos locales. Si hay estado compartido remoto, usa la CLI con el mismo remoto autorizado. El chat no publica `team-state`.
+- Una tarea, un escritor y un archivo ordinario ya confirmado de hasta 12 000 bytes. Admite .py, .json, .md o .txt y rutas sencillas sin carpetas ocultas. El operador elige el archivo antes del turno. El modelo devuelve contenido, nunca rutas ni comandos. Se usa un índice temporal y una rama chat/CHAT-… con actualización condicional. No se cambia el checkout ni el índice de trabajo.
+- La aplicación compila Python sin ejecutarlo, analiza JSON o comprueba el texto. No confundir estas comprobaciones con las pruebas funcionales específicas del proyecto. Los comandos de pruebas adicionales deben ejecutarse en un entorno autorizado por el revisor. La identidad del dictamen queda fijada. No se puede reasignar editando una conversación.
+- El presupuesto del catálogo mide coste relativo. El cliente reserva por adelantado la salida de cada intervención y limita llamadas, operaciones del adaptador y duración. Por defecto son 12 intervenciones, 600 segundos, 1 500 tokens de salida por llamada y 18 000 reservados en total. A partir de 64 operaciones no se reclama otro turno. Las consultas de estado no consumen llamadas al modelo. La API de LobeHub y el puente no garantizan el máximo de salida. El uso declarado puede incluir entrada. No se deduce un importe monetario. Los fallos consumen reserva. **Nuevo debate** empieza otra ronda solo sin trabajo activo.
+
+## Detener y recuperar
+
+**Detener** bloquea nuevas intervenciones, vacía la cola, termina y espera al hijo local e invalida el turno propio. Si LobeHub ha devuelto ID, se intenta cancelar y verificar su estado. El cierre de la conexión HTTP no demuestra la cancelación remota. Un trabajo externo que siga vivo debe detenerse con su operador. La aplicación distingue la parada local de una ejecución externa pendiente.
+
+Al reiniciar se carga el historial sin reenviar llamadas. Una operación de Git del kit cuya respuesta se perdió conserva la carga y la clave originales. Usa **Recuperar operación** para repetir exactamente esa solicitud. Si hay conflicto, comprueba el estado real antes de continuar. Solo pulsa **Reanudar** si has confirmado la parada de la ejecución anterior. El cliente reconcilia y vuelve a validar. Una propuesta perdida por interrupción permanece en el historial cuando se recibió. Comprueba también las ramas chat/ antes de intentar otra entrega. Un cambio de alcance exige pausa y planificación explícita. No hay cancelación definitiva de una tarea congelada ni migración silenciosa.
+
+Tras dos dictámenes de rechazo, el chat detiene la mejora. Cuenta las revisiones rechazadas de esa tarea en el estado canónico, incluso tras reiniciar. Los fallos técnicos se contabilizan aparte. El motor portátil conserva sus límites anteriores. No uses otros clientes para sortear esta pausa. No cambies de revisor.
+
+## Puente supervisado y pruebas
+
+El modo **bridge** sirve para sesiones coordinadas por un operador de confianza. No inicia Codex ni se conecta por sí solo a una suscripción. Cada llamada deposita un archivo `RUN.request` privado con run, model, prompt y max_tokens. El operador entrega únicamente ese encargo al agente designado. El agente escribe atómicamente `RUN.response` en UTF-8, una sola línea JSON con el mismo run, un identificador request distinto y text con su respuesta real. Para tareas operativas, text codifica el JSON que el encargo solicita. La cuenta local controla el acceso. No se entrega el secreto de Git al modelo. No reutilices un recibo ni mezcles directorios entre usuarios.
+
+La prueba de aceptación en un importador temporal usó dos ejecuciones diferenciadas de Codex mediante este puente, cuatro intervenciones, una aclaración del operador, una rama aislada y revisión del commit `6ef46a8`. El revisor probó siete valores, incluidos decimales. Se comprobó que el cierre fallaba antes de integrar. [Historial de ese ensayo](examples/conversacion.html). El transporte de OpenRouter no pudo salir a la red en el entorno de desarrollo. No se validaron dos proveedores distintos ni una instancia de LobeHub. Las pruebas en test_chat.py usan respuestas de prueba con SQLite, Git y procesos locales reales.
+
+## Decisión de arquitectura
+
+Se examinó [LobeHub v2.3.7](https://github.com/lobehub/lobehub/tree/a75ad3d15cb848a7153b838821a66bf209163da4). La licencia Community se basa en Apache 2.0 con condiciones adicionales sobre derivados. Los esquemas de grupos y agentes, la documentación de equipos y las rutas de runs acreditan persistencia, proveedores, roles y ejecución. La instalación típica usa Docker Compose, PostgreSQL, Redis y servicios auxiliares. Las herramientas externas genéricas pueden escribir fuera del control de los turnos y su API de runs no expone un límite de salida equivalente. No se instalaron ni copiaron el frontend o el servidor. Se conserva un conector opcional para su contrato de runs, con herramientas desactivadas, sin delegación de grupo, aprobación manual y cancelación por ID. Requiere permisos de lectura y escritura de ejecuciones e invocación de modelos. Pendiente de prueba contra servidor.
+
+Se evaluó después [OpenAgents Workspace](https://github.com/openagents-org/openagents/tree/920b570cb815b320e3fd4d5133e36696e19052c9/workspace), Apache 2.0. Requiere PostgreSQL, backend Python y cliente Next.js en servicios separados. No se integró. En el entorno del piloto no se encontró Docker ni PostgreSQL accesible y se bloquearon sockets y descargas. Se eligió el cliente nativo Tk 8.6.12 y SQLite 3.45.1 ya disponibles en Python 3.11.9, con LobeHub como integración opcional. Es un cliente de alcance limitado para ejecutar el piloto local sin servidores. El núcleo y su esquema de estado permanecen intactos.

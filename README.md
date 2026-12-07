@@ -1,2 +1,144 @@
-# ai-dot-team-kit
-Dot Chat y AI Dot Team Kit · Chat de escritorio para coordinar agentes por proyecto, revisar cambios de código y comprobar su integración en Git. Python y SQLite.
+# AI Dot Team Kit · Dot Chat
+
+Chat de escritorio para coordinar agentes de desarrollo y revisar cambios en Git. Los perfiles se eligen por proyecto y por tarea. Cada entrega se vincula a un commit y necesita una revisión independiente antes del cierre.
+
+**Piloto local para un usuario** · Python 3.11 o posterior con Tk · Git · SQLite · Sin dependencias de Python adicionales
+
+[Guía de Dot Chat](CHAT.md) · [Ejemplo de conversación](examples/conversacion.html) · [Guía para el coordinador](DEKAZ.md)
+
+El recorrido de prueba se verificó con dos agentes de Codex mediante un puente supervisado. Los conectores de proveedores externos están pendientes de validación en línea. Las sesiones y la memoria de los Dots personales no se importan.
+
+## Inicio rápido
+
+```sh
+git clone https://github.com/Dekaz4/ai-dot-team-kit.git
+cd ai-dot-team-kit
+python -B demo.py
+python -B -m dotchat
+```
+
+La demo utiliza un repositorio temporal. Para trabajar con un repositorio propio, consulta la sección de incorporación y vincúlalo desde el chat. El motor portátil incluido es la versión 1.1.1.
+
+## Chat de escritorio
+
+Abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde esta carpeta para vincular un proyecto local ya incorporado. Pulsa **Añadir agente** y escribe sus menciones en orden, por ejemplo `@Iria @Brais revisad cómo tratar los decimales`. Cada participante recibe el resultado anterior. La instalación requiere Python con Tk y Git. Consulta la [guía de uso, permisos y recuperación](CHAT.md) antes de conectar un proveedor. El motor portátil sigue funcionando por separado.
+
+**Una copia del motor sirve para todos tus repositorios Git.** Cada proyecto conserva su configuración, su mejora activa y sus decisiones en una rama independiente llamada `team-state`. Durante el piloto solo hay una mejora y un turno de escritura simultáneos por proyecto.
+
+## Empezar con Dekaz
+
+Facilita a Dekaz este paquete y el repositorio de trabajo. El archivo `DEKAZ.md` contiene las instrucciones reutilizables para interpretar la petición y preparar cada alta. Puedes darle esta indicación una vez en el contexto en que vaya a trabajar.
+
+> Usa las instrucciones de DEKAZ.md del paquete ai-dot-team-kit.zip para coordinar mis proyectos. Cuando te diga «analiza este proyecto, elige el equipo adecuado y prepara la primera mejora», inspecciona el repositorio, explica el equipo mínimo y las entregas, prepara una sola mejora y utiliza el kit para los turnos.
+
+El asistente realiza el análisis de necesidades. El programa inspecciona archivos y versiones, selecciona perfiles a partir de ese análisis y controla los turnos. El ZIP por sí solo no modifica la configuración de una cuenta ni inicia procesos, agentes o tareas programadas.
+
+## Probar sin modificar proyectos existentes
+
+Se necesitan Python 3.11 o posterior y Git. No hay paquetes adicionales. Desde la carpeta descomprimida, ejecuta en PowerShell, macOS o Linux los siguientes comandos. Si procede, sustituye `python` por `py -3` o `python3`.
+
+```sh
+python demo.py
+python -B -m unittest discover -s tests -v
+```
+
+La demostración crea un repositorio temporal, prepara una mejora del importador de pedidos, aplica un cambio, comprueba tres casos en otro proceso, integra el commit, verifica el cierre y elimina el entorno temporal. Las identidades son simuladas en la demostración. Puedes consultar las vistas de ejemplo en [TEAM.md](examples/TEAM.md) y [BOARD.md](examples/BOARD.md).
+
+## Motor común
+
+Usa `python dotkit.pyz` desde cualquier directorio indicando la ruta del archivo. Para trabajar directamente con el código fuente, sustituye `dotkit.pyz` por `dot.py`. No hace falta instalar el motor en cada proyecto. Para regenerar el ejecutable portátil desde el código fuente, ejecuta `python build.py`.
+
+```powershell
+$kit = 'C:\Herramientas\ai-dot-team-kit\dotkit.pyz'
+$repo = 'C:\Proyectos\MiProyecto'
+python $kit doctor --repo $repo
+python $kit inspect --repo $repo --target main
+python $kit catalog
+python $kit propose --repo $repo --input alta.json
+python $kit adopt --repo $repo --input alta.json
+python $kit status --repo $repo
+python $kit validate --repo $repo
+git -C $repo show team-state:.team/TEAM.md
+```
+
+La secuencia anterior usa el estado local de un solo repositorio. Para trabajar desde distintos clones, elige desde el alta un remoto autorizado y añade `--remote origin` a cada comando de proyecto. Usa el mismo nombre en todos los clones. En ese modo, las escrituras publican la rama `team-state` en el remoto seleccionado. Antes de usarlas, comprueba permisos y visibilidad. En un repositorio público los datos de la rama también son públicos. Evita información privada en las evidencias. No mezcles el modo local con el compartido.
+
+La inspección se apoya en un commit confirmado y muestra por separado el estado del directorio de trabajo. Lee una muestra acotada del código y la documentación. Si `truncated` es verdadero, completa la inspección en los archivos relevantes. Las herramientas identificadas por manifiestos son indicios. El coordinador debe confirmar su disponibilidad. El motor no descarga dependencias ni ejecuta el código inspeccionado.
+
+## Panel de actividad
+
+Genera una instantánea HTML local y ábrela en tu navegador habitual. Puedes repetir `--repo` para incluir varios proyectos y elegirlos desde la lista. El buscador admite nombres, tareas y perfiles. Despliega los criterios para consultar el alcance de la mejora.
+
+```powershell
+python $kit dashboard --repo $repo --output panel.html
+python $kit dashboard --repo $repo --repo 'C:\Proyectos\OtroProyecto' --output equipos.html
+```
+
+El panel separa los perfiles disponibles de quienes participan en la tarea y los turnos vigentes cuando se generó el archivo. Muestra los diez últimos turnos de la tarea activa o de la última mejora integrada, con horas UTC. Un turno vigente indica una reclamación registrada. El panel no comprueba si el proceso sigue vivo.
+
+Si solo algunos proyectos tienen un estado local legible y válido, se genera una vista parcial con los proyectos disponibles y un aviso con el número de omitidos, sin mostrar rutas privadas. La salida JSON indica `projects` y `omitted`. Si ninguno es utilizable, el comando devuelve un error y conserva el HTML anterior.
+
+Para actualizarlo, repite el comando y vuelve a abrir el HTML. El archivo de salida se reemplaza. Guárdalo fuera de los repositorios y revisa los nombres, identificadores y criterios antes de compartirlo. La exportación funciona sin red y deja intacta la rama de estado. Con `--remote origin` lee exclusivamente la copia local de `origin/team-state`, que puede estar desactualizada. Sincroniza esa referencia antes de exportar si necesitas datos más recientes.
+
+## Incorporación y selección
+
+[alta.json](examples/alta.json) es una solicitud de ejemplo. Dekaz sustituye el proyecto, el SHA de `inspect`, el objetivo, las evidencias, las restricciones, las herramientas comprobadas, el riesgo y la complejidad. El comando `propose` permite examinar la composición sin crear la rama de estado. `adopt` guarda el proyecto y, si se incluye `task`, prepara la primera mejora en la misma operación.
+
+| Campo | Cómo se utiliza |
+|---|---|
+| `needs` y `task_needs` | Competencias justificadas para el proyecto y subconjunto de la primera tarea. |
+| `work` | Motivo y entrega concreta por competencia. |
+| `prefer`, `require`, `exclude` | Desempates, requisitos y exclusiones de perfiles. Una incompatibilidad se informa. |
+| `verify_needs` | Competencias adicionales obligatorias para el verificador. |
+| `catalog` | Fichas nuevas o adaptadas con nombre, motivo, responsabilidad, entrega, activación, fases, herramientas, competencias y coste. Usa la salida de `catalog` como modelo. |
+| `budget` | Tope de coste relativo del equipo disponible. Son unidades de planificación, sin conversión a euros ni tokens. |
+| `limits` | Una mejora y un turno. Por defecto se permiten 3 intentos por turno, 3 ciclos, 24 ejecuciones totales y 45 minutos por turno. |
+| `task` | Identificador único, título, criterios comprobables y competencias de la mejora. |
+
+El selector intenta cubrir las competencias y la verificación independiente con el menor equipo viable del catálogo disponible. A continuación minimiza la participación activa y considera las preferencias, la especialización de la revisión y el coste. El resultado depende de los requisitos declarados y se puede revisar. Una competencia disponible puede quedar en reserva durante varias mejoras.
+
+## Turnos y comandos
+
+Todas las escrituras aceptan `--input archivo.json` o `--input -` para leer JSON por entrada estándar. Usa una clave `op` única por operación y conserva el mismo contenido en los reintentos. Si se repite una operación completada, devuelve el estado actual con `duplicate=true`. Reutilizar su clave con otros datos da error. Los códigos de salida son 0 para éxito, 2 para solicitud o comprobación fallida y 3 para conflicto de escritura. Tras un conflicto, vuelve a consultar el estado.
+
+| Comando | Efecto |
+|---|---|
+| `status` | Separa `available`, `required` y `running`. Muestra responsable, fase, versión, consumo, pausa y último dictamen. |
+| `start` | Recibe `op` y `task`. Elige participantes dentro del equipo ya disponible. |
+| `step` | Reclama un turno, entrega el resultado o registra un fallo técnico. |
+| `pause` | Recibe `op` y `reason`. Invalida cualquier turno en curso. |
+| `resume` | Recibe `op`, `reason` y `stopped=true` tras constatar la detención anterior. |
+| `reconcile` | Regenera vistas, detecta vencimientos y pone el proyecto en pausa si el turno expiró. Con `revalidate=true` y `task` puede devolver una integración modificada a revisión. |
+| `validate` | Comprueba coherencia del estado, responsables, versiones y vistas generadas. |
+| `reteam` | Recibe `op`, `reason` y un `brief` completo tras una nueva inspección. Solo entre tareas y fuera de pausa. |
+
+### Ejemplo de turno
+
+Consulta `status` y toma los valores reales de `task.id`, `task.phase` y `task.owner`. Genera un secreto privado para el turno con `python -c "import secrets; print(secrets.token_hex(32))"`. Sustituye los marcadores en los siguientes ejemplos. No añadas los archivos de solicitud al repositorio.
+
+```json
+{"op":"ped1-def-inicio","action":"claim","task":"PED-1","phase":"define","profile":"review","actor":"coordinacion","run":"def-01","secret":"<64 caracteres hexadecimales aleatorios>"}
+```
+
+Envía la solicitud mediante `python dotkit.pyz step --repo RUTA --input -`. Conserva el valor privado `token` de la respuesta. El estado guarda su huella. Si omites `secret`, el programa genera un token y lo devuelve una única vez. Una repetición sin secreto no puede recuperarlo.
+
+```json
+{"op":"ped1-def-fin","action":"finish","task":"PED-1","run":"def-01","token":"<token del turno>","evidence":"Se comprobarán -1, 0 y 3 sin cambiar la firma de quantity."}
+```
+
+Repite el patrón con el perfil y la fase de cada nuevo turno. Usa un nuevo `run` para cada ejecución y un `actor` estable para la misma persona o agente. Un fallo técnico utiliza `action=fail` y evidencia del fallo. Un rechazo técnico de la entrega utiliza `decision=reject`, lo que conserva el revisor.
+
+| Fase | Requisitos adicionales de la entrega |
+|---|---|
+| `define` | Confirma los criterios registrados y la estrategia de prueba en `evidence`. |
+| `execute` | Incluye `sha` con el commit completo, descendiente de la versión anterior y con cambios efectivos. Si hay varios responsables, entregan por orden. |
+| `verify` | Incluye `sha` igual al entregado, pruebas en `evidence` y `decision` con `approve` o `reject`. Con un rechazo, `fixes` permite especificar solo los perfiles ejecutores que deben corregir. |
+| `close` | Ejecuta el cierre después de integrar. El programa consulta el destino real y verifica ascendencia e igualdad del árbol. |
+
+## Límites y recuperación
+
+- La rama `team-state` contiene `.team/state.json` como única fuente de estado. `config.json`, `TEAM.md`, `BOARD.md`, `BACKLOG.md` y `DECISIONS.md` de la misma carpeta se generan en el mismo commit. Nunca los edites a mano ni mezcles esta rama con la del producto. La actualización comprueba el commit anterior de forma atómica.
+- El piloto requiere un coordinador de confianza y permisos de escritura controlados. Las identidades son declaradas por el coordinador. El kit comprueba separación y continuidad de IDs, sin autenticar por sí mismo a la persona que usa cada uno. La revisión debe proceder de otra ejecución o persona real.
+- Cada clon que revise necesita tener disponible el commit de la entrega. Utiliza el flujo de ramas o PR ya autorizado para compartirlo. El motor no publica código del producto, abre PR ni fusiona cambios por su cuenta. La integración debe conservar el commit aprobado mediante avance rápido o merge con ascendencia. Un squash o rebase que sustituye el SHA no permite el cierre automático.
+- Si el destino ya contiene la entrega pero cambió el árbol, libera el turno de cierre con `fail` si estaba reclamado y pide `reconcile` con `revalidate=true`. Se exige otra revisión sobre ese nuevo SHA. Una reversión completa a la base se bloquea.
+- Ante un fallo de conexión, consulta el estado antes de repetir. Ante caducidad, detén o confirma la finalización del proceso antiguo antes de reanudar. Una pausa invalida el permiso lógico de entrega, sin matar procesos del equipo. Los límites duros de ciclos o ejecuciones detienen el piloto para intervención humana. El motor no reinicia esos contadores para sortear un rechazo.

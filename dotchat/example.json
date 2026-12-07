@@ -1,0 +1,8 @@
+{
+  "name": "Iria",
+  "profile": "backend",
+  "provider": "openrouter",
+  "alias": "DEFAULT",
+  "model": "openrouter/free",
+  "instructions": "Propón cambios mínimos, con pruebas y las restricciones de la tarea."
+}

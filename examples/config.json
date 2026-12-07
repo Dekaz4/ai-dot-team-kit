@@ -1,0 +1,102 @@
+{
+  "brief": {
+    "budget": 6,
+    "complexity": "low",
+    "constraints": [
+      "Conservar la interfaz pública y trabajar sin servicios externos."
+    ],
+    "evidence": [
+      "api.py acepta cantidades negativas al validar un pedido.",
+      "README.md exige que la carga de 10 000 filas se mida antes de optimizarla."
+    ],
+    "needs": [
+      "backend",
+      "performance"
+    ],
+    "objective": "Rechazar cantidades negativas y medir después el coste de las importaciones grandes.",
+    "project": "Importador de pedidos",
+    "risk": "medium",
+    "task_needs": [
+      "backend"
+    ],
+    "tools": [
+      "Git",
+      "Python"
+    ],
+    "work": {
+      "backend": {
+        "deliverable": "Corregir quantity y probar los valores -1, 0 y 3.",
+        "reason": "La función quantity de api.py acepta cantidades negativas."
+      },
+      "performance": {
+        "deliverable": "Registrar el tiempo de la carga de referencia y compararlo tras la optimización.",
+        "reason": "La guía exige medir una importación de 10 000 filas antes de optimizar."
+      }
+    }
+  },
+  "cost": 5,
+  "inspected": "121da27232696bc3e87c49781799047fbecb232a",
+  "limits": {
+    "concurrency": 1,
+    "lease_minutes": 45,
+    "max_active": 1,
+    "max_attempts": 3,
+    "max_cycles": 3,
+    "max_runs": 16
+  },
+  "profiles": {
+    "backend": {
+      "activate": "Al cambiar una API o su lógica.",
+      "cost": 2,
+      "deliverable": "Corregir quantity y probar los valores -1, 0 y 3.",
+      "name": "Backend",
+      "phases": [
+        "define",
+        "execute",
+        "close"
+      ],
+      "reason": "La función quantity de api.py acepta cantidades negativas.",
+      "responsibility": "Modificar el servicio y comprobar sus contratos.",
+      "skills": [
+        "backend"
+      ],
+      "tools": []
+    },
+    "performance": {
+      "activate": "Al trabajar sobre esa métrica.",
+      "cost": 2,
+      "deliverable": "Registrar el tiempo de la carga de referencia y compararlo tras la optimización.",
+      "name": "Rendimiento",
+      "phases": [
+        "define",
+        "execute",
+        "close"
+      ],
+      "reason": "La guía exige medir una importación de 10 000 filas antes de optimizar.",
+      "responsibility": "Medir la referencia y optimizar el cuello de botella.",
+      "skills": [
+        "performance"
+      ],
+      "tools": []
+    },
+    "review": {
+      "activate": "Al definir, revisar o cerrar la mejora.",
+      "cost": 1,
+      "deliverable": "Criterios, dictamen con pruebas y evidencia de integración.",
+      "name": "Revisión técnica",
+      "phases": [
+        "define",
+        "verify",
+        "close"
+      ],
+      "reason": "La entrega requiere una comprobación independiente. Contribuye al objetivo «Rechazar cantidades negativas y medir después el coste de las importaciones grandes». El riesgo es medio y el nivel de complejidad es bajo.",
+      "responsibility": "Acordar criterios, verificar la versión exacta y comprobar su integración.",
+      "skills": [
+        "review"
+      ],
+      "tools": []
+    }
+  },
+  "target": "main",
+  "warnings": []
+}

@@ -1,0 +1,57 @@
+{
+  "op": "alta-importador-01",
+  "brief": {
+    "project": "Importador de pedidos",
+    "target": "main",
+    "commit": "SUSTITUIR_POR_EL_SHA_DE_INSPECT",
+    "objective": "Rechazar cantidades negativas y medir después el coste de las importaciones grandes.",
+    "evidence": [
+      "api.py acepta cantidades negativas al validar un pedido.",
+      "README.md exige que la carga de 10 000 filas se mida antes de optimizarla."
+    ],
+    "constraints": [
+      "Conservar la interfaz pública y trabajar sin servicios externos."
+    ],
+    "tools": [
+      "Git",
+      "Python"
+    ],
+    "risk": "medium",
+    "complexity": "low",
+    "needs": [
+      "backend",
+      "performance"
+    ],
+    "task_needs": [
+      "backend"
+    ],
+    "budget": 6,
+    "work": {
+      "backend": {
+        "reason": "La función quantity de api.py acepta cantidades negativas.",
+        "deliverable": "Corregir quantity y probar los valores -1, 0 y 3."
+      },
+      "performance": {
+        "reason": "La guía exige medir una importación de 10 000 filas antes de optimizar.",
+        "deliverable": "Registrar el tiempo de la carga de referencia y compararlo tras la optimización."
+      }
+    },
+    "limits": {
+      "max_attempts": 3,
+      "max_cycles": 3,
+      "max_runs": 16,
+      "lease_minutes": 45
+    }
+  },
+  "task": {
+    "id": "PED-1",
+    "title": "Rechazar cantidades negativas",
+    "criteria": [
+      "Una cantidad de -1 produce ValueError.",
+      "Las cantidades 0 y 3 se aceptan sin cambiar la firma pública."
+    ],
+    "needs": [
+      "backend"
+    ]
+  }
+}
