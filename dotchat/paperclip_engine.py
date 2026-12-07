@@ -1695,6 +1695,208 @@ def _member_visuals(room, agent_name, profile_id):
     return None, "✨", "#8b5cf6", profile_id
 
 
+ORCHESTRATOR_NAME = "MASTER IA"
+_PROCEED_RE = re.compile(
+    r"^(?:@?master[\s_-]*ia[,:\s]+)?(?:dale|hazlo|adelante|aplica(?: eso|lo| los cambios)?|implementa(?: eso|lo| los cambios)?|ejecuta(?: eso|lo| lo acordado)?|ponlo en marcha|procede|sigue adelante|adelante con ello)[.!?\s]*$",
+    re.I,
+)
+
+
+def orchestrator_announce(room, text, *, reply=None, evidence=None, key=None):
+    """Post a visible coordination message from MASTER IA (local orchestrator)."""
+    ev = dict(evidence or {})
+    ev.setdefault("role", "Orquestador local")
+    return emit_evidence_message(
+        room,
+        ORCHESTRATOR_NAME,
+        text,
+        kind=ev.get("kind", "orchestration"),
+        evidence=ev,
+        key=key,
+        reply=reply,
+        member="master-ia",
+        avatar="🤖",
+        color="#f59e0b",
+        profile="Orquestador local",
+        provider="paperclip",
+        model="local-orchestrator",
+        orchestrator=True,
+    )
+
+
+def _detect_mentioned_file(text, repo_files):
+    """Find the most likely authorized repo file referenced in a discussion or request."""
+    m = re.search(r"#([^\s#]+)", text or "")
+    if m and valid_scope_path(m.group(1)):
+        return m.group(1)
+    low = (text or "").casefold()
+    # Sort longest path first so README.md matches before a shorter basename
+    for f in sorted(repo_files or [], key=len, reverse=True):
+        if not valid_scope_path(f):
+            continue
+        base = f.rsplit("/", 1)[-1].casefold()
+        if f.casefold() in low or (len(base) >= 4 and base in low):
+            return f
+    for f in (repo_files or []):
+        if valid_scope_path(f):
+            return f
+    return ""
+
+
+def _repo_tracked_files(room):
+    try:
+        raw_ls = git(room.root, "ls-files")
+        return [f for f in raw_ls.splitlines() if f.strip()][:60]
+    except Exception:
+        return []
+
+
+def orchestrator_auto_close(room, *, paperclip_client=None, test_command=None):
+    """Called automatically by MASTER IA once independent review approves a delivery."""
+    lock = _repo_lock(room.d["common"])
+    with lock:
+        pc = _pc(room)
+        task = pc.get("active_task")
+        if not task or task.get("state") != "approved" or task.get("phase") != "close":
+            return {"acted": False}
+        sha = task.get("approved_sha") or task.get("head_sha")
+        is_large, large_reasons = assess_large_change(room, task)
+        if is_large and task.get("master_approved_sha") != sha:
+            task["state"] = "awaiting_master_approval"
+            task["large_change_reasons"] = large_reasons
+            room.save()
+            orchestrator_announce(
+                room,
+                f"Revisión completada sobre `{task['path']}` (`{sha[:10]}`), pero detecté un cambio grande: "
+                + " ".join(large_reasons)
+                + " Necesito tu aprobación explícita como **MASTER** para integrarlo.",
+                reply=task.get("last_review_event_id"),
+                evidence={"kind": "large_change_gate", "sha": sha, "file": task["path"]},
+                key=f"pc-orch-large-{sha}",
+            )
+            return {"acted": True, "state": "awaiting_master_approval", "large_change_reasons": large_reasons}
+
+        # Small verified change -> MASTER IA integrates and verifies automatically!
+        orchestrator_announce(
+            room,
+            f"@{task['reviewer']['name']} aprobó `{sha[:10]}` en `{task['path']}` y el cambio es acotado. "
+            f"Integro y verifico en `{task['target']}` automáticamente.",
+            reply=task.get("last_review_event_id"),
+            evidence={"kind": "auto_integrate", "sha": sha, "file": task["path"]},
+            key=f"pc-orch-int-{sha}",
+        )
+        res = integrate_delivery(
+            room,
+            sha,
+            paperclip_client=paperclip_client,
+            test_command=test_command,
+            origin_channel="master",
+        )
+        return {"acted": True, "integration": res}
+
+
+def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master", message_id=None,
+                          request_id=None, on_progress=None, paperclip_client=None, hermes_client=None):
+    """Local MASTER IA orchestrator: detects execution orders ('dale', 'hazlo', 'MASTER IA ...') and launches Paperclip tasks."""
+    pc = _pc(room)
+    clean = (text or "").strip()
+    is_proceed = bool(_PROCEED_RE.match(clean))
+    mentions_orch = bool(re.search(r"(?i)(?:^|\s)@?master[\s_-]*ia\b", clean))
+    m_hash = re.search(r"#([^\s#]+)", clean)
+
+    if not (is_proceed or mentions_orch or m_hash):
+        return None  # Regular chat conversation -> handle_chat_message
+
+    active = pc.get("active_task")
+    # If task is awaiting MASTER approval and MASTER says 'dale'/'aprueba'
+    if active and active.get("state") == "awaiting_master_approval" and is_proceed and origin_channel == "master":
+        sha = active.get("approved_sha") or active.get("head_sha")
+        approve_large_change(room, sha, origin_channel="master")
+        res = integrate_delivery(room, sha, paperclip_client=paperclip_client, origin_channel="master")
+        return {"orchestrated": True, "action": "integrated_large", "result": res}
+
+    # If task is paused/blocked and MASTER says 'dale'/'reanuda'
+    if active and active.get("state") in ("paused", "blocked", "retry_pending") and is_proceed:
+        res = resume_task(room, paperclip_client=paperclip_client)
+        orchestrator_announce(
+            room,
+            f"Reanudo el encargo `{active['issue_id']}` sobre `{active['path']}` en fase `{active['phase']}`.",
+            reply=message_id,
+            evidence={"kind": "resume", "issue_id": active["issue_id"], "file": active["path"]},
+        )
+        return {"orchestrated": True, "action": "resumed", "result": res}
+
+    # Determine target file + objective from #file, last_proposal, or recent thread
+    repo_files = _repo_tracked_files(room)
+    proposal = pc.get("last_proposal") or {}
+    target_path = ""
+    title = ""
+    criteria = []
+
+    if m_hash and valid_scope_path(m_hash.group(1)):
+        target_path = m_hash.group(1)
+        goal = re.sub(r"#[^\s#]+", "", clean).strip()
+        goal = re.sub(r"(?i)^@?master[\s_-]*ia[,:\s]*", "", goal).strip()
+        title = goal[:240] or f"Mejora acotada en {target_path}"
+        criteria = [title]
+    elif is_proceed and proposal.get("path") and valid_scope_path(proposal["path"]):
+        target_path = proposal["path"]
+        title = proposal.get("title") or f"Aplicar mejora acordada en {target_path}"
+        criteria = list(proposal.get("criteria") or [title])
+    else:
+        recent_text = "\n".join(e["text"] for e in room.events(8) if not e.get("technical"))
+        target_path = _detect_mentioned_file(clean + "\n" + recent_text, repo_files)
+        goal = re.sub(r"(?i)^@?master[\s_-]*ia[,:\s]*", "", clean).strip()
+        if not goal or is_proceed:
+            goal = proposal.get("title") or f"Aplicar la mejora prioritaria acordada en {target_path}"
+        title = goal[:240]
+        criteria = list(proposal.get("criteria") or [title])
+
+    if not target_path:
+        orchestrator_announce(
+            room,
+            "No he podido identificar qué archivo concreto editar. Indícamelo con `#archivo` o pide primero `@equipo` para acordar el alcance.",
+            reply=message_id,
+            evidence={"kind": "clarification"},
+        )
+        return {"orchestrated": True, "action": "needs_file"}
+
+    sub = submit_request(
+        room,
+        title=title,
+        criteria=criteria,
+        path=target_path,
+        request_id=request_id,
+        message_id=message_id,
+        source_channel=origin_channel,
+        paperclip_client=paperclip_client,
+        hermes_client=hermes_client,
+    )
+    if callable(on_progress):
+        try:
+            on_progress()
+        except Exception:
+            pass
+    if not sub.get("duplicate") and not sub.get("queued"):
+        task = sub["task"]
+        pc["last_proposal"] = None
+        room.save()
+        orchestrator_announce(
+            room,
+            f"Encargo en marcha sobre `{target_path}` (`{task['issue_id'][:8]}`). "
+            f"Coordino el flujo: **@{task['implementer']['name']}** prepara el cambio y **@{task['reviewer']['name']}** hace la revisión independiente del SHA exacto.",
+            reply=message_id,
+            evidence={"kind": "orchestration", "issue_id": task["issue_id"], "file": target_path, "revision": task["base_sha"]},
+            key=f"pc-orch-start-{task['issue_id']}",
+        )
+        if callable(on_progress):
+            try:
+                on_progress()
+            except Exception:
+                pass
+    return {"orchestrated": True, "action": "submitted", "result": sub}
+
+
 def handle_chat_message(room, *, text, author="MASTER", origin_channel="master", message_id=None,
                         request_id=None, max_hops=1, team_discussion=False, on_progress=None,
                         paperclip_client=None, hermes_client=None):
@@ -1899,6 +2101,38 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
     if dedup_key:
         chat_ledger[dedup_key] = {"at": int(time.time()), "replies": [r["event_id"] for r in replies]}
         room.save()
+
+    # After a multi-agent team discussion, MASTER IA summarizes the actionable proposal so 'dale'/'hazlo' can execute it immediately
+    if is_team_ask and replies and not pc.get("active_task"):
+        combined_replies = "\n".join(r["text"] for r in replies)
+        detected = _detect_mentioned_file(text + "\n" + combined_replies, repo_files)
+        if detected:
+            summary_line = replies[0]["text"].splitlines()[0][:200]
+            pc["last_proposal"] = {
+                "path": detected,
+                "title": f"Aplicar mejora prioritaria acordada en {detected}: {summary_line}",
+                "criteria": [
+                    f"Aplicar los cambios prioritarios acordados sobre {detected}",
+                    "Mantener intacto el contenido ajeno al encargo y pasar validación independiente",
+                ],
+                "based_on": replies[-1]["event_id"],
+                "at": int(time.time()),
+            }
+            room.save()
+            imp, rev = _resolve_roles(pc, room)
+            orchestrator_announce(
+                room,
+                f"Acuerdo listo sobre `{detected}` entre **@{imp['name']}** y **@{rev['name']}**. "
+                "Di **«dale»** o **«hazlo»** y coordino la edición, revisión independiente e integración local automáticamente.",
+                reply=replies[-1]["event_id"],
+                evidence={"kind": "proposal_ready", "file": detected},
+                key=f"pc-orch-prop-{replies[-1]['event_id']}",
+            )
+            if callable(on_progress):
+                try:
+                    on_progress()
+                except Exception:
+                    pass
     return {"duplicate": False, "replies": replies}
 
 

@@ -308,6 +308,53 @@ class AutonomousRoomsTests(unittest.TestCase):
         )
         self.assertTrue(ok["integrated"])
 
+    # 6. MASTER IA local orchestrator: proposal after debate -> 'dale' launches Paperclip -> auto-closes small verified change
+    def test_6_master_ia_orchestrator_proposal_dale_and_auto_close(self):
+        m_ask = self.room.human("Que mejorarias?")
+        seq = {"n": 0}
+        def debate_hermes(body):
+            seq["n"] += 1
+            if seq["n"] == 1:
+                return {"state": "completed", "finish_reason": "stop", "text": "Mejoraría el saludo en app.py añadiendo exclamación.", "usage": {"total_tokens": 20}}
+            return {"state": "completed", "finish_reason": "stop", "text": "De acuerdo, cambio limpio y acotado en app.py.", "usage": {"total_tokens": 20}}
+
+        self.hermes_srv.next_response = debate_hermes
+        paperclip_engine.handle_chat_message(self.room, text="Que mejorarias?", author="MASTER", message_id=m_ask, team_discussion=True)
+        self.assertEqual((self.room.d["paperclip"].get("last_proposal") or {}).get("path"), "app.py")
+        self.assertTrue(any(e["author"] == "MASTER IA" for e in self.room.events(20)))
+
+        # MASTER simply writes "dale" (no #file!) -> MASTER IA launches Paperclip task automatically
+        m_dale = self.room.human("dale")
+        orch = paperclip_engine.orchestrate_from_chat(self.room, text="dale", author="MASTER", message_id=m_dale)
+        self.assertIsNotNone(orch)
+        self.assertEqual(orch["action"], "submitted")
+        self.assertEqual(self.room.d["paperclip"]["active_task"]["path"], "app.py")
+
+        # Execute -> Approve -> MASTER IA auto-closes small verified change!
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "finish_reason": "stop",
+            "text": json.dumps({
+                "text": "Añadida exclamación al saludo.",
+                "path": "app.py",
+                "base_sha": self.base_sha,
+                "edits": [{"search": "return 'hola ' + name", "replace": "return 'hola ' + name + '!'"}],
+            }),
+            "usage": {"total_tokens": 35, "cost_usd": 0.001},
+        }
+        d1 = paperclip_engine.run_next_turn(self.room, test_command=[sys.executable, "-m", "unittest", "test_app.py"])
+        sha = d1["delivery"]["sha"]
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "finish_reason": "stop",
+            "text": json.dumps({"decision": "approve", "sha": sha, "text": "Correcto y probado."}),
+            "usage": {"total_tokens": 20, "cost_usd": 0.001},
+        }
+        paperclip_engine.run_next_turn(self.room)
+        closed = paperclip_engine.orchestrator_auto_close(self.room, test_command=[sys.executable, "-m", "unittest", "test_app.py"])
+        self.assertTrue(closed["acted"])
+        self.assertTrue(closed["integration"]["integrated"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1506,6 +1506,10 @@ function renderRoom(scrollBottom = false) {
 
   // Quick Agent Mention Chips Bar
   chips.innerHTML = `
+    <div class="agent-chip" onclick="insertMention('MASTER_IA')" title="Pedir a MASTER IA que coordine y ejecute lo acordado">
+      <span class="chip-av" style="background:linear-gradient(135deg,#f59e0b,#d97706)">🤖</span>
+      <span>@MASTER_IA</span>
+    </div>
     <div class="agent-chip" onclick="insertMention('equipo')" title="Mencionar a todo el equipo para que debatan">
       <span class="chip-av" style="background:linear-gradient(135deg,#8b5cf6,#ec4899)">🤝</span>
       <span>@equipo</span>

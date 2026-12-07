@@ -212,12 +212,14 @@ class ChatBackend:
                 if mode == "poll":
                     time.sleep(1.5)
                     paperclip_engine.reconcile(room)
+                elif mode == "close":
+                    paperclip_engine.orchestrator_auto_close(room)
                 else:
                     paperclip_engine.run_next_turn(room)
             except Exception as exc:
                 try:
                     with self.lock:
-                        room.event("Sistema", f"Paperclip detuvo el turno: {str(exc)[:240]}", engine="paperclip")
+                        room.event("Sistema", f"Paperclip detuvo el turno: {str(exc)[:240]}", technical=True, engine="paperclip")
                 except Exception:
                     pass
             finally:
@@ -581,6 +583,8 @@ class ChatBackend:
                         pc_task = (room.d.get("paperclip") or {}).get("active_task")
                         if pc_task and pc_task.get("state") == "running" and pc_task.get("active_run"):
                             self._drive_paperclip_async(room, mode="poll")
+                        elif pc_task and pc_task.get("state") == "approved" and pc_task.get("phase") == "close":
+                            self._drive_paperclip_async(room, mode="close")
                         elif (pc_task and pc_task.get("state") in ("ready", "retry_pending")
                                 and pc_task.get("phase") in ("execute", "verify")
                                 and not pc_task.get("active_run")):
@@ -942,24 +946,19 @@ def make_handler(backend, html_renderer):
                     if p == "/api/send":
                         text = (body.get("text") or "").strip()
                         check(text, "Escribe un mensaje")
-                        import re as _re
-                        m_file = _re.search(r"#([^\s#]+)", text)
                         if room.engine() == "paperclip":
                             req_id = body.get("request_id")
                             msg_id = room.human(text, body.get("reply"), request_id=req_id)
-                            if m_file:
-                                target_path = m_file.group(1)
-                                goal = _re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
-                                paperclip_engine.submit_request(
-                                    room,
-                                    title=goal[:240],
-                                    criteria=[goal[:400]],
-                                    path=target_path,
-                                    request_id=req_id,
-                                    message_id=msg_id,
-                                    source_channel="master",
-                                )
-                            else:
+                            orch = paperclip_engine.orchestrate_from_chat(
+                                room,
+                                text=text,
+                                author="MASTER",
+                                origin_channel="master",
+                                message_id=msg_id,
+                                request_id=req_id,
+                                on_progress=lambda: backend.broadcast("room_update", {"room_id": room.id}),
+                            )
+                            if orch is None:
                                 backend._drive_paperclip_chat_async(
                                     room,
                                     text=text,
