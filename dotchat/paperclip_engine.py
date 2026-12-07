@@ -30,6 +30,8 @@ from . import memory, teams
 
 _LOCK_GUARD = threading.Lock()
 _REPO_LOCKS = {}
+_CHAT_RUN_POLL_INTERVAL = 0.5
+_CHAT_RUN_WAIT_SECONDS = 120
 
 
 def _repo_lock(common_key):
@@ -2176,12 +2178,14 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             )
             if (resp.get("state") or "").lower() in ("queued", "running", "started"):
                 remote_rid = resp.get("run_id") or run_id
-                for _ in range(40):
+                for _ in range(int(_CHAT_RUN_WAIT_SECONDS / _CHAT_RUN_POLL_INTERVAL)):
                     polled = hclient.get_run(remote_rid)
                     if (polled.get("state") or "").lower() not in ("queued", "running", "started"):
                         resp = polled
                         break
-                    time.sleep(0.5)
+                    time.sleep(_CHAT_RUN_POLL_INTERVAL)
+                else:
+                    raise ValueError(f"@{agent['name']} seguía procesando al agotar la espera de {_CHAT_RUN_WAIT_SECONDS} s. No se repitió la solicitud.")
 
             record_run_cost(room, run_id, resp.get("usage"), model=resp.get("model") or route["primary_model"])
             raw_text = (resp.get("text") or "").strip()

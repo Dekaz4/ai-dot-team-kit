@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from dotchat import dot_link, memory, paperclip_engine, personal_dot, web_assets, webapp
 from dotchat.store import StoreDB
@@ -93,6 +94,28 @@ class AutonomousRoomsTests(unittest.TestCase):
         self.assertTrue(q2["queued"])
         self.assertFalse(q2["duplicate"])
         self.assertNotEqual(q1["request_key"], q2["request_key"])
+
+    def test_chat_accepts_reply_after_old_twenty_second_limit_without_resubmitting(self):
+        agent = next(iter(self.room.d["paperclip"]["agent_map"].values()))["name"]
+        message = f"@{agent} Revisa esta consulta."
+        mid = self.room.human(message)
+        self.hermes_srv.next_response = {"state": "running"}
+        waits = []
+
+        def advance(interval):
+            waits.append(interval)
+            if sum(waits) >= 27.5:
+                for run in self.hermes_srv.runs.values():
+                    run.update(state="completed", text="Respuesta tardia recibida.")
+
+        with patch.object(paperclip_engine.time, "sleep", side_effect=advance):
+            result = paperclip_engine.handle_chat_message(
+                self.room, text=message, author="MASTER", message_id=mid, request_id="late-chat"
+            )
+        self.assertEqual(self.hermes_srv.run_calls, 1)
+        self.assertEqual(sum(waits), 27.5)
+        self.assertEqual(len(result["replies"]), 1)
+        self.assertTrue(any(event["text"] == "Respuesta tardia recibida." for event in self.room.events()))
 
     # 2. Visible thread: MASTER & Dekaz on right, technical notices distinct, agents on left with quotes/evidence, live working state
     def test_2_visible_thread_roles_quotes_agent_handoff_and_clean_live_state(self):
