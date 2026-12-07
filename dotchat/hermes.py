@@ -226,14 +226,45 @@ class HermesClient:
             "kanban_disabled": True,
         }
 
+    def _normalize_run_response(self, resp, fallback_run_id="", fallback_model=""):
+        data = dict(resp or {})
+        if "state" not in data and "status" in data:
+            data["state"] = data["status"]
+        if str(data.get("state") or "").lower() == "started":
+            data["state"] = "running"
+        if "text" not in data and "output" in data:
+            data["text"] = data["output"]
+        if fallback_run_id and not data.get("run_id"):
+            data["run_id"] = fallback_run_id
+        if fallback_model and not data.get("model"):
+            data["model"] = fallback_model
+        return data
+
     def start_run(self, run_id, model, messages, policy, *, max_tokens=1500, idempotency_key=None, reasoning_effort=None, metadata=None):
-        """Launch an isolated per-run execution on Hermes Gateway."""
+        """Launch an isolated per-run execution on Hermes Gateway (native /v1/runs + chat/completions fallback)."""
         if not isinstance(policy, dict) or policy.get("session_key_strategy") != "run":
             raise HermesError("permission", "La ejecución en Hermes exige aislamiento por turno (sessionKeyStrategy=run).", run_id=run_id)
         idem = str(idempotency_key or run_id)
+        effective_model = model
+        try:
+            avail = self.models()
+            if avail and effective_model not in avail:
+                effective_model = avail[0]
+        except HermesError:
+            pass
+
+        # Build plain text input for native Hermes 0.23.x POST /v1/runs while preserving messages for compat servers
+        parts = []
+        for msg in (messages or []):
+            if isinstance(msg, dict) and msg.get("content"):
+                role = str(msg.get("role") or "user").upper()
+                parts.append(f"[{role}]\n{msg['content']}")
+        combined_input = "\n\n".join(parts).strip() or "Ejecuta el turno asignado."
+
         payload = {
             "run_id": run_id,
-            "model": model,
+            "model": effective_model,
+            "input": combined_input,
             "messages": messages,
             "max_tokens": int(max_tokens),
             "session_key": session_key_for_run(run_id),
@@ -245,17 +276,10 @@ class HermesClient:
         if reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort
         try:
-            return self._request_json("POST", "/v1/runs", payload, run_id=run_id, idempotency_key=idem)
+            resp = self._request_json("POST", "/v1/runs", payload, run_id=run_id, idempotency_key=idem)
+            return self._normalize_run_response(resp, fallback_run_id=run_id, fallback_model=effective_model)
         except HermesError as exc:
             if exc.kind == "not_found":
-                # OpenAI-compatible fallback (native Hermes Agent 0.23.x exposes /v1/chat/completions).
-                effective_model = model
-                try:
-                    avail = self.models()
-                    if avail and effective_model not in avail:
-                        effective_model = avail[0]
-                except HermesError:
-                    pass
                 chat_payload = {
                     "model": effective_model,
                     "messages": messages,
@@ -275,21 +299,36 @@ class HermesClient:
                     "finish_reason": finish,
                     "text": text,
                     "usage": resp.get("usage") or {},
-                    "model": resp.get("model") or model,
+                    "model": resp.get("model") or effective_model,
                 }
             raise
 
     def get_run(self, run_id):
-        return self._request_json("GET", f"/v1/runs/{quote(str(run_id), safe='')}", run_id=run_id)
+        resp = self._request_json("GET", f"/v1/runs/{quote(str(run_id), safe='')}", run_id=run_id)
+        return self._normalize_run_response(resp, fallback_run_id=run_id)
 
     def cancel_run(self, run_id, reason="cancelled"):
-        return self._request_json(
+        rid = quote(str(run_id), safe="")
+        try:
+            resp = self._request_json(
+                "POST",
+                f"/v1/runs/{rid}/stop",
+                {"reason": reason},
+                run_id=run_id,
+                idempotency_key=f"cancel:{run_id}",
+            )
+            return self._normalize_run_response(resp, fallback_run_id=run_id)
+        except HermesError as exc:
+            if exc.kind != "not_found":
+                raise
+        resp = self._request_json(
             "POST",
-            f"/v1/runs/{quote(str(run_id), safe='')}/cancel",
+            f"/v1/runs/{rid}/cancel",
             {"reason": reason},
             run_id=run_id,
             idempotency_key=f"cancel:{run_id}",
         )
+        return self._normalize_run_response(resp, fallback_run_id=run_id)
 
 
 def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, policy, *,

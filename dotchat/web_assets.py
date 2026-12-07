@@ -1909,6 +1909,7 @@ function renderDrawer(r) {
             <button class="icon-pill" onclick="paperclipAction('health')">🩺 Salud</button>
             <button class="icon-pill" onclick="paperclipAction('sync')">🔄 Sincronizar</button>
             ${(pc.pending_approvals || []).length ? `<button class="icon-pill" onclick="paperclipAction('approve-onboarding')">✅ Aprobar alta</button>` : ""}
+            ${pcExec && ["paused", "blocked", "retry_pending"].includes(pcExec.state) ? `<button class="icon-pill" onclick="paperclipAction('resume')">▶ Reanudar</button>` : ""}
             ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>` : ""}
             ${pcExec && pcExec.can_integrate ? `<button class="icon-pill" onclick="paperclipAction('integrate', {sha:'${esc(pcExec.approved_sha)}'})">🚀 Integrar</button>` : ""}
             ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('cancel')">⛔ Cancelar</button>` : ""}

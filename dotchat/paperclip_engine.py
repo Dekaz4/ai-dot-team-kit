@@ -1081,10 +1081,13 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             room.save()
             raise
 
-        # If Hermes returned an async in-progress run, keep running state until reconcile/poll fetches it
-        if resp.get("state") in ("queued", "running"):
+        # If Hermes returned an async in-progress run, keep running state (with server remote_run_id) until poll/reconcile fetches it
+        remote_rid = resp.get("run_id") or run_id
+        if task.get("active_run"):
+            task["active_run"]["remote_run_id"] = remote_rid
+        if (resp.get("state") or resp.get("status") or "").lower() in ("queued", "running", "started"):
             room.save()
-            return {"running": True, "run_id": run_id, "task": task}
+            return {"running": True, "run_id": run_id, "remote_run_id": remote_rid, "task": task}
 
         return ingest_run_result(room, run_id, resp, paperclip_client=pclient, test_command=test_command)
 
@@ -1129,6 +1132,7 @@ def reconcile(room, *, paperclip_client=None, hermes_client=None, test_command=N
             return {"status": task.get("state", "idle"), "task": task}
 
         run_id = active_run["run_id"]
+        remote_run_id = active_run.get("remote_run_id") or run_id
         if run_id in (pc.get("revoked_runs") or []):
             task["active_run"] = None
             room.save()
@@ -1137,7 +1141,7 @@ def reconcile(room, *, paperclip_client=None, hermes_client=None, test_command=N
         pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
         remote = None
         try:
-            remote = hclient.get_run(run_id)
+            remote = hclient.get_run(remote_run_id)
         except HermesError as exc:
             if exc.kind == "not_found":
                 # Not admitted in Hermes; check Paperclip as well
@@ -1161,7 +1165,7 @@ def reconcile(room, *, paperclip_client=None, hermes_client=None, test_command=N
                 return {"status": "uncertain", "error": str(exc), "run_id": run_id, "task": task}
 
         rstate = (remote.get("state") or "").lower()
-        if rstate in ("running", "queued"):
+        if rstate in ("running", "queued", "started"):
             return {"status": "running", "run_id": run_id, "task": task}
         if rstate == "cancelled":
             pc.setdefault("revoked_runs", []).append(run_id)
@@ -1199,10 +1203,11 @@ def pause_task(room, *, reason="Pausado por el operador", paperclip_client=None,
         active_run = task.get("active_run")
         if active_run:
             run_id = active_run["run_id"]
+            remote_run_id = active_run.get("remote_run_id") or run_id
             revoked = run_id
             if run_id not in pc.setdefault("revoked_runs", []):
                 pc["revoked_runs"].append(run_id)
-            for fn in (lambda: hclient.cancel_run(run_id, reason=reason), lambda: pclient.cancel_run(run_id, reason=reason)):
+            for fn in (lambda: hclient.cancel_run(remote_run_id, reason=reason), lambda: pclient.cancel_run(run_id, reason=reason)):
                 try:
                     fn()
                 except (HermesError, PaperclipError):

@@ -145,7 +145,7 @@ class ChatBackend:
         except Exception:
             pass
 
-    def _drive_paperclip_async(self, room):
+    def _drive_paperclip_async(self, room, *, mode="step"):
         with self._pc_worker_lock:
             if room.id in self._pc_workers:
                 return
@@ -153,7 +153,11 @@ class ChatBackend:
 
         def _worker():
             try:
-                paperclip_engine.run_next_turn(room)
+                if mode == "poll":
+                    time.sleep(1.5)
+                    paperclip_engine.reconcile(room)
+                else:
+                    paperclip_engine.run_next_turn(room)
             except Exception as exc:
                 try:
                     with self.lock:
@@ -519,10 +523,12 @@ class ChatBackend:
                         finished = True
                     if room.engine() == "paperclip":
                         pc_task = (room.d.get("paperclip") or {}).get("active_task")
-                        if (pc_task and pc_task.get("state") == "ready"
+                        if pc_task and pc_task.get("state") == "running" and pc_task.get("active_run"):
+                            self._drive_paperclip_async(room, mode="poll")
+                        elif (pc_task and pc_task.get("state") in ("ready", "retry_pending")
                                 and pc_task.get("phase") in ("execute", "verify")
                                 and not pc_task.get("active_run")):
-                            self._drive_paperclip_async(room)
+                            self._drive_paperclip_async(room, mode="step")
                     live = self.sv.live_state(room)
                     sig = json.dumps(live, sort_keys=True, ensure_ascii=False)
                     if finished:
