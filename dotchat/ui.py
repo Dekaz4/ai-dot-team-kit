@@ -1,13 +1,13 @@
 """Desktop entrypoint for Dot Chat. Launches the modern Telegram/WhatsApp-style local app window by default."""
 import argparse
 from pathlib import Path
-import tkinter as tk
-from tkinter import messagebox
-
 from .store import StoreDB
 
 
 def show_startup_error(msg):
+    import tkinter as tk
+    from tkinter import messagebox
+
     root = tk.Tk()
     root.withdraw()
     messagebox.showerror("Dot Chat", str(msg)[:260])
@@ -23,7 +23,14 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--no-browser", action="store_true", help="Inicia solo el servidor local sin abrir ventana")
     parser.add_argument("--keep-alive", action="store_true", help="Mantiene el servidor activo al cerrar la ventana")
+    parser.add_argument("--services-only", action="store_true",
+                        help="Inicia Paperclip y Hermes locales en segundo plano, sin abrir Dot Chat")
     args = parser.parse_args(argv)
+
+    if args.services_only:
+        from .local_services import ensure_local_services
+        ensure_local_services(log_dir=args.data / "services")
+        return 0
 
     try:
         db = StoreDB(args.data)

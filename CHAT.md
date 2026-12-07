@@ -64,6 +64,8 @@ Las comprobaciones de Python, JSON y texto son estáticas. Para un hallazgo de e
 
 ## Fallos, consumo y recuperación
 
+En Windows, Dot Chat inicia Paperclip y Hermes locales en segundo plano si están instalados y la sala los usa. Paperclip conserva su instancia y base de datos. Para arrancarlos con la ventana de Dot Chat cerrada, usa `pythonw.exe -B Chat.pyw --services-only` con el mismo `--data` de tu acceso directo. Los registros de arranque quedan en `services/paperclip.log` y `services/hermes.log` dentro de esa carpeta de datos.
+
 | Aviso o situación | Qué hacer |
 | --- | --- |
 | Respuesta incompleta o inválida | El fallo carece de entrega aceptable. En modo automático, el límite explícito de salida o un formato inválido permiten un reintento breve si queda margen. Si aparece **Reintentar este turno**, conserva el encargo y las observaciones anteriores. |

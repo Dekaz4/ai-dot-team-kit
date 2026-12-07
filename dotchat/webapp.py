@@ -20,7 +20,7 @@ from .gitops import list_tracked_files, source, git
 from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
 from .store import AGENT_TEMPLATES, StoreDB, check, safe
-from . import automation, backup, dot_link, github, paperclip_engine, personal_dot, teams
+from . import automation, backup, dot_link, github, local_services, paperclip_engine, personal_dot, teams
 from .hermes import HermesClient, HermesError
 from .paperclip import PaperclipClient, PaperclipError
 
@@ -120,6 +120,7 @@ class ChatBackend:
         self._files_cache = {}
         self._pc_workers = set()
         self._pc_worker_lock = threading.Lock()
+        self._services_next_check = time.monotonic() + 30
         self._maybe_autostart_services()
         for room in db.rooms.values():
             try:
@@ -131,19 +132,19 @@ class ChatBackend:
                 continue
 
     def _maybe_autostart_services(self):
-        """Silently boot local Paperclip & Hermes inside Dot Chat when configured, with zero extra windows."""
-        try:
-            any_pc = any(r.engine() == "paperclip" for r in self.db.rooms.values())
-            _, purl, _ = self.db.get_api_key("paperclip", "DEFAULT")
-            hkey, hurl, _ = self.db.get_api_key("hermes", "DEFAULT")
-            if any_pc or purl or hkey:
-                threading.Thread(
-                    target=paperclip_engine.ensure_local_services,
-                    args=(purl or "http://127.0.0.1:3100", hurl or "http://127.0.0.1:8642"),
-                    daemon=True,
-                ).start()
-        except Exception:
-            pass
+        """Check the services for the configured rooms without blocking the chat."""
+        _, configured_paperclip_url, _ = self.db.get_api_key("paperclip", "DEFAULT")
+        hkey, hurl, _ = self.db.get_api_key("hermes", "DEFAULT")
+        purl = configured_paperclip_url or "http://127.0.0.1:3100"
+        hurl = hurl or "http://127.0.0.1:8642"
+        endpoints = {(pc.get("base_url") or purl, pc.get("hermes_url") or hurl)
+                     for room in self.db.rooms.values() if room.engine() == "paperclip"
+                     for pc in (room.d.get("paperclip") or {},)}
+        if not endpoints and (configured_paperclip_url or hkey):
+            endpoints.add((purl, hurl))
+        for pair in endpoints:
+            threading.Thread(target=local_services.ensure_local_services, args=pair,
+                             kwargs={"log_dir": self.db.home / "services"}, daemon=True).start()
 
     def _live_state(self, room):
         """Show 'working' strictly when a real Paperclip/Hermes run or supervisor job is active."""
@@ -574,6 +575,9 @@ class ChatBackend:
         while self.running:
             time.sleep(0.14)
             with self.lock:
+                if self.running and time.monotonic() >= self._services_next_check:
+                    self._services_next_check = time.monotonic() + 30
+                    self._maybe_autostart_services()
                 for room in list(self.db.rooms.values()):
                     finished = self.sv.tick(room)
                     channel = self.dot_channels.get(room.id)

@@ -1,12 +1,8 @@
 """Paperclip + Hermes workflow engine for Dot Chat (single queue, recovery, teams, evidence & integration)."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import shutil
-import socket
-import subprocess
 import threading
 import time
 from urllib.parse import urlparse
@@ -54,67 +50,6 @@ def _pc(room):
         for k, v in default_paperclip_state().items():
             pc.setdefault(k, v)
     return pc
-
-
-def _port_open(host, port, timeout=0.4):
-    try:
-        with socket.create_connection((host, int(port)), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
-def ensure_local_services(paperclip_url="http://127.0.0.1:3100", hermes_url="http://127.0.0.1:8642"):
-    """Silently start local Hermes Gateway and Paperclip in background if configured for localhost and not running."""
-    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    detached = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    started = []
-
-    h_parsed = urlparse(hermes_url or "http://127.0.0.1:8642")
-    if (h_parsed.hostname or "") in ("127.0.0.1", "localhost") and not _port_open("127.0.0.1", h_parsed.port or 8642):
-        local_app = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-        hermes_exe = local_app / "hermes" / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
-        if not hermes_exe.is_file():
-            found = shutil.which("hermes")
-            hermes_exe = Path(found) if found else hermes_exe
-        if hermes_exe.is_file():
-            log_path = local_app / "hermes" / "logs" / "dotchat-auto.log"
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                lf = open(log_path, "ab")
-                subprocess.Popen(
-                    [str(hermes_exe), "gateway", "run", "--replace", "--accept-hooks"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=lf,
-                    stderr=lf,
-                    creationflags=no_win | detached,
-                    close_fds=True,
-                )
-                started.append("hermes")
-            except OSError:
-                pass
-
-    p_parsed = urlparse(paperclip_url or "http://127.0.0.1:3100")
-    if (p_parsed.hostname or "") in ("127.0.0.1", "localhost") and not _port_open("127.0.0.1", p_parsed.port or 3100):
-        npx_cmd = shutil.which("npx.cmd") if os.name == "nt" else shutil.which("npx")
-        npx_cmd = npx_cmd or shutil.which("npx")
-        if npx_cmd and (Path.home() / ".paperclip").exists():
-            log_path = Path.home() / ".paperclip" / "dotchat-auto.log"
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                lf = open(log_path, "ab")
-                subprocess.Popen(
-                    [npx_cmd, "--yes", "paperclipai", "run"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=lf,
-                    stderr=lf,
-                    creationflags=no_win | detached,
-                    close_fds=True,
-                )
-                started.append("paperclip")
-            except OSError:
-                pass
-    return started
 
 
 def make_clients(room, *, paperclip_client=None, hermes_client=None):
