@@ -138,7 +138,7 @@ class ChatTest(unittest.TestCase):
             self.sv.retry(self.r, original)
         self.assertEqual([e["id"] for e in self.r.events() if e.get("human")], [original])
         self.sv.send(self.r, "Otra cosa")
-        self.assertIn("presupuesto", self.r.events()[-1]["text"])
+        self.assertIn("intervenciones", self.r.events()[-1]["text"])
         self.assertEqual(self.r.d["count"], 2)
         self.assertIsNone(self.r.d["job"])
 
@@ -299,7 +299,7 @@ class ChatTest(unittest.TestCase):
         self.r.attach(self.b)
         self.r.limits(2, 60, 100, 200)
         self.sv.send(self.r, "Mejora esto")
-        self.assertIn("presupuesto", self.r.events()[-1]["text"])
+        self.assertIn("Nuevo debate", self.r.events()[-1]["text"])
         self.assertEqual(0, self.r.d["count"])
         self.r.limits(8, 60, 100, 800)
         for text in ("@Alpha mejora esto", "No mejores esto", "¿Qué mejora se hizo?"):
@@ -369,9 +369,17 @@ class ChatTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.r.coordinate()
         git(repo, "merge", "--ff-only", self.r.d["work"]["ref"])
+        work_before_close = dict(self.r.d["work"])
         self.r.coordinate()
         self.assertEqual(dispatch(repo, "validate")["last_closure"]["approved"], sha)
         self.assertFalse(self.r.d["work"])
+        # A close from another client leaves the desktop with this old record.
+        self.r.d["work"] = work_before_close
+        self.r.save()
+        self.reset()
+        self.assertIsNone(self.r.status()["task"])
+        self.assertIsNone(self.r.d["work"])
+        self.assertEqual(self.r.events()[-1]["revision"], sha)
 
     def test_two_rejections_and_same_reviewer(self):
         self.start()
@@ -532,10 +540,8 @@ class ChatTest(unittest.TestCase):
         self.assertIn("@Brais", sys_m[0]["content"])
         self.assertEqual([t["role"] for t in turns], ["user", "assistant", "user"])
 
-    def test_auto_onboard_plain_folder_fenced_json_and_webapp_api(self):
-        from http.server import ThreadingHTTPServer
-        import threading
-        import urllib.request
+    def test_auto_onboard_git_repo_fenced_json_and_webapp_api(self):
+        from io import BytesIO
         from dotchat.webapp import ChatBackend, make_handler
         from dotchat.web_assets import render_html
 
@@ -544,6 +550,12 @@ class ChatTest(unittest.TestCase):
         (plain / "index.html").write_text("<h1>Hola</h1>\n", encoding="utf-8")
         (plain / "app.py").write_text("def greet():\n    return 'hola'\n", encoding="utf-8")
 
+        with self.assertRaises(ValueError):
+            self.db.register_or_adopt(plain, project_name="App Pastel", attach_starter_team=True)
+        self.assertFalse((plain / ".git").exists())
+        git(plain, "init", "-b", "main")
+        git(plain, "add", "app.py", "index.html")
+        git(plain, "commit", "-m", "Versión inicial")
         room = self.db.register_or_adopt(plain, project_name="App Pastel", attach_starter_team=True)
         self.assertEqual(room.d["name"], "App Pastel")
         self.assertGreaterEqual(len(room.d["members"]), 2)
@@ -560,21 +572,140 @@ class ChatTest(unittest.TestCase):
         self.r.apply()
         self.assertEqual(self.r.status()["task"]["phase"], "verify")
 
-        # HTTP WebApp endpoint smoke check with token auth
-        backend = ChatBackend(self.db, auto_shutdown=False)
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(backend, render_html))
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
-        port = srv.server_address[1]
-        with self.assertRaises(urllib.error.HTTPError) as ctx:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/bootstrap", timeout=5)
-        self.assertEqual(ctx.exception.code, 403)
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/bootstrap",
-            headers={"X-DotChat-Token": backend.token},
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            boot = json.loads(resp.read().decode("utf-8"))
+        backend = ChatBackend(self.db, initial_repo=self.r.root, auto_shutdown=False)
+        handler = make_handler(backend, render_html)
+
+        def send(request):
+            output = BytesIO()
+
+            class MemoryHandler(handler):
+                def setup(self):
+                    self.rfile, self.wfile = BytesIO(request), output
+
+                def finish(self):
+                    pass
+
+            MemoryHandler(None, ("127.0.0.1", 0), None)
+            return output.getvalue().split(b"\r\n\r\n", 1)
+
+        headers = b"Host: 127.0.0.1\r\n"
+        request = b"GET /api/bootstrap HTTP/1.0\r\n" + headers
+        head, _ = send(request + b"\r\n")
+        self.assertIn(b"403", head.splitlines()[0])
+        token = b"X-DotChat-Token: " + backend.token.encode() + b"\r\n"
+        head, body = send(request + token + b"\r\n")
+        self.assertIn(b"200", head.splitlines()[0])
+        boot = json.loads(body)
         self.assertEqual(boot["prefs"]["theme"], "pastel")
         self.assertGreaterEqual(len(boot["rooms"]), 2)
+        self.assertEqual(boot["active_room"]["work"], {"path": "api.py"})
+        payload = json.dumps({"room_id": self.r.id}).encode()
+        request = b"POST /api/new-discussion HTTP/1.0\r\n" + headers + token
+        head, body = send(request + f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+        self.assertIn(b"200", head.splitlines()[0])
+        nr = json.loads(body)["room"]
+        self.assertEqual((nr["usage"]["count"], nr["kit_status"]["task"]["phase"]), (0, "verify"))
+
+    def test_exhausted_round_can_be_renewed_between_turns(self):
+        self.start()
+        before = self.r.status()
+        self.r.d["count"] = self.r.d["limits"]["calls"]
+        tools_used = self.r.d["tools"]
+        with self.assertRaisesRegex(ValueError, "Nuevo debate"):
+            self.sv.begin(self.r, operational=True)
+        self.r.new_discussion()
+        self.assertEqual(self.r.d["count"], 0)
+        self.assertEqual(self.r.d["tools"], tools_used)
+        self.assertEqual(self.r.status()["state_commit"], before["state_commit"])
+        self.sv.begin(self.r, operational=True)
+        with self.assertRaises(ValueError):
+            self.r.new_discussion()
+
+    def test_provider_quota_keeps_advice_and_skips_failed_connection(self):
+        from dotchat.providers import diagnosis, request, resolve_free_candidates, test_provider_ping
+
+        env = {"OPENROUTER_API_KEY": "test-key", "GEMINI_API_KEY": "test-gemini", "GROQ_API_KEY": "test-groq"}
+        quota = urllib.error.HTTPError("private", 429, "private", {"Retry-After": "60"}, None)
+        job = dict(provider="free", model="vendor/paid", prompt="test", run="run", max_tokens=300)
+        with patch("dotchat.providers.detect_ollama_models", return_value=["local-test"]), \
+             patch("dotchat.providers._call_openai_compat", side_effect=[quota, urllib.error.URLError("private")]) as call:
+            candidates = resolve_free_candidates(job["model"], env)
+            self.assertEqual({row[0] for row in candidates}, {"openrouter", "ollama"})
+            self.assertTrue(all(m.endswith(":free") or m == "openrouter/free" for p, _, _, m in candidates if p == "openrouter"))
+            with self.assertRaisesRegex(ValueError, "openrouter.*429.*60 s") as failure:
+                request(job, env)
+            self.assertEqual([c.args[7] for c in call.call_args_list], ["openrouter", "ollama"])
+            self.assertNotIn("private", diagnosis(failure.exception))
+            call.reset_mock(side_effect=True)
+            call.side_effect = [quota, {"text": "OK", "resolved_provider": "ollama"}]
+            self.assertEqual(request(job, env)["resolved_provider"], "ollama")
+        before = dict(os.environ)
+        with patch("dotchat.providers.request", return_value={"text": "OK"}) as send:
+            self.assertTrue(test_provider_ping("gemini", "test-other-key")["ok"])
+            self.assertEqual(send.call_args.args[1]["GEMINI_API_KEY"], "test-other-key")
+        self.assertEqual(dict(os.environ), before)
+
+    def test_stream_quota_is_not_saved_as_partial_success(self):
+        import io
+        from dotchat.providers import _call_openai_compat
+
+        stream = io.BytesIO(
+            b'data: {"choices":[{"delta":{"content":"partial"}}]}\n'
+            b'data: {"error":{"status":"RESOURCE_EXHAUSTED","message":"private"}}\n'
+        )
+        stream.headers = {"Content-Type": "text/event-stream"}
+        with patch("dotchat.providers._client") as client:
+            client.return_value.open.return_value = stream
+            with self.assertRaisesRegex(ValueError, "gemini.*429.*Cuota") as failure:
+                _call_openai_compat("https://example.invalid", "fake", "test", [], [], 300, "run",
+                                    "gemini", self.home / "fake.stream")
+            self.assertNotIn("private", str(failure.exception))
+
+    def test_smart_openai_router_token_pruning_and_monthly_budget(self):
+        from dotchat.router import select_route, estimate_cost_usd
+        from dotchat.providers import _build_chat_payload
+
+        # 1. Casual short chat -> gpt-5-nano + minimal reasoning + pruned history
+        r_light = select_route(provider="openai", requested_model="auto", profile="product", user_text="Hola equipo, ¿qué tal?")
+        self.assertEqual((r_light["tier"], r_light["primary_model"], r_light["reasoning_effort"]), ("nano", "gpt-5-nano", "minimal"))
+        self.assertLessEqual(r_light["history_limit"], 6)
+
+        # 2. Coding / file attachment -> gpt-5-mini + low reasoning
+        r_code = select_route(provider="openai", requested_model="auto", profile="backend", user_text="Implementa validación en api.py", has_attachments=True)
+        self.assertEqual((r_code["tier"], r_code["primary_model"], r_code["reasoning_effort"]), ("mini", "gpt-5-mini", "low"))
+
+        # 3. Deep QA/security audit -> o4-mini reasoning
+        r_audit = select_route(provider="openai", requested_model="auto", profile="review", user_text="Haz una auditoría de seguridad y concurrencia")
+        self.assertEqual((r_audit["tier"], r_audit["primary_model"]), ("reasoning", "o4-mini"))
+
+        # 4. Complex execute retry -> flagship gpt-5
+        r_exec = select_route(provider="openai", requested_model="auto", profile="backend", phase="execute", rejections=1)
+        self.assertEqual((r_exec["tier"], r_exec["primary_model"]), ("flagship", "gpt-5"))
+
+        # 5. OpenAI payload compatibility (max_completion_tokens vs max_tokens)
+        p_gpt5 = _build_chat_payload("openai", "gpt-5-mini", [{"role": "user", "content": "hi"}], 600, stream=True, reasoning_effort="minimal")
+        self.assertIn("max_completion_tokens", p_gpt5)
+        self.assertEqual(p_gpt5["max_completion_tokens"], 600)
+        self.assertNotIn("max_tokens", p_gpt5)
+        self.assertEqual(p_gpt5["reasoning_effort"], "minimal")
+        p_o4 = _build_chat_payload("openai", "o4-mini", [{"role": "user", "content": "hi"}], 1400, stream=False, reasoning_effort="minimal")
+        self.assertEqual(p_o4["reasoning_effort"], "low")
+
+        # 6. Monthly $100 budget ledger & 1-click OpenAI Smart Auto switch
+        self.db.set_api_key("openai", "sk-proj-test1234567890")
+        self.assertEqual(self.db.preferred_agent_provider(), "free")
+        self.db.set_prefs(default_provider="openai")
+        self.assertEqual(self.db.preferred_agent_provider(), "openai")
+        c1 = self.db.member("Iria", "backend", "free", "DEFAULT", "auto", "Backend")
+        changed = self.db.apply_provider_to_all("openai", "auto")
+        self.assertGreaterEqual(changed, 1)
+        self.assertEqual(self.db.members[c1]["provider"], "openai")
+
+        cost = estimate_cost_usd("gpt-5-mini", prompt_tokens=4000, completion_tokens=500, cached_tokens=2000)
+        self.assertGreater(cost, 0.0)
+        self.assertLess(cost, 0.01)
+        self.db.record_spend(cost_usd=cost, tokens=4500, cached_tokens=2000, model="gpt-5-mini")
+        summary = self.db.get_budget_summary()
+        self.assertEqual(summary["budget_usd"], 100.0)
+        self.assertAlmostEqual(summary["spent_usd"], round(cost, 4))
+        self.assertEqual(summary["cached_tokens"], 2000)

@@ -10,10 +10,12 @@ from dotkit.cli import dispatch
 
 
 def git(repo, *args):
+    # Evitar bloqueos indefinidos al invocar git: fijar timeout razonable.
+    # Si se requiere más tiempo en entornos concretos, ajustar este valor o exponerlo como parámetro.
     return subprocess.run(["git", "-C", str(repo), "-c", "user.name=Demo",
                            "-c", "user.email=demo@localhost", "-c", "commit.gpgsign=false",
                            "-c", "core.hooksPath=" + (repo / ".git" / "empty-hooks").as_posix(),
-                           *args], capture_output=True, check=True).stdout.decode("utf-8").strip()
+                           *args], capture_output=True, check=True, timeout=15).stdout.decode("utf-8").strip()
 
 
 def fixture(repo):

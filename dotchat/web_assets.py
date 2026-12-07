@@ -839,19 +839,40 @@ button, input, select, textarea { font-family: inherit; }
     </div>
     <div class="modal-body">
       <div class="provider-card" style="background:var(--accent-soft);border-color:var(--accent)">
-        <div class="provider-title">✨ Comportamiento Gratuito y Comunicación entre Agentes</div>
-        <p style="font-size:12.8px;margin:6px 0 12px;line-height:1.45">
-          Todos los agentes nuevos usan <strong>Gratuito por defecto (Auto-Fallback)</strong>: intenta primero tu proveedor gratuito preferido
-          (ej. <code>OpenRouter :free</code>) y, si hay límite temporal, salta automáticamente a otro gratuito activo (Gemini Free, Groq u Ollama local).
-          Las claves se guardan cifradas en tu equipo con <strong>Windows DPAPI</strong>.
+        <div class="provider-head">
+          <div class="provider-title">🧠 Enrutamiento Automático de Modelos (Smart Auto · Ahorro de Tokens)</div>
+          <button class="btn-primary" id="btnApplyOpenAIAll" title="Configura todos tus agentes existentes en OpenAI con selección automática de modelo">⚡ Activar OpenAI Auto en todos los agentes</button>
+        </div>
+        <p style="font-size:12.6px;margin:6px 0 10px;line-height:1.45">
+          Cuando un agente tiene el modelo en <strong><code>auto</code></strong>, elige automáticamente en cada mensaje según su rol y dificultad:
+          <strong><code>gpt-5-nano</code></strong> (charla rápida/coordinación · $0.05/1M),
+          <strong><code>gpt-5-mini</code></strong> (código y análisis · $0.25/1M),
+          <strong><code>o4-mini</code></strong> (auditoría QA y bugs complejos) o
+          <strong><code>gpt-5</code></strong> (entregas críticas), recortando historial innecesario y aprovechando caché de prompts (-90%).
         </p>
+        <div class="grid-2" style="margin-bottom:10px">
+          <div class="field" style="margin:0">
+            <label>Modo por defecto al crear agentes</label>
+            <select id="prefDefaultProvider">
+              <option value="auto">Automático (modo Gratis)</option>
+              <option value="openai">OpenAI Smart Auto (Nano / Mini / o4-mini / GPT-5)</option>
+              <option value="free">Gratuito por defecto (Auto-Fallback $0)</option>
+              <option value="gemini">Google Gemini Smart Auto</option>
+              <option value="deepseek">DeepSeek Smart Auto</option>
+            </select>
+          </div>
+          <div class="field" style="margin:0">
+            <label>Presupuesto mensual objetivo (USD)</label>
+            <input type="number" id="prefMonthlyBudget" min="1" max="10000" step="1" value="100">
+          </div>
+        </div>
         <div class="grid-2">
           <div class="field" style="margin:0">
-            <label>Proveedor gratuito prioritario</label>
+            <label>Proveedor gratuito prioritario (para agentes en modo Gratis)</label>
             <select id="prefFreePrimary">
               <option value="openrouter">OpenRouter (openrouter/free y :free)</option>
-              <option value="gemini">Google Gemini API (Flash Gratis)</option>
-              <option value="groq">Groq (Llama/Qwen Gratis Ultrarrápido)</option>
+              <option value="gemini">Google Gemini API (requiere cuenta de capa gratuita)</option>
+              <option value="groq">Groq (requiere cuenta de capa gratuita)</option>
               <option value="ollama">Ollama Local (127.0.0.1 sin clave)</option>
             </select>
           </div>
@@ -1075,7 +1096,9 @@ const THEMES = ["pastel", "telegram", "dark"];
 const THEME_NAMES = { pastel: "✨ Pastel", telegram: "💙 Telegram", dark: "🌙 Oscuro" };
 
 let S = {
-  prefs: { theme: "pastel", free_primary: "openrouter", max_hops: 3 },
+  prefs: { theme: "pastel", default_provider: "auto", monthly_budget_usd: 100, free_primary: "openrouter", max_hops: 3 },
+  budget: { month: "", budget_usd: 100, spent_usd: 0, remaining_usd: 100, percent: 0, calls: 0, tokens: 0, cached_tokens: 0 },
+  preferred_provider: "free",
   connections: [],
   templates: [],
   roster: [],
@@ -1171,21 +1194,32 @@ function applyTheme(theme) {
   document.getElementById("btnTheme").textContent = THEME_NAMES[S.prefs.theme];
 }
 
-function providerShortBadge(prov, model) {
-  if (prov === "free") return "Gratis · Auto";
-  if (prov === "openrouter") return (model || "").includes(":free") || model === "openrouter/free" ? "OpenRouter · Gratis" : `OpenRouter · ${model}`;
-  if (prov === "gemini") return `Gemini · ${model || "Flash"}`;
-  if (prov === "groq") return `Groq · ${model || "Fast"}`;
-  if (prov === "ollama") return `Ollama · ${model || "Local"}`;
-  if (prov === "deepseek") return `DeepSeek · ${model || "chat"}`;
-  return `${prov} · ${model || ""}`;
+function providerShortBadge(prov, model, routeReason = "", costUsd = 0) {
+  let base = "";
+  if (prov === "free") base = "Gratis · Auto";
+  else if (prov === "openrouter") base = (model || "").includes(":free") || model === "openrouter/free" ? "OpenRouter · Gratis" : `OpenRouter · ${model}`;
+  else if (prov === "openai") base = `OpenAI · ${model || "auto"}`;
+  else if (prov === "gemini") base = `Gemini · ${model || "Flash"}`;
+  else if (prov === "groq") base = `Groq · ${model || "Fast"}`;
+  else if (prov === "ollama") base = `Ollama · ${model || "Local"}`;
+  else if (prov === "deepseek") base = `DeepSeek · ${model || "auto"}`;
+  else base = `${prov} · ${model || ""}`;
+  if (routeReason && routeReason !== "Modelo fijo") base += ` (${routeReason})`;
+  if (costUsd && costUsd > 0) {
+    base += costUsd < 0.01 ? ` · $${costUsd.toFixed(4)}` : ` · $${costUsd.toFixed(3)}`;
+  }
+  return base;
 }
 
 /* Render Sidebar Chat List */
 function renderSidebar() {
-  const freeConn = S.connections.find(c => c.id === "free");
+  const openaiConn = S.connections.find(c => c.id === "openai");
+  const anyReady = S.connections.some(c => !["free", "bridge", "ollama"].includes(c.id) && c.configured) || (S.connections.find(c => c.id === "free") || {}).configured;
   const topBtn = document.getElementById("btnConnectionsTop");
-  if (freeConn && freeConn.configured) {
+  if (openaiConn && openaiConn.configured) {
+    topBtn.className = "icon-pill ok";
+    topBtn.textContent = "🟢 OpenAI Auto";
+  } else if (anyReady) {
     topBtn.className = "icon-pill ok";
     topBtn.textContent = "🟢 APIs";
   } else {
@@ -1341,7 +1375,7 @@ function renderRoom(scrollBottom = false) {
           <div class="rich-card">
             <div class="rich-card-head">
               <div class="rich-card-title">🔎 ${esc(e.author)}</div>
-              ${e.path ? `<button class="icon-pill" onclick="openRepoFile('${esc(e.path)}')">Ver ${esc(e.path)}</button>` : ""}
+              ${e.path ? `<button class="icon-pill" data-path="${esc(e.path)}" onclick="openRepoFile(this.dataset.path)">Ver ${esc(e.path)}</button>` : ""}
             </div>
             <div style="font-size:13px;color:var(--ink);white-space:pre-wrap">${esc(e.text)}</div>
           </div>`);
@@ -1374,7 +1408,7 @@ function renderRoom(scrollBottom = false) {
         <div class="bubble-header">
           <span class="sender-name" style="color:${esc(e.color || 'var(--accent)')}" onclick="openEditAgent('${e.member}')">${esc(e.author)}</span>
           <span class="sender-badge">${esc((e.profile || "agente") + stageTxt)}</span>
-          <span class="sender-model">${esc(providerShortBadge(e.provider || "", e.model || ""))}</span>
+          <span class="sender-model">${esc(providerShortBadge(e.provider || "", e.model || "", e.route_reason || "", e.cost_usd || 0))}</span>
         </div>`;
     }
 
@@ -1398,7 +1432,7 @@ function renderRoom(scrollBottom = false) {
           <div class="bubble-foot">
             <span>${fmtTime(e.at)}</span>
             ${checkHtml}
-            <button class="reply-btn-inline" onclick="setReply(${e.id}, '${esc(e.author)}', '${esc(e.text.split("\n")[0].slice(0, 60))}')">↩ Responder</button>
+            <button class="reply-btn-inline" data-author="${esc(e.author)}" data-preview="${esc(e.text.split("\n")[0].slice(0, 60))}" onclick="setReply(${e.id}, this.dataset.author, this.dataset.preview)">↩ Responder</button>
           </div>
         </div>
       </div>`);
@@ -1416,7 +1450,7 @@ function renderRoom(scrollBottom = false) {
         <div style="font-size:13.5px;margin-bottom:6px"><strong>${esc(rep.title)}</strong></div>
         <div class="card-actions">
           <button class="btn-primary" onclick="openWorkModal(true)">🚀 Preparar mejora con este borrador</button>
-          <button class="btn-secondary" onclick="openRepoFile('${esc(rep.path)}')">🔍 Inspeccionar archivo</button>
+          <button class="btn-secondary" data-path="${esc(rep.path)}" onclick="openRepoFile(this.dataset.path)">🔍 Inspeccionar archivo</button>
         </div>
       </div>`);
   }
@@ -1470,7 +1504,7 @@ function renderLiveBubble(live) {
           <div class="bubble-header">
             <span class="sender-name" style="color:${esc(live.color || 'var(--accent)')}">${esc(live.name)}</span>
             <span class="sender-badge">${esc(live.stage)}</span>
-            <span class="sender-model">${esc(providerShortBadge(live.provider, live.model))}</span>
+            <span class="sender-model">${esc(providerShortBadge(live.provider, live.model, live.route_reason || ""))}</span>
           </div>
           ${bodyHtml}
         </div>
@@ -1540,11 +1574,26 @@ function renderDrawer(r) {
     `;
   }
 
-  // Usage & Budget
-  const u = r.usage, lim = r.limits;
+  // Usage & Monthly Budget ($100 tracker)
+  const u = r.usage, lim = r.limits, b = S.budget || { budget_usd: 100, spent_usd: 0, percent: 0, cached_tokens: 0 };
+  const barColor = b.percent > 85 ? "#ef4444" : (b.percent > 60 ? "#f59e0b" : "#10b981");
   document.getElementById("drawerUsage").innerHTML = `
+    <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
+      <div style="display:flex;justify-content:space-between;font-weight:700;color:var(--ink);font-size:12.5px">
+        <span>Gasto estimado del mes (${esc(b.month || "actual")})</span>
+        <span>$${Number(b.spent_usd || 0).toFixed(4)} / $${Number(b.budget_usd || 100).toFixed(0)}</span>
+      </div>
+      <div style="height:6px;border-radius:999px;background:rgba(139,92,246,0.14);margin:6px 0;overflow:hidden">
+        <div style="height:100%;width:${Math.max(1, b.percent || 0)}%;background:${barColor};border-radius:999px"></div>
+      </div>
+      <div style="font-size:11px;display:flex;justify-content:space-between">
+        <span>Disponible: <strong>$${Number(b.remaining_usd ?? 100).toFixed(2)}</strong></span>
+        <span>Caché ahorrada: <strong>${b.cached_tokens || 0} tok</strong></span>
+      </div>
+    </div>
     <div>Intervenciones en ronda: <strong>${u.count} / ${lim.calls}</strong></div>
-    <div>Tokens declarados: <strong>${u.tokens || 0}</strong></div>
+    ${u.count >= lim.calls ? '<div>El límite de la ronda se alcanzó. Pulsa Nuevo debate para seguir conversando.</div>' : ''}
+    <div>Tokens en esta sala: <strong>${u.tokens || 0}</strong>${u.cost_usd ? ` · <strong>$${Number(u.cost_usd).toFixed(4)}</strong>` : ""}</div>
     <div>Salida reservada: <strong>${u.reserved} / ${lim.total}</strong></div>
     <div style="margin-top:6px;font-size:11px;word-break:break-all">Repo: <code>${esc(r.root)}</code></div>
   `;
@@ -1555,6 +1604,8 @@ async function loadBootstrap(roomId = null, scroll = true) {
   const url = "/api/bootstrap" + (roomId ? `?room_id=${encodeURIComponent(roomId)}` : "");
   const data = await api(url);
   S.prefs = data.prefs;
+  if (data.budget) S.budget = data.budget;
+  if (data.preferred_provider) S.preferred_provider = data.preferred_provider;
   S.connections = data.connections;
   S.templates = data.templates;
   S.roster = data.roster;
@@ -1642,6 +1693,7 @@ async function sendMessage() {
     const res = await api("/api/send", { room_id: S.room.id, text, reply: replyId });
     S.room = res.room;
     S.rooms = res.rooms;
+    if (res.budget) S.budget = res.budget;
     renderSidebar();
     renderRoom(true);
   } catch (e) {
@@ -1707,6 +1759,9 @@ async function openConnectionsModal() {
     const data = await api("/api/connections");
     S.connections = data.connections;
     S.prefs = data.prefs;
+    if (data.budget) S.budget = data.budget;
+    document.getElementById("prefDefaultProvider").value = S.prefs.default_provider || "auto";
+    document.getElementById("prefMonthlyBudget").value = S.prefs.monthly_budget_usd ?? 100;
     document.getElementById("prefFreePrimary").value = S.prefs.free_primary || "openrouter";
     document.getElementById("prefMaxHops").value = String(S.prefs.max_hops ?? 3);
     renderConnectionsList();
@@ -1842,7 +1897,7 @@ function openNewAgent() {
   const modInp = document.getElementById("agModel");
   modInp.value = "auto";
   modInp.dataset.autoSet = "1";
-  populateAgentSelectors("backend", "free");
+  populateAgentSelectors("backend", S.preferred_provider || "free");
 
   // Render 1-click templates
   const grid = document.getElementById("agentTemplatesGrid");
@@ -1883,7 +1938,7 @@ async function quickAddTemplate(tplKey) {
       room_id: S.room.id,
       name,
       profile,
-      provider: "free",
+      provider: S.preferred_provider || "free",
       alias: "DEFAULT",
       model: "auto",
       instructions: t.instructions,
@@ -2093,14 +2148,29 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("agProvider").onchange = onAgentProviderChange;
   document.getElementById("agModel").oninput = e => { e.target.dataset.autoSet = "0"; };
 
+  document.getElementById("btnApplyOpenAIAll").onclick = async () => {
+    try {
+      const data = await api("/api/agents/apply-all", { provider: "openai", model: "auto" });
+      S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
+      if (data.budget) S.budget = data.budget;
+      renderSidebar(); renderRoom(false);
+      toast(`✅ ${data.updated_agents} agentes configurados en OpenAI Smart Auto`);
+    } catch (e) { toast(e.message, true); }
+  };
+
   document.getElementById("btnSavePrefs").onclick = async () => {
     try {
+      const default_provider = document.getElementById("prefDefaultProvider").value;
+      const monthly_budget_usd = parseFloat(document.getElementById("prefMonthlyBudget").value || "100");
       const free_primary = document.getElementById("prefFreePrimary").value;
       const max_hops = parseInt(document.getElementById("prefMaxHops").value, 10);
-      const data = await api("/api/prefs", { free_primary, max_hops, auto_handoff: max_hops > 0 });
+      const data = await api("/api/prefs", { default_provider, monthly_budget_usd, free_primary, max_hops, auto_handoff: max_hops > 0 });
       S.prefs = data.prefs;
+      S.preferred_provider = data.preferred_provider;
+      if (data.budget) S.budget = data.budget;
       closeModal("modalConnections");
-      toast("Preferencias guardadas");
+      renderRoom(false);
+      toast("Preferencias y presupuesto guardados");
     } catch (e) { toast(e.message, true); }
   };
 

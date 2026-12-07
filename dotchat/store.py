@@ -79,8 +79,10 @@ AGENT_TEMPLATES = [
 ]
 
 DEFAULT_PREFS = {
+    "default_provider": "auto",
     "free_primary": "openrouter",
     "free_model": "openrouter/free",
+    "monthly_budget_usd": 100.0,
     "theme": "pastel",
     "auto_handoff": True,
     "max_hops": 3,
@@ -171,6 +173,12 @@ class StoreDB:
 
     def set_prefs(self, **updates):
         prefs = self.get_prefs()
+        if "default_provider" in updates and updates["default_provider"] in ("auto", "openai", "free", "gemini", "groq", "deepseek", "anthropic", "ollama"):
+            prefs["default_provider"] = updates["default_provider"]
+        if "monthly_budget_usd" in updates:
+            val = float(updates["monthly_budget_usd"])
+            check(0.5 <= val <= 100000.0, "Presupuesto mensual fuera de rango")
+            prefs["monthly_budget_usd"] = round(val, 2)
         if "free_primary" in updates and updates["free_primary"] in ("openrouter", "gemini", "groq", "ollama"):
             prefs["free_primary"] = updates["free_primary"]
         if "free_model" in updates and isinstance(updates["free_model"], str):
@@ -189,6 +197,68 @@ class StoreDB:
                 (json.dumps(prefs),),
             )
         return prefs
+
+    def preferred_agent_provider(self):
+        """Use paid providers when selected in preferences."""
+        prefs = self.get_prefs()
+        dp = prefs.get("default_provider", "auto")
+        if dp != "auto":
+            return dp
+        return "free"
+
+    def apply_provider_to_all(self, provider="openai", model="auto", alias="DEFAULT"):
+        connection(provider, alias)
+        updated = 0
+        with self.db:
+            for mid, cur in list(self.members.items()):
+                cur = dict(cur, provider=provider, model=model, alias=alias, version=cur.get("version", 1) + 1)
+                self.db.execute("update roster set data=? where id=?", (json.dumps(cur), mid))
+                self.members[mid] = cur
+                updated += 1
+        return updated
+
+    def _month_key(self):
+        return "spend:" + time.strftime("%Y-%m")
+
+    def record_spend(self, cost_usd=0.0, tokens=0, cached_tokens=0, model=""):
+        skey = self._month_key()
+        row = self.db.execute("select value from settings where key=?", (skey,)).fetchone()
+        cur = json.loads(row[0]) if row else {"usd": 0.0, "calls": 0, "tokens": 0, "cached_tokens": 0, "by_model": {}}
+        cur["usd"] = round(float(cur.get("usd", 0.0)) + float(cost_usd or 0.0), 6)
+        cur["calls"] = int(cur.get("calls", 0)) + 1
+        cur["tokens"] = int(cur.get("tokens", 0)) + int(tokens or 0)
+        cur["cached_tokens"] = int(cur.get("cached_tokens", 0)) + int(cached_tokens or 0)
+        if model:
+            bm = cur.setdefault("by_model", {})
+            entry = bm.get(model) or {"calls": 0, "usd": 0.0}
+            entry["calls"] += 1
+            entry["usd"] = round(entry["usd"] + float(cost_usd or 0.0), 6)
+            bm[model] = entry
+        with self.db:
+            self.db.execute(
+                "insert into settings values(?,?) on conflict(key) do update set value=excluded.value",
+                (skey, json.dumps(cur)),
+            )
+        return cur
+
+    def get_budget_summary(self):
+        prefs = self.get_prefs()
+        cap = float(prefs.get("monthly_budget_usd", 100.0))
+        row = self.db.execute("select value from settings where key=?", (self._month_key(),)).fetchone()
+        cur = json.loads(row[0]) if row else {"usd": 0.0, "calls": 0, "tokens": 0, "cached_tokens": 0, "by_model": {}}
+        spent = round(float(cur.get("usd", 0.0)), 4)
+        pct = round(min(100.0, (spent / cap) * 100.0), 2) if cap > 0 else 0.0
+        return {
+            "month": time.strftime("%Y-%m"),
+            "budget_usd": cap,
+            "spent_usd": spent,
+            "remaining_usd": round(max(0.0, cap - spent), 4),
+            "percent": pct,
+            "calls": cur.get("calls", 0),
+            "tokens": cur.get("tokens", 0),
+            "cached_tokens": cur.get("cached_tokens", 0),
+            "by_model": cur.get("by_model", {}),
+        }
 
     def set_api_key(self, provider, api_key="", alias="DEFAULT", custom_url=""):
         connection(provider, alias)
@@ -256,7 +326,7 @@ class StoreDB:
         provider = job["provider"]
         alias = job.get("alias", "DEFAULT")
         if provider == "free":
-            for free_prov in ("openrouter", "gemini", "groq"):
+            for free_prov in {"openrouter", extra["DOTCHAT_FREE_PRIMARY"]} & {"openrouter", "gemini", "groq"}:
                 k, _, _ = self.get_api_key(free_prov, "DEFAULT")
                 if k:
                     extra[connection(free_prov, "DEFAULT")] = k
@@ -280,7 +350,9 @@ class StoreDB:
                 configured = bool(ollama_models) if check_ollama else True
                 masked = f"{len(ollama_models)} modelos locales" if ollama_models else "Local 127.0.0.1:11434"
             elif pid == "free":
-                any_free = any(self.get_api_key(p, "DEFAULT")[0] for p in ("openrouter", "gemini", "groq")) or bool(ollama_models)
+                preferred = self.get_prefs()["free_primary"]
+                eligible = {"openrouter", preferred} & {"openrouter", "gemini", "groq"}
+                any_free = any(self.get_api_key(p)[0] for p in eligible) or bool(ollama_models)
                 configured = any_free
                 masked = "Auto-Fallback activo" if any_free else "Pendiente de clave gratuita u Ollama"
             elif pid == "bridge":
@@ -351,20 +423,8 @@ class StoreDB:
 
     def register_or_adopt(self, path, project_name="", attach_starter_team=True):
         """Link an existing kit repo OR auto-onboard any normal Git repo in 1 click."""
-        p = Path(path).resolve(strict=True)
-        try:
-            root, common = canonical(p)
-        except ValueError:
-            # Initialize Git automatically if user picked a plain code folder with files
-            git(p, "init", "-b", "main")
-            git(p, "add", ".")
-            try:
-                git(p, "commit", "-m", "Commit inicial para Dot Chat")
-            except ValueError:
-                (p / "README.md").write_text(f"# {p.name}\n\nProyecto vinculado con Dot Chat.\n", encoding="utf-8")
-                git(p, "add", "README.md")
-                git(p, "commit", "-m", "Commit inicial para Dot Chat")
-            root, common = canonical(p)
+        root, common = canonical(path)
+        check(not self.home.is_relative_to(Path(root)), "Guarda los datos fuera del repositorio")
 
         existing = next((item for item in self.rooms.values() if item.d["common"] == common), None)
         if existing:
@@ -433,6 +493,7 @@ class StoreDB:
             if role not in wanted_roles and len(wanted_roles) < 3:
                 wanted_roles.append(role)
 
+        def_prov = self.preferred_agent_provider()
         for role in wanted_roles[:4]:
             existing_mid = next(
                 (
@@ -457,7 +518,7 @@ class StoreDB:
                     existing_mid = self.member(
                         name,
                         role,
-                        "free",
+                        def_prov,
                         "DEFAULT",
                         "auto",
                         tpl["instructions"],
@@ -470,7 +531,7 @@ class StoreDB:
                     existing_mid = self.member(
                         clean_name,
                         role,
-                        "free",
+                        def_prov,
                         "DEFAULT",
                         "auto",
                         f"Especialista en {cat_name}. Colabora con el equipo y propón soluciones claras.",
@@ -626,7 +687,20 @@ class Room:
 
     def status(self):
         check(canonical(self.root) == (self.root, self.d["common"]), "La ruta registrada ha cambiado")
-        return dispatch(self.root, "status", remote=self.d["remote"])
+        status = dispatch(self.root, "status", remote=self.d["remote"])
+        w = self.d["work"]
+        if w and not self.d["pending"] and not self.d["job"] and not w.get("turn") and (
+            (status["task"] or {}).get("id") != w["id"]
+        ):
+            oid, state = Store(self.root).load()
+            if oid == status["state_commit"]:
+                closed = next((t for t in state["history"] if t["id"] == w["id"] and t["base"] == w["base"]), None)
+                if closed:
+                    self.d["work"] = None
+                    closure = closed["closure"]
+                    self.event("Kit", f"Integrado en {closure['target']} · {closure['integrated']}",
+                               revision=closure["integrated"], exit_code=0)
+        return status
 
     def state(self):
         s = self.status()
@@ -652,12 +726,16 @@ class Room:
         self.save()
 
     def new_discussion(self):
-        check(
-            not self.d["work"] and not self.d["job"] and not self.d["blocked"] and not self.status()["task"],
-            "Hay una tarea o una ejecución en curso",
-        )
-        self.d.update(count=0, tokens=0, reserved=0, began=None, tools=0, queue=[], draft=None)
-        self.event("Sistema", "Nuevo debate iniciado. Se conserva el historial.")
+        d = self.d
+        st = self.status()
+        check(not (d["job"] or d["blocked"] or d["pending"] or st["paused"] or st["running"]),
+              "Resuelve la pausa, la entrega o la ejecución pendiente antes de renovar la ronda.")
+        if d["work"]:
+            self.current()
+        d.update(count=0, tokens=0, reserved=0, began=None, queue=[], draft=None)
+        if not st["task"]:
+            d["tools"] = 0
+        self.event("Sistema", "Nuevo debate iniciado. Se conservan el historial y el estado de la tarea.")
 
     def operation(self, command, **data):
         check(not self.d["pending"], "Reconcilia la operación anterior")
@@ -852,24 +930,22 @@ class Room:
         check(time.time() <= d["began"] + d["limits"]["seconds"], "Tiempo agotado. No se acepta la entrega.")
         data = job["answer"]
         if job["phase"] == "execute":
+            files = data.get("files")
+            if "files" in data:
+                check(isinstance(files, dict) and set(files) == {w["path"]}, "La entrega debe limitarse al archivo autorizado")
             def save(sha, result, diff):
                 job["candidate"] = [sha, result, safe(diff, max_len=MAX_SOURCE_BYTES + 24000)]
                 self.save()
 
             if "candidate" in job:
                 sha, result, diff = job["candidate"]
+                paths = git(self.root, "diff", "--name-only", t["head"], sha)
+                check(paths == w["path"], "La entrega debe limitarse al archivo autorizado")
                 self.current()
                 publish(self.root, w["ref"], t["head"], sha, t["base"])
             else:
-                extra_files = None
-                if isinstance(data.get("files"), dict):
-                    extra_files = {
-                        fp: safe(fc, max_len=MAX_SOURCE_BYTES + 4000)
-                        for fp, fc in data["files"].items()
-                    }
-                    code_main = ""
-                else:
-                    code_main = safe(data["content"], max_len=MAX_SOURCE_BYTES + 4000)
+                code_main = safe(files[w["path"]] if files is not None else data["content"],
+                                 max_len=MAX_SOURCE_BYTES + 4000)
                 sha, result, diff = candidate(
                     self.root,
                     t,
@@ -878,7 +954,6 @@ class Room:
                     w["ref"],
                     self.current,
                     save,
-                    extra_files=extra_files,
                 )
             self.event(
                 "Git",
@@ -898,6 +973,8 @@ class Room:
             data["sha"] == t["head"] and data["decision"] in ("approve", "reject"),
             "El dictamen no tiene el SHA exacto y una decisión válida",
         )
+        check(data["decision"] == "reject" or git(self.root, "diff", "--name-only", t["base"], t["head"]) == w["path"],
+              "La entrega cambia archivos fuera del alcance revisado")
         result = check_code(w["path"], source(self.root, t["head"], w["path"]))
         self.event(
             "Pruebas",

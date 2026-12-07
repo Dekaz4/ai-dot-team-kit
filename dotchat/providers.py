@@ -1,5 +1,6 @@
 """One request per child. Supports free-tier auto-fallback, custom APIs, streaming SSE and zero raw error leaks."""
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,27 @@ import time
 import urllib.error
 from urllib.parse import quote, urlparse
 import urllib.request
+from email.utils import parsedate_to_datetime
+
+if __package__:
+    from .router import (
+        TOKEN_SAVING_RULES,
+        estimate_cost_usd,
+        role_policy,
+        select_route,
+        supports_reasoning_effort,
+        uses_max_completion_tokens,
+    )
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from router import (
+        TOKEN_SAVING_RULES,
+        estimate_cost_usd,
+        role_policy,
+        select_route,
+        supports_reasoning_effort,
+        uses_max_completion_tokens,
+    )
 
 URLS = {
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
@@ -37,7 +59,7 @@ PROVIDER_CATALOG = {
             "gemini-2.5-flash",
             "llama-3.3-70b-versatile",
         ],
-        "note": "Usa automáticamente tus proveedores gratuitos activos (OpenRouter :free, Gemini Free, Groq u Ollama local) y salta al siguiente si uno está saturado.",
+        "note": "Usa modelos :free de OpenRouter y Ollama local. Gemini o Groq se incluyen al elegirlos como prioritarios con una cuenta de capa gratuita.",
     },
     "openrouter": {
         "label": "OpenRouter (Modelos :free gratuitos y catálogo)",
@@ -87,19 +109,30 @@ PROVIDER_CATALOG = {
         "label": "DeepSeek API Oficial (Prepago económico)",
         "free": False,
         "needs_key": True,
-        "default_model": "deepseek-chat",
-        "models": ["deepseek-chat", "deepseek-reasoner"],
+        "default_model": "auto",
+        "models": ["auto", "deepseek-chat", "deepseek-reasoner"],
         "help_url": "https://platform.deepseek.com/api_keys",
-        "note": "API oficial de DeepSeek. No tiene capa gratuita, pero es muy económica con saldo prepago.",
+        "note": "En modo 'auto' alterna entre deepseek-chat y deepseek-reasoner según dificultad.",
     },
     "openai": {
-        "label": "OpenAI API",
+        "label": "OpenAI API (Smart Auto · Ahorro de tokens)",
         "free": False,
         "needs_key": True,
-        "default_model": "gpt-4o-mini",
-        "models": ["gpt-4o-mini", "gpt-4o", "o3-mini"],
+        "default_model": "auto",
+        "models": [
+            "auto",
+            "gpt-5-nano",
+            "gpt-5-mini",
+            "o4-mini",
+            "gpt-5",
+            "gpt-4.1-nano",
+            "gpt-4.1-mini",
+            "gpt-4.1",
+            "gpt-4o-mini",
+            "gpt-4o",
+        ],
         "help_url": "https://platform.openai.com/api-keys",
-        "note": "Modelos oficiales de OpenAI con facturación por uso.",
+        "note": "En modo 'auto', cada agente elige solo entre gpt-5-nano (charla/coordinación), gpt-5-mini (código), o4-mini (revisión QA) y gpt-5 (alta complejidad).",
     },
     "anthropic": {
         "label": "Anthropic Claude API",
@@ -145,11 +178,37 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("Redirección rechazada")
 
 
+class ProviderQuota(ValueError):
+    def __init__(self, provider, status, headers=None):
+        wait = (headers or {}).get("Retry-After", "")
+        try:
+            seconds = int(wait) if wait.isdecimal() else math.ceil(parsedate_to_datetime(wait).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            seconds = 0
+        advice = f" Reintenta dentro de {seconds} s." if 0 < seconds <= 604800 else " Reintenta cuando se renueve la cuota."
+        reason = "Cuota del proveedor agotada" if status == 429 else "Saldo del proveedor insuficiente"
+        super().__init__(f"{provider} · HTTP {status}. {reason}.{advice}")
+
+
+def check_api_response(data, provider):
+    if not isinstance(data, dict):
+        raise ValueError("Respuesta del proveedor no válida.")
+    if "error" in data:
+        err = data["error"]
+        err = err if isinstance(err, dict) else {}
+        codes = {str(err.get(k, "")).lower() for k in ("code", "status", "type")}
+        if codes & {"429", "resource_exhausted", "rate_limit_exceeded", "rate_limit_error", "insufficient_quota"}:
+            raise ProviderQuota(provider, 429)
+        if "402" in codes:
+            raise ProviderQuota(provider, 402)
+        raise ValueError("El proveedor devolvió un error en la respuesta.")
+
+
 def validate_custom_url(url):
     if not isinstance(url, str) or not url.strip():
         raise ValueError("Indica la URL base del endpoint compatible con OpenAI")
     parsed = urlparse(url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment:
         raise ValueError("URL de API no válida. Usa http:// o https://")
     if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("Por seguridad, HTTP sin cifrar solo se permite en localhost/127.0.0.1")
@@ -221,37 +280,36 @@ def build_messages(job):
             {"role": "user", "content": raw_prompt}
         ]
 
-    # Natural multi-agent chat mode
+    # Natural multi-agent chat mode — static prefix FIRST to maximize OpenAI Prompt Caching hits (90% discount)
+    pol = role_policy(profile)
     sys_lines = [
-        f"Eres @{agent_name} (rol: {profile}) dentro del chat de equipo del proyecto «{project}».",
-        f"Tus instrucciones y especialidad: {instructions}",
+        TOKEN_SAVING_RULES,
+        f"Proyecto: «{project}». Identidad activa: @{agent_name} (rol: {profile} · {pol['title']}).",
+        f"Función principal de tu rol: {pol['mission']}",
+        f"Instrucciones específicas del agente: {instructions}",
     ]
     team = data.get("team") or []
     peers = [t for t in team if t.get("name") and t.get("name") != agent_name]
     if peers:
         roster_txt = ", ".join(f"@{p['name']} ({p.get('profile', 'agente')})" for p in peers)
         sys_lines.append(
-            f"Compañeros disponibles en este mismo chat: {roster_txt}. "
-            "Si necesitas contrastar algo, delegar una revisión o pedir la opinión de un compañero concreto, "
-            "menciónalo escribiendo @Nombre en tu respuesta y el coordinador le cederá el siguiente turno automáticamente. "
-            "No menciones a otro compañero si ya has resuelto la duda por completo."
+            f"Compañeros en sala: {roster_txt}. "
+            "Menciona con @Nombre a otro compañero SOLO si su especialidad es imprescindible para completar la respuesta."
         )
+    sys_lines.append(
+        "Estilo: Responde siempre en español con naturalidad y precisión técnica, como en un chat profesional "
+        "tipo Telegram/WhatsApp. Usa Markdown limpio sin escribir tu propio nombre como prefijo. " + fmt
+    )
+    # Dynamic context at the tail so the static prefix above stays cacheable
     if data.get("task"):
         t = data["task"]
         sys_lines.append(
-            f"Mejora activa en el proyecto: {t.get('id')} · «{t.get('title')}» (fase: {t.get('phase')}, criterios: {'; '.join(t.get('criteria') or [])})."
+            f"Mejora activa: {t.get('id')} · «{t.get('title')}» (fase: {t.get('phase')}, criterios: {'; '.join(t.get('criteria') or [])})."
         )
     attachments = data.get("attachments") or []
     if attachments:
-        att_blocks = []
-        for att in attachments:
-            att_blocks.append(f"--- Archivo referenciado: {att['path']} ---\n{att['content']}")
-        sys_lines.append("Archivos del repositorio adjuntados para consulta de solo lectura:\n" + "\n\n".join(att_blocks))
-    sys_lines.append(
-        "Estilo de comunicación: Responde siempre en español de forma natural, cercana, clara y profesional, "
-        "como en un chat de equipo moderno tipo Telegram o WhatsApp. Puedes usar Markdown limpio (negritas, listas cortas, "
-        "bloques de código concisos). No escribas tu propio nombre como prefijo al empezar. " + fmt
-    )
+        att_blocks = [f"--- #{att['path']} ---\n{att['content']}" for att in attachments]
+        sys_lines.append("Archivos adjuntados (solo lectura):\n" + "\n\n".join(att_blocks))
 
     turns = []
     for item in data.get("conversation") or []:
@@ -290,11 +348,44 @@ def _write_stream(stream_path, text, provider, model):
         pass
 
 
-def _call_openai_compat(url, key, model, sys_msgs, turns, max_tokens, run_id, provider_name, stream_path=None):
+def _extract_usage(usage_obj, model):
+    u = usage_obj or {}
+    p_tok = int(u.get("prompt_tokens") or 0)
+    c_tok = int(u.get("completion_tokens") or 0)
+    t_tok = int(u.get("total_tokens") or (p_tok + c_tok) or 0)
+    details = u.get("prompt_tokens_details") or {}
+    cached = int(details.get("cached_tokens") or u.get("prompt_cache_hit_tokens") or 0)
+    cost = estimate_cost_usd(model, p_tok, c_tok, cached, t_tok)
+    return {
+        "tokens": t_tok or None,
+        "prompt_tokens": p_tok,
+        "completion_tokens": c_tok,
+        "cached_tokens": cached,
+        "cost_usd": cost,
+    }
+
+
+def _build_chat_payload(provider_name, model, messages, max_tokens, stream=False, reasoning_effort=None, include_stream_usage=True):
+    payload = dict(model=model, messages=messages, stream=stream)
+    if uses_max_completion_tokens(provider_name, model):
+        payload["max_completion_tokens"] = max_tokens
+    else:
+        payload["max_tokens"] = max_tokens
+    if reasoning_effort and supports_reasoning_effort(provider_name, model):
+        eff = reasoning_effort
+        if model.lower().startswith(("o3", "o4")) and eff == "minimal":
+            eff = "low"
+        payload["reasoning_effort"] = eff
+    if stream and include_stream_usage and provider_name in ("openai", "deepseek", "openrouter"):
+        payload["stream_options"] = {"include_usage": True}
+    return payload
+
+
+def _call_openai_compat(url, key, model, sys_msgs, turns, max_tokens, run_id, provider_name, stream_path=None, reasoning_effort=None):
     client = _client()
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "DotChat/1.2",
+        "User-Agent": "DotChat/1.3",
     }
     if provider_name == "openrouter":
         headers["HTTP-Referer"] = "https://github.com/Dekaz4/ai-dot-team-kit"
@@ -306,40 +397,48 @@ def _call_openai_compat(url, key, model, sys_msgs, turns, max_tokens, run_id, pr
     use_stream = bool(stream_path)
 
     if use_stream:
-        payload = dict(model=model, messages=messages, max_tokens=max_tokens, stream=True)
+        payload = _build_chat_payload(provider_name, model, messages, max_tokens, True, reasoning_effort, True)
         req = urllib.request.Request(url, headers=headers, data=json.dumps(payload).encode("utf-8"))
         try:
-            with client.open(req, timeout=40) as response:
+            with client.open(req, timeout=45) as response:
                 ctype = (response.headers.get("Content-Type") or "").lower()
                 if "text/event-stream" not in ctype:
                     raw = json.loads(response.read(524288))
-                    text = raw["choices"][0]["message"]["content"] or ""
-                    _write_stream(stream_path, text, provider_name, model)
+                    check_api_response(raw, provider_name)
+                    text = (raw["choices"][0]["message"]["content"] or "").strip()
+                    if not text:
+                        raise ValueError("El proveedor no devolvió texto dentro del límite de salida.")
+                    actual_m = raw.get("model") or model
+                    _write_stream(stream_path, text, provider_name, actual_m)
                     return dict(
                         text=text,
                         request=raw.get("id"),
-                        tokens=(raw.get("usage") or {}).get("total_tokens"),
                         resolved_provider=provider_name,
-                        resolved_model=raw.get("model") or model,
+                        resolved_model=actual_m,
+                        **_extract_usage(raw.get("usage"), actual_m),
                     )
-                chunks, rid, tokens, actual_model, last_flush = [], None, None, model, 0.0
+                chunks, rid, usage_raw, actual_model, last_flush = [], None, None, model, 0.0
+                completed = False
                 for raw_line in response:
                     line = raw_line.decode("utf-8", "replace").strip()
                     if not line or not line.startswith("data:"):
                         continue
                     data_str = line[5:].strip()
                     if data_str == "[DONE]":
+                        completed = True
                         break
                     try:
                         pkt = json.loads(data_str)
                     except ValueError:
                         continue
+                    check_api_response(pkt, provider_name)
                     rid = pkt.get("id") or rid
                     actual_model = pkt.get("model") or actual_model
                     if pkt.get("usage"):
-                        tokens = (pkt.get("usage") or {}).get("total_tokens") or tokens
+                        usage_raw = pkt.get("usage")
                     choices = pkt.get("choices") or []
                     if choices:
+                        completed |= bool(choices[0].get("finish_reason"))
                         delta = choices[0].get("delta") or choices[0].get("message") or {}
                         piece = delta.get("content") or ""
                         if piece:
@@ -349,33 +448,49 @@ def _call_openai_compat(url, key, model, sys_msgs, turns, max_tokens, run_id, pr
                                 _write_stream(stream_path, "".join(chunks), provider_name, actual_model)
                                 last_flush = now
                 full = "".join(chunks).strip()
-                if full:
+                if full and completed:
                     _write_stream(stream_path, full, provider_name, actual_model)
                     return dict(
                         text=full,
                         request=rid,
-                        tokens=tokens,
                         resolved_provider=provider_name,
                         resolved_model=actual_model,
+                        **_extract_usage(usage_raw, actual_model),
                     )
+                raise ValueError("El proveedor no completó la respuesta dentro del límite de salida.")
         except urllib.error.HTTPError as exc:
             if exc.code not in (400, 422):
                 raise
 
-    payload = dict(model=model, messages=messages, max_tokens=max_tokens, stream=False)
-    req = urllib.request.Request(url, headers=headers, data=json.dumps(payload).encode("utf-8"))
-    with client.open(req, timeout=40) as response:
-        data = json.loads(response.read(524288))
-    msg = data["choices"][0]["message"]
-    content = msg.get("content") or ""
-    _write_stream(stream_path, content, provider_name, data.get("model") or model)
-    return dict(
-        text=content,
-        request=data.get("id"),
-        tokens=(data.get("usage") or {}).get("total_tokens"),
-        resolved_provider=provider_name,
-        resolved_model=data.get("model") or model,
-    )
+    # Non-streaming call (or automatic fallback if an optional parameter like reasoning_effort was rejected)
+    eff_chain = []
+    for item in ([reasoning_effort, "low", None] if reasoning_effort else [None]):
+        if item not in eff_chain:
+            eff_chain.append(item)
+    for eff_try in eff_chain:
+        try:
+            payload = _build_chat_payload(provider_name, model, messages, max_tokens, False, eff_try, False)
+            req = urllib.request.Request(url, headers=headers, data=json.dumps(payload).encode("utf-8"))
+            with client.open(req, timeout=45) as response:
+                data = json.loads(response.read(524288))
+            check_api_response(data, provider_name)
+            msg = data["choices"][0]["message"]
+            content = (msg.get("content") or "").strip()
+            if not content:
+                raise ValueError("El proveedor no devolvió texto dentro del límite de salida.")
+            actual_m = data.get("model") or model
+            _write_stream(stream_path, content, provider_name, actual_m)
+            return dict(
+                text=content,
+                request=data.get("id"),
+                resolved_provider=provider_name,
+                resolved_model=actual_m,
+                **_extract_usage(data.get("usage"), actual_m),
+            )
+        except urllib.error.HTTPError as exc:
+            if eff_try is not None and exc.code in (400, 422):
+                continue
+            raise
 
 
 def _call_anthropic(key, model, sys_msgs, turns, max_tokens, stream_path=None):
@@ -401,19 +516,20 @@ def _call_anthropic(key, model, sys_msgs, turns, max_tokens, stream_path=None):
                 resolved_provider="anthropic", resolved_model=data.get("model") or model)
 
 
-def resolve_free_candidates(requested_model=""):
+def resolve_free_candidates(requested_model="", env=None):
     """Build ordered list of free-tier candidates (provider, url, key, model) from environment."""
     candidates = []
-    preferred = os.getenv("DOTCHAT_FREE_PRIMARY", "").strip()
-    or_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    gem_key = os.getenv("GEMINI_API_KEY", "").strip()
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    env = os.environ if env is None else env
+    preferred = env.get("DOTCHAT_FREE_PRIMARY", "").strip()
+    or_key = env.get("OPENROUTER_API_KEY", "").strip()
+    gem_key = env.get("GEMINI_API_KEY", "").strip()
+    groq_key = env.get("GROQ_API_KEY", "").strip()
 
     def add_openrouter():
         if not or_key:
             return
         models = []
-        if requested_model and requested_model not in ("auto", "free") and ("/" in requested_model or requested_model.endswith(":free")):
+        if requested_model == "openrouter/free" or requested_model.endswith(":free"):
             models.append(requested_model)
         for m in ("openrouter/free", "qwen/qwen3-coder:free", "meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free"):
             if m not in models:
@@ -422,17 +538,17 @@ def resolve_free_candidates(requested_model=""):
             candidates.append(("openrouter", URLS["openrouter"], or_key, m))
 
     def add_gemini():
-        if not gem_key:
+        if preferred != "gemini" or not gem_key:
             return
-        models = [requested_model] if requested_model.startswith("gemini-") else []
-        for m in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        models = []
+        for m in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
             if m not in models:
                 models.append(m)
         for m in models:
             candidates.append(("gemini", URLS["gemini"], gem_key, m))
 
     def add_groq():
-        if not groq_key:
+        if preferred != "groq" or not groq_key:
             return
         models = [requested_model] if requested_model in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b") else []
         for m in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
@@ -458,36 +574,44 @@ def resolve_free_candidates(requested_model=""):
     return candidates
 
 
-def request(job):
+def request(job, env=None):
+    env = os.environ if env is None else env
     provider = job["provider"]
     alias = job.get("alias", "DEFAULT")
     stream_path = job.get("stream_file")
     sys_msgs, turns = build_messages(job)
 
     if provider == "free":
-        candidates = resolve_free_candidates((job.get("model") or "").strip())
+        candidates = resolve_free_candidates((job.get("model") or "").strip(), env)
         if not candidates:
             raise ValueError(
-                "Configura al menos una API gratuita ($0) en 🔑 Conexiones API "
-                "(OpenRouter, Google Gemini o Groq) o inicia Ollama en local."
+                "Configura OpenRouter, elige Gemini o Groq como prioritario con tu cuenta gratuita, o inicia Ollama."
             )
-        last_err = None
+        last_err, quota_err, exhausted = None, None, set()
         for prov_name, url, key, model in candidates:
+            if prov_name in exhausted:
+                continue
             try:
                 return _call_openai_compat(
                     url, key, model, sys_msgs, turns, job["max_tokens"], job["run"], prov_name, stream_path
                 )
-            except Exception as exc:
+            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as exc:
                 last_err = exc
-                if isinstance(exc, urllib.error.HTTPError) and exc.code in (401,):
-                    continue
-                continue
-        raise last_err if last_err else ValueError("Ningún modelo gratuito pudo responder ahora.")
+                if isinstance(exc, urllib.error.HTTPError) and exc.code in (402, 429):
+                    exc = ProviderQuota(prov_name, exc.code, exc.headers)
+                if isinstance(exc, ProviderQuota):
+                    quota_err = exc
+                    exhausted.add(prov_name)
+                elif isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403):
+                    exhausted.add(prov_name)
+                if stream_path:
+                    Path(stream_path).unlink(missing_ok=True)
+        raise quota_err or last_err or ValueError("Ningún modelo gratuito pudo responder ahora.")
 
-    env = connection(provider, alias)
-    key = os.getenv(env, "")
+    key_name = connection(provider, alias)
+    key = env.get(key_name, "")
     if provider not in ("ollama", "custom") and not key:
-        raise ValueError("Falta la variable " + env)
+        raise ValueError("Falta la variable " + key_name)
 
     if provider == "lobehub":
         client = _client()
@@ -535,42 +659,66 @@ def request(job):
         raise ValueError("No se pudo confirmar la terminación remota")
 
     if provider == "anthropic":
-        return _call_anthropic(key, job["model"], sys_msgs, turns, job["max_tokens"], stream_path)
+        chosen_m = (job.get("model_candidates") or [job["model"]])[0]
+        if chosen_m in ("auto", ""):
+            chosen_m = "claude-3-5-haiku-latest"
+        return _call_anthropic(key, chosen_m, sys_msgs, turns, job["max_tokens"], stream_path)
 
     if provider == "custom":
-        custom_url = validate_custom_url(os.getenv("DOTCHAT_CUSTOM_URL", "") or job.get("custom_url", ""))
+        custom_url = validate_custom_url(env.get("DOTCHAT_CUSTOM_URL", "") or job.get("custom_url", ""))
         return _call_openai_compat(
             custom_url, key, job["model"], sys_msgs, turns, job["max_tokens"], job["run"], "custom", stream_path
         )
 
     url = URLS[provider]
-    model = job["model"] or PROVIDER_CATALOG[provider]["default_model"]
-    # If openrouter free model hits 429, auto-fallback to openrouter/free meta-router
-    try:
-        return _call_openai_compat(
-            url, key, model, sys_msgs, turns, job["max_tokens"], job["run"], provider, stream_path
-        )
-    except urllib.error.HTTPError as exc:
-        if provider == "openrouter" and exc.code in (429, 503) and model.endswith(":free") and model != "openrouter/free":
+    raw_model = (job.get("model") or "").strip()
+    candidates = list(job.get("model_candidates") or [])
+    if not candidates:
+        if not raw_model or raw_model.lower() in ("auto", "smart"):
+            auto_route = select_route(provider=provider, requested_model="auto", limit_output=job.get("max_tokens", 1200))
+            candidates = auto_route["candidates"]
+        else:
+            candidates = [raw_model]
+            if provider == "openrouter" and raw_model.endswith(":free") and raw_model != "openrouter/free":
+                candidates.append("openrouter/free")
+
+    effort = job.get("reasoning_effort")
+    last_exc = None
+    for idx, cand_model in enumerate(candidates):
+        try:
             return _call_openai_compat(
-                url, key, "openrouter/free", sys_msgs, turns, job["max_tokens"], job["run"], provider, stream_path
+                url,
+                key,
+                cand_model,
+                sys_msgs,
+                turns,
+                job["max_tokens"],
+                job["run"],
+                provider,
+                stream_path,
+                reasoning_effort=effort,
             )
-        raise
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if idx + 1 < len(candidates) and exc.code in (403, 404, 503):
+                continue
+            raise
+    raise last_exc
 
 
-def test_provider_ping(provider, api_key="", model="", custom_url=""):
+def test_provider_ping(provider, api_key="", model="", custom_url="", extra_env=None):
     """Quick live verification from Settings or Agent Profile without saving state."""
     t0 = time.time()
-    old_env = os.environ.copy()
+    env = {**os.environ, **(extra_env or {})}
     try:
         if provider == "free":
             if api_key:
-                os.environ["OPENROUTER_API_KEY"] = api_key
+                env["OPENROUTER_API_KEY"] = api_key
         elif provider not in ("ollama", "bridge"):
             if api_key:
-                os.environ[connection(provider, "DEFAULT")] = api_key
+                env[connection(provider, "DEFAULT")] = api_key
         if custom_url:
-            os.environ["DOTCHAT_CUSTOM_URL"] = custom_url
+            env["DOTCHAT_CUSTOM_URL"] = custom_url
         if provider == "bridge":
             return dict(ok=True, detail="Modo puente manual listo (sin conexión de red).", ms=0)
         chosen = model or PROVIDER_CATALOG.get(provider, {}).get("default_model") or "auto"
@@ -581,19 +729,18 @@ def test_provider_ping(provider, api_key="", model="", custom_url=""):
                 model=chosen,
                 prompt="Responde únicamente con la palabra OK.",
                 system="Responde solo OK.",
-                max_tokens=16,
+                max_tokens=256,
+                reasoning_effort="minimal",
                 run="ping-" + str(int(t0 * 1000)),
                 custom_url=custom_url,
-            )
+            ),
+            env,
         )
         ms = int((time.time() - t0) * 1000)
         used = f"{res.get('resolved_provider', provider)} · {res.get('resolved_model', chosen)}"
         return dict(ok=True, detail=f"Conexión verificada ({ms} ms) usando {used}: «{(res.get('text') or '')[:40].strip()}»", ms=ms)
     except Exception as exc:
-        return dict(ok=False, detail=str(exc) if isinstance(exc, ValueError) else diagnosis(exc))
-    finally:
-        os.environ.clear()
-        os.environ.update(old_env)
+        return dict(ok=False, detail=diagnosis(exc, provider))
 
 
 def cancel_lobe(job):
@@ -615,16 +762,16 @@ def cancel_lobe(job):
     return dict(confirmed=False)
 
 
-def diagnosis(exc):
+def diagnosis(exc, provider="Proveedor"):
     if isinstance(exc, ValueError):
         return str(exc)[:260]
     if isinstance(exc, urllib.error.HTTPError):
+        if exc.code in (402, 429):
+            return str(ProviderQuota(provider, exc.code, exc.headers))
         reason = {
             401: "La clave API no es válida. Revísala en Conexiones API.",
-            402: "La cuenta no tiene saldo para este modelo (ej. DeepSeek/OpenAI requieren saldo; usa un proveedor Gratuito).",
             403: "El proveedor rechazó el acceso a este modelo o región.",
             404: "El modelo o endpoint indicado no existe o cambió de nombre.",
-            429: "Límite gratuito temporal alcanzado (HTTP 429). Prueba otro modelo :free o espera unos segundos.",
             503: "El modelo está saturado temporalmente. Vuelve a intentarlo en unos segundos.",
         }.get(exc.code, "El proveedor no ha podido completar la solicitud.")
         return f"HTTP {exc.code}. {reason}"
@@ -643,9 +790,11 @@ def diagnosis(exc):
 
 
 if __name__ == "__main__":
+    job = {}
     try:
         job = json.load(sys.stdin.buffer)
         result = cancel_lobe(job) if job.get("cancel") else request(job)
     except Exception as exc:
-        result = dict(error=diagnosis(exc))
+        provider = job.get("provider", "") if isinstance(job, dict) else ""
+        result = dict(error=diagnosis(exc, provider if provider in VALID_PROVIDERS else "Proveedor"))
     print(json.dumps(result), flush=True)

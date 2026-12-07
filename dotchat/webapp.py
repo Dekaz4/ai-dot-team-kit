@@ -301,6 +301,7 @@ class ChatBackend:
                 "tokens": d["tokens"],
                 "reserved": d["reserved"],
                 "tools": d["tools"],
+                "cost_usd": round(float(d.get("cost_usd") or 0.0), 5),
             },
             "members": [self.db.members[m] for m in d["members"] if m in self.db.members],
             "default_recipient": {"id": default_mid, "name": default_agent["name"], "provider": default_agent["provider"]}
@@ -310,7 +311,7 @@ class ChatBackend:
             "kit_status": kit_status,
             "task_needs": conf["brief"]["task_needs"] if conf else ["backend"],
             "project_needs": conf["brief"]["needs"] if conf else ["backend"],
-            "work": d.get("work"),
+            "work": {"path": d["work"]["path"]} if d["work"] else None,
             "draft": valid_draft,
             "job_card": job_card,
             "retry": retry_info,
@@ -327,6 +328,8 @@ class ChatBackend:
             active = self.db.rooms.get(self.active_room_id) if self.active_room_id else None
             return {
                 "prefs": self.db.get_prefs(),
+                "budget": self.db.get_budget_summary(),
+                "preferred_provider": self.db.preferred_agent_provider(),
                 "connections": self.db.list_connections(check_ollama=False),
                 "templates": AGENT_TEMPLATES,
                 "roster": list(self.db.members.values()),
@@ -486,6 +489,7 @@ def make_handler(backend, html_renderer):
                             {
                                 "connections": backend.db.list_connections(check_ollama=True),
                                 "prefs": backend.db.get_prefs(),
+                                "budget": backend.db.get_budget_summary(),
                             }
                         )
                 if parsed.path == "/api/file":
@@ -523,24 +527,14 @@ def make_handler(backend, html_renderer):
                     typed_key = (body.get("api_key") or "").strip()
                     custom_url = (body.get("custom_url") or "").strip()
                     model = (body.get("model") or "").strip()
+                    saved_env = {}
                     with backend.lock:
                         if not typed_key and prov not in ("free", "ollama", "bridge"):
                             typed_key, saved_url, _ = backend.db.get_api_key(prov, alias)
                             custom_url = custom_url or saved_url
-                        elif prov == "free" and not typed_key:
-                            # Test with all stored free keys temporarily injected
+                        elif prov == "free":
                             saved_env = backend.db.build_provider_env({"provider": "free", "alias": "DEFAULT"})
-                        else:
-                            saved_env = {}
-                    old = os.environ.copy()
-                    try:
-                        if prov == "free" and not typed_key:
-                            os.environ.update(saved_env)
-                        res = test_provider_ping(prov, typed_key, model, custom_url)
-                    finally:
-                        os.environ.clear()
-                        os.environ.update(old)
-                    return self._json(res)
+                    return self._json(test_provider_ping(prov, typed_key, model, custom_url, saved_env))
 
                 with backend.lock:
                     p = parsed.path
@@ -556,7 +550,22 @@ def make_handler(backend, html_renderer):
 
                     if p == "/api/prefs":
                         prefs = backend.db.set_prefs(**body)
-                        return self._json({"prefs": prefs, "connections": backend.db.list_connections(check_ollama=False)})
+                        return self._json({
+                            "prefs": prefs,
+                            "preferred_provider": backend.db.preferred_agent_provider(),
+                            "budget": backend.db.get_budget_summary(),
+                            "connections": backend.db.list_connections(check_ollama=False),
+                        })
+
+                    if p == "/api/agents/apply-all":
+                        prov = body.get("provider", "openai")
+                        mod = body.get("model", "auto")
+                        count = backend.db.apply_provider_to_all(prov, mod)
+                        for r_id in backend.db.rooms:
+                            backend.broadcast("room_update", {"room_id": r_id})
+                        data = backend.bootstrap(backend.active_room_id)
+                        data["updated_agents"] = count
+                        return self._json(data)
 
                     if p == "/api/connections":
                         prov = body["provider"]
@@ -574,6 +583,7 @@ def make_handler(backend, html_renderer):
                             {
                                 "connections": backend.db.list_connections(check_ollama=True),
                                 "prefs": backend.db.get_prefs(),
+                                "budget": backend.db.get_budget_summary(),
                             }
                         )
 
@@ -676,7 +686,11 @@ def make_handler(backend, html_renderer):
                         return self._json({"error": "Acción desconocida"}, HTTPStatus.NOT_FOUND)
 
                     backend.broadcast("room_update", {"room_id": room.id})
-                    return self._json({"room": backend.serialize_room(room), "rooms": [backend.room_summary(r) for r in backend.db.rooms.values()]})
+                    return self._json({
+                        "room": backend.serialize_room(room),
+                        "rooms": [backend.room_summary(r) for r in backend.db.rooms.values()],
+                        "budget": backend.db.get_budget_summary(),
+                    })
             except Exception as exc:
                 self._json({"error": str(exc)[:320]}, HTTPStatus.BAD_REQUEST)
 

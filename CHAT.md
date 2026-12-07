@@ -5,8 +5,8 @@ Una instalación sirve para todos tus repositorios Git. La aplicación abre una 
 ## Abrir la aplicación
 
 1. En Windows con Python 3.11+, abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA`.
-2. Pulsa **＋ Vincular proyecto Git** y elige cualquier carpeta de código o repositorio Git. Si el repositorio aún no tenía la rama `team-state`, Dot Chat lo inspecciona e incorpora automáticamente en 1 clic, añadiendo un equipo inicial gratuito (*Sofía ✨*, *Iria 👩‍💻* y *Brais 🔍*).
-3. Pulsa **🔑 APIs** arriba a la izquierda para pegar una clave gratuita (\$0, sin tarjeta) de **OpenRouter**, **Google Gemini (AI Studio)** o **Groq**, o usa **Ollama** en local sin clave. Todos los agentes usan por defecto **Gratuito por defecto (Auto-Fallback)**, y al hacer clic en cualquier agente puedes asignarle su propia API (**DeepSeek**, **OpenAI**, **Anthropic**, **Custom OpenAI URL**, etc.) y probar su conexión en vivo.
+2. Pulsa **＋ Vincular proyecto Git** y elige la raíz de un repositorio con un commit inicial. Si aún no usa el kit, Dot Chat inspecciona el proyecto y prepara la configuración y los perfiles iniciales.
+3. Pulsa **🔑 APIs** para configurar tus conexiones. El modo **Gratis** usa modelos gratuitos de **OpenRouter** y **Ollama** local. Puedes incluir **Gemini** o **Groq** como proveedor prioritario si tu cuenta tiene capa gratuita. Al abrir la ficha de un agente puedes asignarle un proveedor explícito y probar su conexión.
 4. Escribe con naturalidad en el chat:
    - Usa **@nombre** para dirigirte a un agente o **@equipo** para iniciar un debate entre todos los especialistas del grupo.
    - Si un agente menciona a otro compañero (`@Brais, ¿cómo ves este caso?`), el coordinador cede la palabra automáticamente (con tope configurable de relevos).
@@ -38,7 +38,7 @@ Los conectores reciben la petición de esa ronda, sus intervenciones, el identif
 
 Comprueba qué agente y proveedor aparecen sobre el cuadro de texto. Fuera de la consulta al equipo, en una conversación sin menciones se elige al responsable de un turno vinculado o al primer participante de desarrollo disponible. Si no lo hay, responde el primer miembro del grupo. Las menciones y las respuestas directas tienen preferencia sobre la consulta automática. Una mención desconocida bloquea el envío. Cuando hay un turno de trabajo pendiente, se conserva la aclaración para el siguiente paso seguro.
 
-Si falla la llamada, el chat muestra el motivo. **Reintentar** vuelve a enviar el último mensaje sin respuesta en el mismo grupo y conserva su número. Cada nueva llamada consume presupuesto. Si está detenido, comprueba que el trabajo anterior ha terminado y pulsa **Reanudar**. Si se agotó el tiempo de una conversación sin tarea, pulsa **Nuevo debate**. El modo **bridge** espera al operador externo y no responde automáticamente. Para conversar directamente, selecciona un agente con una conexión de proveedor configurada. La conversación por sí sola no escribe en el repositorio.
+Si el proveedor devuelve un límite de cuota, el chat lo identifica e indica cuándo reintentar si recibe esa información. **Reintentar** conserva el número del último mensaje sin respuesta. **Nuevo debate** renueva las intervenciones, la reserva de salida y el tiempo de la ronda entre turnos. El historial y los límites de la tarea se conservan. Si hay una ejecución, propuesta o pausa pendiente, resuélvela antes. El modo **bridge** espera al operador externo.
 
 ## Proveedores y privacidad
 
@@ -64,7 +64,7 @@ El adaptador es interno al proceso de escritorio. No abre puertos. Se apoya en l
 - La versión inicial vincula exclusivamente proyectos locales. Si hay estado compartido remoto, usa la CLI con el mismo remoto autorizado. El chat no publica `team-state`.
 - Una tarea, un escritor y un archivo ordinario ya confirmado de hasta 12 000 bytes. Admite .py, .json, .md o .txt y rutas sencillas sin carpetas ocultas. El operador elige el archivo antes del turno. El modelo devuelve contenido, nunca rutas ni comandos. Se usa un índice temporal y una rama chat/CHAT-… con actualización condicional. No se cambia el checkout ni el índice de trabajo.
 - La aplicación compila Python sin ejecutarlo, analiza JSON o comprueba el texto. No confundir estas comprobaciones con las pruebas funcionales específicas del proyecto. Los comandos de pruebas adicionales deben ejecutarse en un entorno autorizado por el revisor. La identidad del dictamen queda fijada. No se puede reasignar editando una conversación.
-- El presupuesto del catálogo mide coste relativo. El cliente reserva por adelantado la salida de cada intervención y limita llamadas, operaciones del adaptador y duración. Por defecto son 12 intervenciones, 600 segundos, 1 500 tokens de salida por llamada y 18 000 reservados en total. A partir de 64 operaciones no se reclama otro turno. Las consultas de estado no consumen llamadas al modelo. La API de LobeHub y el puente no garantizan el máximo de salida. El uso declarado puede incluir entrada. No se deduce un importe monetario. Los fallos consumen reserva. **Nuevo debate** empieza otra ronda solo sin trabajo activo.
+- El presupuesto del catálogo mide coste relativo. Cada ronda tiene límites configurables de intervenciones, salida y tiempo. Las consultas de estado y el cierre en Git no consumen llamadas al modelo. Los fallos consumen reserva. La API de LobeHub y el puente no garantizan el máximo de salida. El gasto mensual que muestra Dot Chat es orientativo. Los proveedores aplican sus propios costes y cuotas.
 
 ## Detener y recuperar
 

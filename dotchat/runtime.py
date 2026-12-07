@@ -10,6 +10,7 @@ import time
 from .store import check, safe, uid
 from .providers import connection
 from .gitops import source, git, apply_edits, MAX_SOURCE_BYTES
+from .router import select_route
 from . import consult
 
 TEAM_MENTIONS = {"equipo", "todos", "team", "all"}
@@ -31,12 +32,11 @@ def extract_json_object(raw):
     return json.loads(text)
 
 
-def extract_file_attachments(room, history):
-    """Allow referencing repository files via #ruta/archivo.ext in recent chat messages."""
+def extract_file_attachments(room, history, message):
+    """Include only files explicitly attached to the human request being sent."""
     seen, attachments = set(), []
-    recent_texts = [x["text"] for x in history[-4:] if x.get("human")]
     refs = []
-    for txt in reversed(recent_texts):
+    for txt in (x["text"] for x in history if x.get("human") and x["id"] == message):
         for match in re.findall(r"(?<![\w/])#([a-zA-Z0-9_][a-zA-Z0-9_./-]{0,180}\.[a-zA-Z0-9]{1,8})", txt):
             if match not in seen:
                 seen.add(match)
@@ -117,13 +117,11 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
     if not w and not d["job"] and d["began"] and time.time() >= d["began"] + limits["seconds"]:
         # Auto-renew idle conversation window when no governed work turn is active
         d["began"] = time.time()
-    check(
-        d["count"] < limits["calls"] and d["reserved"] + limits["output"] <= limits["total"],
-        "Se agotó el presupuesto." + ("" if w else " Pulsa Nuevo debate y vuelve a enviar."),
-    )
+    check(d["count"] < limits["calls"],
+          f"Límite de intervenciones de la ronda ({d['count']}/{limits['calls']}). Pulsa Nuevo debate para continuar.")
     check(
         not d["began"] or time.time() < d["began"] + limits["seconds"],
-        "Tiempo agotado." + ("" if w else " Pulsa Nuevo debate y vuelve a enviar."),
+        "Tiempo de la ronda agotado. Pulsa Nuevo debate para continuar.",
     )
     s = room.status()
     check(not s["paused"], "Proyecto en pausa")
@@ -133,7 +131,7 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         check(
             d["count"] + remaining <= limits["calls"]
             and d["reserved"] + remaining * limits["output"] <= limits["total"],
-            f"La consulta necesita {remaining} intervenciones. Revisa el presupuesto o pulsa Nuevo debate.",
+            f"La consulta necesita {remaining} intervenciones. Pulsa Nuevo debate o ajusta los límites de la ronda.",
         )
     t, phase, instruction = (
         s["task"],
@@ -166,11 +164,58 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
             history.append(dict(id=reply, **json.loads(row[0])))
     else:
         reply = history[-1]["id"] if history else None
+
+    full_chat = [x for x in history if x.get("member") or x.get("human")]
+    atts = extract_file_attachments(room, history, reply) if not (consultation or operational or hop) else []
+    src_code, diff_code, rejections = "", "", 0
+    if operational:
+        src_code = safe(source(room.root, t["head"], w["path"]), max_len=MAX_SOURCE_BYTES + 4000)
+        if phase == "verify":
+            diff_code = git(
+                room.root, "diff", "--no-ext-diff", "--no-textconv", t["base"], t["head"], "--", w["path"]
+            )[:28000]
+        try:
+            _, st_full = room.state()
+            rejections = sum(r["decision"] == "reject" for r in (st_full.get("active") or {}).get("reviews", []))
+        except Exception:
+            rejections = 0
+
+    focus_id = responds_to or reply
+    focus_msg = next((x["text"] for x in reversed(full_chat) if x["id"] == focus_id), "")
+    if not focus_msg and full_chat:
+        focus_msg = full_chat[-1]["text"]
+
+    route = select_route(
+        provider=m["provider"],
+        requested_model=m["model"],
+        profile=m["profile"],
+        phase=phase,
+        consult_step=consultation["step"] if consultation else None,
+        user_text=focus_msg,
+        has_attachments=bool(atts),
+        source_len=len(src_code),
+        diff_len=len(diff_code),
+        rejections=rejections,
+        hop=hop,
+        limit_output=limits["output"],
+    )
+
+    # Adaptive history pruning to save input tokens while keeping the replied message & latest clarifications
+    sliced = full_chat[-route["history_limit"] :] if len(full_chat) > route["history_limit"] else full_chat
+    if reply and not any(x["id"] == reply for x in sliced):
+        target_ev = next((x for x in full_chat if x["id"] == reply), None)
+        if target_ev:
+            sliced = [target_ev, *sliced]
+    if responds_to and not any(x["id"] == responds_to for x in sliced):
+        resp_ev = next((x for x in full_chat if x["id"] == responds_to), None)
+        if resp_ev:
+            sliced = [*sliced, resp_ev]
+    char_cap = 900 if route["tier"] == "nano" else 1600
     context = [
-        dict(id=x["id"], author=x["author"], text=x["text"][:1600], reply=x.get("reply"))
-        for x in history
-        if x.get("member") or x.get("human")
+        dict(id=x["id"], author=x["author"], text=x["text"][:char_cap], reply=x.get("reply"))
+        for x in sliced
     ]
+
     prompt = dict(
         project=d["name"],
         agent=m["name"],
@@ -185,32 +230,39 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
             {
                 "name": room.store.members[k]["name"],
                 "profile": room.store.members[k]["profile"],
-                "specialty": room.store.members[k]["instructions"][:140],
+                "specialty": room.store.members[k]["instructions"][:120],
             }
             for k in d["members"]
         ]
-        atts = extract_file_attachments(room, history)
         if atts:
             prompt["attachments"] = atts
     if operational:
         prompt["file"] = w["path"]
-        prompt["source"] = safe(source(room.root, t["head"], w["path"]), max_len=MAX_SOURCE_BYTES + 4000)
+        prompt["source"] = src_code
         if phase == "execute":
-            instruction = (
-                'Propón el cambio solicitado. Responde SOLO JSON válido con '
-                '{"text":"explicación breve","content":"archivo completo actualizado"} '
-                'o {"text":"explicación breve","edits":[{"search":"fragmento exacto actual","replace":"nuevo fragmento"}]}'
-            )
+            if len(src_code.splitlines()) > 45:
+                instruction = (
+                    'Propón el cambio ahorrando tokens de salida: usa bloques quirúrgicos '
+                    '{"text":"explicación breve","edits":[{"search":"líneas exactas actuales","replace":"líneas nuevas"}]} '
+                    '(o "content" solo si reescribes casi todo el archivo).'
+                )
+            else:
+                instruction = (
+                    'Propón el cambio solicitado. Responde SOLO JSON válido con '
+                    '{"text":"explicación breve","edits":[{"search":"fragmento exacto actual","replace":"nuevo fragmento"}]} '
+                    'o {"text":"explicación breve","content":"archivo completo actualizado"}'
+                )
         else:
-            prompt["diff"] = git(
-                room.root, "diff", "--no-ext-diff", "--no-textconv", t["base"], t["head"], "--", w["path"]
-            )[:28000]
+            prompt["diff"] = diff_code
             instruction = (
-                'Revisa el diff y los criterios. Responde SOLO JSON válido con '
+                'Revisa el diff y los criterios con concisión. Responde SOLO JSON válido con '
                 '{"text":"pruebas y motivos","decision":"approve o reject","sha":"SHA completo de task.head"}'
             )
     if consultation:
         instruction = consult.prepare(room, consultation, prompt)
+    effective_max = min(limits["output"], route["max_tokens"])
+    check(d["reserved"] + effective_max <= limits["total"],
+          "Límite de salida de la ronda alcanzado. Pulsa Nuevo debate para continuar.")
     prompt["format"] = instruction
     text = json.dumps(prompt, ensure_ascii=False)
     check(len(text) < 180000, "Contexto demasiado largo")
@@ -236,9 +288,13 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         hop=hop,
         human=room.last_human(),
         prompt=text,
-        max_tokens=limits["output"],
+        max_tokens=effective_max,
         provider=m["provider"],
-        model=m["model"],
+        model=route["primary_model"] if m["provider"] != "free" else m["model"],
+        model_candidates=route["candidates"] if m["provider"] != "free" else [],
+        reasoning_effort=route["reasoning_effort"],
+        route_tier=route["tier"],
+        route_reason=route["reason"],
         alias=m["alias"],
         custom_url=m.get("custom_url", ""),
         version=m["version"],
@@ -247,7 +303,7 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         job.update(consult=consultation, sha=consultation["sha"], responds_to=prompt["reply"])
     d["count"] += 1
     d["began"] = d["began"] or time.time()
-    d["reserved"] += limits["output"]
+    d["reserved"] += effective_max
     d["job"] = job
     room.save()
     return job
@@ -316,18 +372,19 @@ def receive(room, result):
     if job["phase"]:
         reply = extract_json_object(raw_text)
         check(isinstance(reply, dict), "Se esperaba una entrega estructurada")
-        text = safe(reply["text"])
+        raw_exp = (reply.get("text") or reply.get("explanation") or "Propuesta preparada para revisión.").strip()
+        text = safe(raw_exp)
+        reply["text"] = text
         if job["phase"] == "execute":
             w = room.d["work"]
             if "edits" in reply and "content" not in reply:
                 base_src = source(room.root, job["sha"], w["path"])
                 reply["content"] = apply_edits(base_src, reply["edits"])
-            if "files" in reply and isinstance(reply["files"], dict):
-                for fp, fc in reply["files"].items():
-                    safe(fp)
-                    safe(fc, max_len=MAX_SOURCE_BYTES + 4000)
-            else:
-                safe(reply["content"], max_len=MAX_SOURCE_BYTES + 4000)
+            if "files" in reply:
+                files = reply.pop("files")
+                check(isinstance(files, dict) and set(files) == {w["path"]}, "La entrega debe limitarse al archivo autorizado")
+                reply["content"] = files[w["path"]]
+            safe(reply["content"], max_len=MAX_SOURCE_BYTES + 4000)
         else:
             check(
                 reply["sha"] == job["sha"] and reply["decision"] in ("approve", "reject"),
@@ -351,6 +408,10 @@ def receive(room, result):
         consult.advance(room, turn)
     used_provider = result.get("resolved_provider") or job["provider"]
     used_model = result.get("resolved_model") or job["model"]
+    cost_usd = float(result.get("cost_usd") or 0.0)
+    cached_tok = int(result.get("cached_tokens") or 0)
+    d["cost_usd"] = round(float(d.get("cost_usd") or 0.0) + cost_usd, 6)
+    room.store.record_spend(cost_usd=cost_usd, tokens=tokens or 0, cached_tokens=cached_tok, model=used_model)
     event_id = room.event(
         m["name"],
         text,
@@ -359,6 +420,10 @@ def receive(room, result):
         member=m["id"],
         provider=used_provider,
         model=used_model,
+        route_tier=job.get("route_tier"),
+        route_reason=job.get("route_reason"),
+        cost_usd=cost_usd,
+        cached_tokens=cached_tok,
         alias=job["alias"],
         version=job["version"],
         reply=job["reply"],
@@ -504,6 +569,7 @@ class Supervisor:
             "partial": partial,
             "provider": prov,
             "model": mod,
+            "route_reason": job.get("route_reason", ""),
             "reply": job.get("responds_to") or job.get("reply"),
             "queued": queued,
         }
