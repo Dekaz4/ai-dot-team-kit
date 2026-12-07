@@ -11,7 +11,7 @@ from dotkit.cli import dispatch
 from dotkit.config import check, digest, make_config
 from dotkit.inspection import _LANG, _SENSITIVE, _SKIP, _git
 from dotkit.selection import CATALOG, TeamBudgetError
-from .store import AGENT_TEMPLATES, safe
+from .store import AGENT_TEMPLATES, AVATAR_PALETTE, safe
 
 
 def _slug(text):
@@ -319,6 +319,36 @@ def _bound(room, profiles):
     return choices
 
 
+_ASSIGNED = "Trabaja solo en las fases asignadas y comunica únicamente acciones verificadas."
+_AVATARS = {
+    "ux": ("🎨", "#db2777"), "systems": ("⚙️", "#475569"), "architecture": ("📐", "#7c3aed"),
+    "mobile": ("📱", "#4f46e5"), "graphics": ("🖌️", "#b45309"), "performance": ("⚡", "#ca8a04"),
+    "docs": ("📚", "#0284c7"), "data": ("📊", "#0d9488"), "game": ("🎮", "#9333ea"),
+    "coordinacion-de-agentes": ("🧭", "#0369a1"), "seleccion-de-modelos": ("🧠", "#6d28d9"),
+    "transacciones-sqlite": ("🗃️", "#047857"), "transmision-de-eventos-sse": ("📡", "#2563eb"),
+}
+
+
+def _identity(key):
+    family = SPECIALTIES.get(key, (None, key))[1]
+    template = next((t for t in AGENT_TEMPLATES if t["profile"] == family), None)
+    fallback = (template["avatar"], template["color"]) if template else _AVATARS.get(family, ("", ""))
+    return _AVATARS.get(key, fallback)
+
+
+def _instructions(profile, *, advisor=False, persona=""):
+    if advisor:
+        return ("Asesora solo en lectura. Devuelve un diagnóstico con evidencia. "
+                "No implementes, apruebes, delegues ni solicites más agentes. "
+                f"Especialidad de la consulta · {profile['name']}.")[:2000]
+    if "verify" in profile["phases"]:
+        mode = "Revisa de forma independiente el cambio exacto. Señala fallos reproducibles y pruebas pendientes."
+    else:
+        mode = _ASSIGNED
+    return " ".join(filter(None, (persona, profile["responsibility"], profile["deliverable"],
+                                  profile["activate"], mode)))[:2000].strip()
+
+
 def _member(room, key, profile, *, advisor=False, connection=None):
     store = room.store
     template = next((t for t in AGENT_TEMPLATES if t["profile"] == key), {})
@@ -331,15 +361,12 @@ def _member(room, key, profile, *, advisor=False, connection=None):
     while name.casefold() in names:
         i += 1
         name = base[:26] + str(i)
-    mode = ("Asesora solo en lectura. Devuelve un diagnóstico con evidencia. "
-            "No implementes, apruebes, delegues ni solicites más agentes." if advisor else
-            "Trabaja solo en las fases asignadas y comunica únicamente acciones verificadas.")
-    instructions = " ".join((profile["responsibility"], profile["deliverable"], profile["activate"]))
+    avatar, color = _identity(key)
     link = connection or {}
     return store.member(name, key, link.get("provider", store.preferred_agent_provider()),
                         link.get("alias", "DEFAULT"), link.get("model", "auto"),
-                        (mode + " " + instructions)[:2000], custom_url=link.get("custom_url", ""),
-                        avatar=template.get("avatar", ""), color=template.get("color", ""))
+                        _instructions(profile, advisor=advisor, persona=template.get("instructions", "")),
+                        custom_url=link.get("custom_url", ""), avatar=avatar, color=color)
 
 
 def isolate_member(room, mid):
@@ -356,7 +383,7 @@ def isolate_member(room, mid):
     for x in room.d.get("specialists", []):
         if x["mid"] == mid:
             x["mid"] = copy
-    room.d["draft"] = None
+    room.d.update(draft=None, permission=None)
     room.save()
     return copy
 
@@ -393,8 +420,7 @@ def ensure_team(store, room):
                          and s["mid"] in store.members and s.get("persistent")), None)
         if previous and previous["mid"] not in room.d["members"]:
             mid = previous["mid"]
-            store.update_member(mid, instructions=" ".join((profile["responsibility"], profile["deliverable"],
-                                                           profile["activate"]))[:2000])
+            store.update_member(mid, instructions=_instructions(profile))
         else:
             mid = _member(room, role, profile, connection=connection)
         room.attach(mid)
@@ -534,12 +560,78 @@ def _reconfigure(room, current, brief, snap, reason):
           "Cambió el proyecto mientras se analizaba el equipo.")
     op = "team-" + digest([status["state_commit"], brief, reason])[:28]
     dispatch(room.root, "reteam", dict(op=op, reason=reason, brief=brief), remote=room.d["remote"])
-    room.d["draft"] = None
+    room.d.update(draft=None, permission=None)
     room.event("Dekaz", reason, key=room.id + "-" + op, team_change=True)
     return True
 
 
-def reassess(room, objective="", *, capacity=None):
+def _profile_changes(member, profiles, vacancies, default_provider):
+    """Repair legacy placeholders without replacing a person's custom prompt or connection."""
+    current = member["profile"]
+    text = member["instructions"]
+    generic = not text.strip() or text == f"Especialista con perfil {current}. Colabora de forma clara y rigurosa."
+    template = next((t for t in AGENT_TEMPLATES if text == t["instructions"]
+                     or generic and _slug(member["name"]) == _slug(t["name"])), None)
+    role = current
+    # Older rooms put several unrelated starter templates under the same compound kit role.
+    # Correct their specialties before filling vacancies, otherwise a second Sofia is created.
+    if current in ("chat-local", "invitado", ""):
+        if template:
+            role = template["profile"]
+        elif generic and current not in profiles:
+            role = next((r for r in vacancies if "execute" in profiles[r]["phases"]), current)
+    profile = profiles.get(role) or CATALOG.get(role)
+    if not profile and role in SPECIALTIES:
+        profile = _profile(role)
+    updates = {"profile": role, "provider": member.get("provider") or default_provider,
+               "model": member.get("model") or "auto", "alias": member.get("alias") or "DEFAULT"}
+    if profile:
+        original = " ".join((profile["responsibility"], profile["deliverable"], profile["activate"]))
+        managed = generic or text in (original, (_ASSIGNED + " " + original)[:2000])
+        if managed or (template and template["profile"] == role):
+            persona = template["instructions"] if template else ""
+            updates["instructions"] = _instructions(profile, persona=persona)
+        avatar, color = _identity(role)
+        previous = (member.get("avatar"), member.get("color"))
+        replace_defaults = (managed or template is not None) and previous in AVATAR_PALETTE
+        if avatar and (replace_defaults or not member.get("avatar")):
+            updates["avatar"] = avatar
+        if color and (replace_defaults or not re.fullmatch(r"#[0-9a-fA-F]{6}", member.get("color") or "")):
+            updates["color"] = color
+    return {k: v for k, v in updates.items() if v != member.get(k)}
+
+
+def _configure_agents(room, revision):
+    """Only a deliberate team analysis may revise existing room-local cards."""
+    profiles = _between(room)["profiles"]
+    store = room.store
+    existing = list(room.d["members"])
+    vacancies = dict.fromkeys(profiles)
+    for key in _bound(room, profiles):
+        vacancies.pop(key)
+    default_provider = store.preferred_agent_provider()
+    changed = []
+    for mid in existing:
+        updates = _profile_changes(store.members[mid], profiles, vacancies, default_provider)
+        if not updates:
+            continue
+        local = isolate_member(room, mid)
+        member = store.update_member(local, **updates)
+        vacancies.pop(member["profile"], None)
+        changed.append("@" + member["name"])
+    ensure_team(store, room)
+    total = len(room.d["members"])
+    created = total - len(existing)
+    if changed or created:
+        room.d["permission"] = None
+    room.d["agent_setup"] = dict(total=total, updated=len(changed), created=created,
+                                 preserved=len(existing) - len(changed), revision=revision)
+    if changed:
+        room.event("Dekaz", "He actualizado las fichas de " + ", ".join(changed)[:4000] + ".",
+                   team_change=True)
+
+
+def reassess(room, objective="", *, capacity=None, configure_agents=False):
     """Refresh the project scope and honor an explicit approval of the computed minimum."""
     c = _between(room)
     old = c["brief"]
@@ -567,10 +659,16 @@ def reassess(room, objective="", *, capacity=None):
                 raise
             brief["budget"] = capacity
             _reconfigure(room, c, brief, snap, reason)
-    ensure_team(room.store, room)
+    if configure_agents:
+        _configure_agents(room, snap["commit"])
+    else:
+        ensure_team(room.store, room)
     room.d.update(managed_team=True, team_scan=snap["commit"])
     room.save()
-    return describe_team(room)
+    result = describe_team(room)
+    if configure_agents:
+        result["agent_setup"] = room.d["agent_setup"]
+    return result
 
 
 def refresh_if_changed(room):

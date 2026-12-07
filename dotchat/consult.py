@@ -1,18 +1,40 @@
-"""One supervised, read-only consultation shared by all rooms and connectors."""
+"""Inspect a pinned tree and compare a bounded group of findings in one consultation."""
+import ast
+from collections import Counter, defaultdict, deque
+from io import StringIO
 import json
 from pathlib import PurePosixPath
 import re
 import subprocess
+import tokenize
 import unicodedata
 
 from dotkit.config import plan_for
 from dotkit.engine import assignment
 from dotkit.inspection import _git, _LANG, _SENSITIVE, _SKIP
 from .evidence import is_test_file, signals, validate_change
-from .gitops import git, source
+from .gitops import git, source, valid_relpath
 from .store import check, safe
 
 _DOCS = {"md": "Markdown", "rst": "reStructuredText", "txt": "Texto"}
+_AREAS = {"mutable-default": "Estado compartido", "timeout": "Procesos", "silent-except": "Gestión de errores",
+          "docstring": "Documentación", "todo": "Pendientes", "sample": "Exploración",
+          "blocking-async": "Concurrencia", "network-timeout": "Conexiones", "query-loop": "Base de datos",
+          "async-foreach": "Concurrencia", "repeated-scan": "Rendimiento"}
+_MAX_OPTIONS = 4
+
+
+def delegation_requested(text):
+    """A search can be delegated by preference. Questions and inspections stay read-only."""
+    if "?" in text or "¿" in text:
+        return False
+    query = " ".join(text.casefold().strip(" ¡.!").split())
+    return bool(re.fullmatch(
+        r"(?:dekaz,? )?(?:por favor,? )?(?:busca|buscad|encuentra|prop[oó]n(?:me)?|proponed|"
+        r"(?:quiero|necesito) que (?:busques|propongas)) "
+        r"(?:(?:la |las |una |unas |otra |otras |alguna |algunas |varias |nuevas? |m[aá]s )?"
+        r"(?:siguientes? |primeras? )?mejoras?)(?: (?:para|en) (?:este |el |mi )?"
+        r"(?:proyecto|c[oó]digo|repo(?:sitorio)?|chat|app))?(?:,? por favor)?", query))
 
 
 def execute_requested(text):
@@ -30,9 +52,13 @@ def execute_requested(text):
 
 
 def requested(text):
-    if execute_requested(text) or verification_requested(text):
+    if execute_requested(text) or verification_requested(text) or delegation_requested(text):
         return True
     text = " ".join(text.casefold().strip(" ¿¡.!?").split())
+    if text in ("solo analiza", "sólo analiza", "solo revisa", "sólo revisa"):
+        return True
+    if text.startswith("puedes buscar "):
+        return delegation_requested("busca " + text[len("puedes buscar "):])
     return bool(re.fullmatch(
         r"(?:dekaz,? )?(?:por favor,? )?(?:puedes? |quiero que |vamos a )?(?:"
         r"(?:sigue |contin[uú]a )?(?:mejorando|mejora|mejorar|mejores|mejorad|mej[oó]ralo)"
@@ -41,7 +67,7 @@ def requested(text):
         r"(?: (?:en )?(?:el |este |mi )?(?:proyecto|c[oó]digo|chat|repo(?:sitorio)?))?"
         r"|(?:busca|prop[oó]n(?:me)?|prepara|sugiere|buscad|dame) (?:la |una |otra |alguna )?(?:siguiente |primera )?mejoras?"
         r"(?: (?:para|en) (?:este |el |mi )?proyecto)?"
-        r"|(?:analiza|revisa|revisad|analizar|revisar) (?:este |el |mi )?(?:proyecto|c[oó]digo|repo(?:sitorio)?)"
+        r"|(?:s[oó]lo )?(?:analiza|revisa|revisad|analizar|revisar) (?:este |el |mi )?(?:proyecto|c[oó]digo|repo(?:sitorio)?)"
         r"(?:, elige el equipo adecuado)?"
         r"(?: (?:y |para )(?:busca|prepara|prop[oó]n|buscar|proponer) (?:una |la primera )?mejoras?)?)"
         r"(?:,? por favor)?", text))
@@ -61,8 +87,9 @@ def team(room, message):
     check(not status["task"], "Ya hay una mejora activa. Consulta el turno en Estado y versiones.")
     config = state["config"]
     sha = git(room.root, "rev-parse", "refs/heads/" + status["target"])
-    report = inspect(room.root, sha, include_docs="docs" in config["brief"]["needs"],
-                     withdrawn=state.get("withdrawn", ()))
+    candidates = inspect_candidates(room.root, sha, include_docs="docs" in config["brief"]["needs"],
+                                    withdrawn=state.get("withdrawn", ()), history=state.get("history", ()))
+    report = candidates[0]
     needs = task_needs(room, report)
     plan = plan_for(config, needs)
     members = room.store.members
@@ -78,7 +105,7 @@ def team(room, message):
     reviewer = choose([plan["verify"]])
     check(lead != reviewer, "Falta una revisión independiente.")
     return dict(message=message, lead=lead, reviewer=reviewer, step=0, state=status["state_commit"],
-                sha=sha, report=report, needs=needs)
+                sha=sha, report=report, candidates=candidates, needs=needs)
 
 
 def validate(room, turn, status):
@@ -173,10 +200,104 @@ def _withdrawn_findings(repo, withdrawn):
     return excluded
 
 
-def inspect(repo, sha, *, include_docs=False, withdrawn=()):
+_REVIEW = {
+    "blocking-async": (96, "Una función asíncrona llama directamente a una operación síncrona que puede bloquearla.",
+                       "Evitar bloqueos del bucle de eventos", "Medir la latencia con dos tareas concurrentes"),
+    "network-timeout": (88, "Una petición de red no declara un plazo de espera local.",
+                        "Comprobar cómo se limita la espera de red", "Simular un servidor lento y comprobar el límite efectivo"),
+    "query-loop": (78, "Un bucle ejecuta una consulta SQL en cada iteración que alcanza la llamada.",
+                   "Medir si conviene agrupar consultas", "Comparar consultas y tiempos con lotes de dos tamaños"),
+    "repeated-scan": (76, "Dentro del bucle se vuelve a recorrer la misma colección.",
+                      "Reducir recorridos repetidos al crecer los datos", "Medir el coste con el doble de elementos"),
+    "async-foreach": (82, "Hay una llamada a forEach con una función asíncrona.",
+                      "Comprobar si el llamador necesita esperar al lote", "Simular un rechazo y una finalización tardía"),
+}
+
+
+def _review_signals(lang, body):
+    """Discussion only. Never prescribe a patch from an unverified performance hypothesis."""
+    if lang in {"JavaScript", "JSX", "TypeScript", "TSX"}:
+        for line, text in enumerate(body.splitlines(), 1):
+            if re.match(r"^\s*[\w$.]+\.forEach\s*\(\s*async\b", text):
+                yield "async-foreach", line
+    if lang != "Python":
+        return
+    try:
+        stack = [(ast.parse(body), False, ())]
+    except (SyntaxError, ValueError, RecursionError):
+        return
+    while stack:
+        node, asynchronous, loops = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            asynchronous, loops = isinstance(node, ast.AsyncFunctionDef), ()
+        if (isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.iter, ast.Name)
+                and node.iter.id in loops):
+            yield "repeated-scan", node.iter.lineno
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            module = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
+            method = node.func.attr
+            request = (module == "requests" and method in {"get", "put", "post", "delete", "request", "patch", "head"}
+                       or method == "urlopen" and isinstance(node.func.value, ast.Attribute)
+                       and node.func.value.attr == "request" and isinstance(node.func.value.value, ast.Name)
+                       and node.func.value.value.id == "urllib")
+            if asynchronous and (request or module == "time" and method == "sleep"
+                                 or module == "subprocess" and method in {"run", "call", "check_call", "check_output"}):
+                yield "blocking-async", node.lineno
+            elif request and not any(k.arg in (None, "timeout") for k in node.keywords) and len(node.args) < 3:
+                yield "network-timeout", node.lineno
+            elif loops and method == "execute" and node.args and isinstance(node.args[0], ast.Constant) and re.match(
+                    r"(?i)^\s*SELECT\b", str(node.args[0].value)):
+                yield "query-loop", node.lineno
+        loop_body = set(node.body) if isinstance(node, (ast.For, ast.AsyncFor, ast.While)) else ()
+        iterator = getattr(getattr(node, "iter", None), "id", None)
+        for child in reversed(list(ast.iter_child_nodes(node))):
+            stack.append((child, asynchronous, loops + (iterator,) if child in loop_body else loops))
+
+
+def _proposals(path, lang, body, sha):
+    comments = None
+    for rank, report in _reports(path, lang, body, sha):
+        if report["rule"] == "todo" and lang == "Python":
+            # A marker inside a regular expression or sample string isn't a pending task.
+            if comments is None:
+                try:
+                    comments = {t.start[0] for t in tokenize.generate_tokens(StringIO(body).readline)
+                                if t.type == tokenize.COMMENT and re.search(r"\b(?:TODO|FIXME)\b", t.string)}
+                except (tokenize.TokenError, IndentationError):
+                    comments = set()
+            if report["line"] not in comments:
+                continue
+        if report["rule"] == "silent-except" and report["anchor"] in ("", "Name(id='Exception', ctx=Load())"):
+            rank += 16
+        yield rank, report
+    if is_test_file(path):
+        return
+    for rule, line in _review_signals(lang, body):
+        score, fact, goal, verification = _REVIEW[rule]
+        yield score, dict(rule=rule, fact=fact, goal=goal, title=f"{goal} · línea {line}", line=line,
+                          path=path, language=lang, sha=sha, symbol="", is_test=False, actionable=False,
+                          criteria=[verification, "Contrastar la hipótesis antes de diseñar el cambio"])
+
+
+def _recent_timeouts(repo, history):
+    """Favor another module after recent fixes to a test harness, without excluding regressions."""
+    recent = Counter()
+    for task in history[-3:]:
+        if not task["title"].startswith("Limitar la espera del proceso"):
+            continue
+        try:
+            paths = git(repo, "diff", "--name-only", "-z", "--no-ext-diff", task["base"], task["head"], raw=True)
+            recent.update(p for p in paths.decode("utf8").split("\0") if p and is_test_file(p))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+    return recent
+
+
+def inspect_candidates(repo, sha, *, include_docs=False, withdrawn=(), history=()):
     excluded_assignments = {assignment(task) for task in withdrawn}
     excluded_findings = _withdrawn_findings(repo, withdrawn)
-    entries = []
+    recent = _recent_timeouts(repo, history)
+    modules = defaultdict(deque)
     for row in _git(repo, "ls-tree", "-rlz", sha).split(b"\0"):
         if not row.startswith((b"100644 blob ", b"100755 blob ")):
             continue
@@ -190,17 +311,21 @@ def inspect(repo, sha, *, include_docs=False, withdrawn=()):
                 or any(part.startswith(".") or part in _SKIP for part in file.parts)
                 or not path.isprintable() or len(path) > 200):
             continue
-        entries.append((is_test_file(path), int(size) > 12000, path, lang, oid))
-    check(entries, "No hay código versionado apto para la inspección local. Revisa el alcance del proyecto.")
-    # Bound each Git response and the total work of this interactive check; surface partial coverage.
-    entries.sort()
-    best, rank, count = None, -100, 0
-    limit = 256
-    for offset in range(0, min(len(entries), limit), 32):
+        modules[file.parts[:-1][:2]].append((path, lang, oid))
+    check(modules, "No hay código versionado apto para la inspección local. Revisa el alcance del proyecto.")
+    # Visit distinct modules before exhausting one large directory.
+    pending = deque(modules.values())
+    entries, groups, count = [], {}, 0
+    while pending and len(entries) < 256:
+        group = pending.popleft()
+        entries.append(group.popleft())
+        if group:
+            pending.append(group)
+    for offset in range(0, len(entries), 32):
         batch = entries[offset:offset + 32]
         data = _git(repo, "cat-file", "--batch", data=b"".join(row[-1] + b"\n" for row in batch))
         cursor = 0
-        for _, _, path, lang, oid in batch:
+        for path, lang, oid in batch:
             end = data.index(b"\n", cursor)
             header = data[cursor:end].split()
             check(header[:2] == [oid, b"blob"], "No se pudo verificar el archivo local.")
@@ -211,20 +336,64 @@ def inspect(repo, sha, *, include_docs=False, withdrawn=()):
                 if "\0" in body or not body.strip():
                     continue
                 safe(body, max_len=64000)
-                for score, report in _reports(path, lang, body, sha):
-                    if (score > rank and _finding_identity(report) not in excluded_findings
-                            and (not excluded_assignments or assignment(report) not in excluded_assignments)):
-                        rank, best = score, report
+                editable = valid_relpath(path)
+                for score, report in _proposals(path, lang, body, sha):
+                    if (_finding_identity(report) in excluded_findings
+                            or excluded_assignments and assignment(report) in excluded_assignments):
+                        continue
+                    rule = report["rule"]
+                    key = (rule, report["is_test"])
+                    report.update(area=_AREAS[rule], editable=editable and rule not in _REVIEW,
+                                  priority="high" if score >= 80 else "medium" if score >= 45 else "low")
+                    # Prefer an equivalent finding outside the files just addressed.
+                    rank = score - (30 * recent[path] if rule == "timeout" else 0)
+                    previous = groups.get(key)
+                    if not previous or (report["editable"], rank) > (previous[1]["editable"], previous[0]):
+                        report["occurrences"] = previous[1]["occurrences"] + 1 if previous else 1
+                        groups[key] = rank, report
+                    else:
+                        previous[1]["occurrences"] += 1
                 count += 1
             except (ValueError, RecursionError):
                 continue
-    check(best, "No se encontró una muestra de código legible y segura para esta consulta.")
-    try:
-        safe(source(repo, sha, best["path"]), max_len=64000)
-        best["editable"] = True
-    except ValueError:
-        best["editable"] = False
-    return dict(best, count=count, partial=count < len(entries))
+    check(groups, "No se encontró una muestra de código legible y segura para esta consulta.")
+    ranked = [report for _, report in sorted(groups.values(), key=lambda pair: -pair[0])]
+    options = [r for r in ranked if r["rule"] != "sample" and not (r["is_test"] and r["rule"] == "docstring")]
+    if not options:
+        options = ranked[:1]
+    primary = next((r for r in options if r["actionable"] and r["editable"] and r["rule"] != "docstring"), options[0])
+    if primary["editable"]:
+        # The editor is stricter than the scanner. Preserve a readable inspection
+        # if its independent access to the versioned source fails.
+        try:
+            safe(source(repo, sha, primary["path"]), max_len=64000)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            primary["editable"] = False
+    options = [primary] + [r for r in options if r is not primary]
+    seen, distinct, rest = set(), [], []
+    for report in options:
+        (rest if report["rule"] in seen else distinct).append(report)
+        seen.add(report["rule"])
+    return [dict(r, count=count, partial=bool(pending) or count < len(entries))
+            for r in (distinct + rest)[:_MAX_OPTIONS]]
+
+
+def inspect(repo, sha, *, include_docs=False, withdrawn=()):
+    return inspect_candidates(repo, sha, include_docs=include_docs, withdrawn=withdrawn)[0]
+
+
+def _shortlist(turn):
+    """Keep the local evidence visible in chat, separate from what providers receive."""
+    options = turn.get("candidates") or [turn["report"]]
+    lines = []
+    for index, item in enumerate(options, 1):
+        priority = {"high": "alta", "medium": "media", "low": "baja"}.get(item.get("priority"))
+        count = item.get("occurrences", 1)
+        label = f" · prioridad {priority}" if priority else ""
+        if count > 1 and item.get("rule") != "sample":
+            label += f" · {count} casos similares"
+        lines.append(f"{index}. {item['goal']}{label}\n{item['path']} · línea {item['line']}")
+    return "\n".join(lines)
 
 
 def prepare(room, turn, prompt):
@@ -239,30 +408,45 @@ def prepare(room, turn, prompt):
     prompt["reply"] = prompt["conversation"][-1]["id"]
     if "report" not in turn:  # Existing queued consultations may predate the initial inspection.
         state = room.state()[1]
-        turn["report"] = inspect(room.root, turn["sha"], withdrawn=state.get("withdrawn", ()))
+        turn["candidates"] = inspect_candidates(room.root, turn["sha"], withdrawn=state.get("withdrawn", ()),
+                                                history=state.get("history", ()))
+        turn["report"] = turn["candidates"][0]
     report = turn["report"]
     if not turn.get("inspected"):
         coverage = " · muestra parcial" if report.get("partial") else ""
-        room.event("Inspección local", f"{turn['sha'][:10]} · {report['count']} archivos{coverage} · "
-                   f"{report['path']} · línea {report['line']}\n{report['fact']}",
+        visible = ("goal", "area", "path", "line", "priority", "occurrences", "actionable", "editable")
+        options = [{k: r[k] for k in visible if k in r} for r in turn.get("candidates", ())]
+        room.event("Inspección local", f"{turn['sha'][:10]} · {report['count']} archivos{coverage}\n" + _shortlist(turn),
                    key=f"inspect-{message}", inspection=True, revision=turn["sha"], exit_code=0,
-                   path=report["path"], line=report["line"])
+                   path=report["path"], line=report["line"], options=options)
         turn["inspected"] = True
     # A strict allowlist keeps future metadata, symbols, paths and source out of the consultation.
-    prompt["evidence"] = {k: report[k] for k in ("fact", "goal", "criteria", "line", "language",
-                                                 "is_test", "count", "partial") if k in report}
+    fields = ("fact", "goal", "language", "is_test", "priority", "occurrences", "actionable")
+    prompt["evidence"] = {k: report[k] for k in (*fields, "criteria", "line", "count", "partial") if k in report}
+    options = turn.get("candidates", [])[1:_MAX_OPTIONS]
+    if options:
+        prompt["alternatives"] = [dict(number=i, **{k: item[k] for k in fields if k in item})
+                                  for i, item in enumerate(options, 2)]
     prompt["revision"] = turn["sha"][:10]
     prompt["role_context"] = prompt.pop("instructions")
-    action = (
-        f"Explica brevemente el indicio detectado en la inspección local y pide a @{peer} que contraste "
-        "un riesgo concreto. Si no hay indicios claros, dile qué convendría aclarar.",
-        f"Responde a @{peer} con tu criterio. Indica si se trata de una prueba o de código de aplicación, "
-        "qué podría fallar y cómo comprobarlo. Distingue una hipótesis de un fallo demostrado.",
-        f"Retoma lo que dijo @{peer}. Propón en primera persona un cambio acotado y cómo comprobarás ambos "
-        "criterios. Si falta evidencia, di qué queda por contrastar. El chat mostrará la ruta."
-    )[step]
+    if step == 0:
+        action = (("Compara la opción 1 de evidence con la alternativa de mayor impacto. Explica qué priorizarías y por qué. "
+                   if options else "Explica el indicio principal sin inventar alternativas. ")
+                  + f"Pide a @{peer} que contraste un riesgo concreto.")
+    elif step == 1:
+        action = (f"Responde a @{peer} con criterio independiente. "
+                  + ("Contrasta su prioridad con otra opción. " if options else "")
+                  + "Distingue prueba y aplicación, indica el riesgo y cómo comprobarlo. Solo si falta evidencia esencial "
+                  "o hay un riesgo concreto que impide ejecutar la opción 1, empieza por [REVISAR] y explica el motivo. "
+                  "Tu opinión técnica no autoriza ninguna acción.")
+    elif turn.get("review_block"):
+        action = f"Recoge la objeción de @{peer}. Indica cómo despejarla antes de editar y qué otra línea conviene estudiar."
+    else:
+        action = (f"Retoma el argumento de @{peer}. Explica cómo comprobar los dos criterios de la opción 1. "
+                  + ("Señala qué alternativa investigar después y por qué. " if options else "")
+                  + "Si falta evidencia, di qué queda por contrastar. El chat mostrará la ruta.")
     return ("Escribe en español como en un chat de equipo, sin encabezado, saludo ni Markdown, "
-            "en una o dos frases. No repitas el mensaje anterior ni pidas archivos al usuario. "
+            "en dos o tres frases. No repitas el mensaje anterior ni pidas archivos al usuario. "
             "Solo se ha realizado la inspección estática de la evidencia. No afirmes que has modificado "
             "el código, ejecutado pruebas, confirmado un fallo o aprobado una entrega. " + action)
 
@@ -312,7 +496,7 @@ def chat_text(room, turn, text):
     supported = [part for part in parts if _PROPOSED_CHECK.match(part) and not _claims_action(part)]
     remaining = " ".join(supported)
     return remaining if remaining and not _claims_action(remaining) else (
-        "Puedo explicar cómo comprobarlo. Pulsa «Buscar una mejora» para inspeccionar el proyecto."
+        "Para inspeccionar el proyecto, abre el menú + y elige «Revisar sin hacer cambios»."
     )
 
 

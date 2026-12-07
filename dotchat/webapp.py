@@ -295,6 +295,7 @@ class ChatBackend:
         return {
             "automation": info,
             "team": team,
+            "agent_setup": d.get("agent_setup"),
             "team_assessment": {"revision": conf["inspected"], "risk": conf["brief"]["risk"],
                                 "complexity": conf["brief"]["complexity"]} if conf else None,
             "id": room.id,
@@ -338,8 +339,7 @@ class ChatBackend:
             data = self.serialize_room(active) if active else None
             names = {k: v["name"] for k, v in CATALOG.items()}
             if data:
-                names.update({p["profile"]: p["profile"].replace("-", " ").capitalize()
-                              for p in data["team"] if p["profile"] not in names})
+                names.update({p["profile"]: p["role_name"] for p in data["team"]})
             return {
                 "prefs": self.db.get_prefs(),
                 "budget": self.db.get_budget_summary(),
@@ -564,7 +564,13 @@ def make_handler(backend, html_renderer):
                         return self._json(backend.bootstrap(room.id))
 
                     if p == "/api/prefs":
+                        was_delegated = backend.db.get_prefs().get("delegated") is True
                         prefs = backend.db.set_prefs(**body)
+                        current = backend.db.rooms.get(body.get("room_id"))
+                        if current and not was_delegated and prefs["delegated"] is True:
+                            automation.accept_pending(current)
+                        for rid in backend.db.rooms:
+                            backend.broadcast("room_update", {"room_id": rid})
                         return self._json({
                             "prefs": prefs,
                             "preferred_provider": backend.db.preferred_agent_provider(),
@@ -661,7 +667,7 @@ def make_handler(backend, html_renderer):
                               and body.get("expected_task") == (status["task"] or {}).get("id")
                               and body.get("expected_run") == observed_run
                               and body.get("expected_op") == (d.get("pending") or [None, {}])[1].get("op")
-                              and body.get("expected_message") == (d.get("permission") or d.get("draft") or {}).get("message"),
+                              and body.get("expected_message") == (d.get("draft") or {}).get("message"),
                               "Esta tarjeta ya no corresponde al turno actual. Se ha actualizado la sala.")
 
                     if p == "/api/send":
@@ -672,8 +678,10 @@ def make_handler(backend, html_renderer):
                         mode = body.get("mode", "inspect")
                         if mode == "team":
                             backend.sv.send(room, "@equipo Revisemos juntos el estado actual y propongamos mejoras concretas.")
+                        elif mode == "search":
+                            backend.sv.send(room, "Busca mejoras")
                         else:
-                            backend.sv.send(room, "Revisa el código y propón una mejora")
+                            backend.sv.send(room, "Revisa el código")
                     elif p == "/api/retry":
                         backend.sv.retry(room, int(body["message_id"]))
                     elif p == "/api/stop":
@@ -694,11 +702,14 @@ def make_handler(backend, html_renderer):
                     elif p == "/api/work/auto":
                         automation.start(room, authorize=body.get("authorize") is True, sha=body.get("sha"), path=body.get("path"))
                     elif p == "/api/work/team":
+                        objective = (body.get("objective") or "").strip()[:1600]
                         try:
-                            teams.reassess(room, (body.get("objective") or "").strip()[:1600],
-                                           capacity=body.get("capacity"))
+                            teams.reassess(room, objective, capacity=body.get("capacity"), configure_agents=True)
                         except TeamBudgetError as exc:
-                            return self._json({"team_budget": {"current": exc.budget, "minimum": exc.minimum}})
+                            if not automation.delegated(room):
+                                return self._json({"team_budget": {"current": exc.budget, "minimum": exc.minimum}})
+                            # Planning points only. Keep the provider, round limits and user keys unchanged.
+                            teams.reassess(room, objective, capacity=exc.minimum, configure_agents=True)
                     elif p == "/api/work/cancel":
                         automation.cancel_permission(room, body["sha"], body["path"])
                     elif p == "/api/work/retry":
@@ -741,6 +752,11 @@ def make_handler(backend, html_renderer):
                         return self._json({"error": "Acción desconocida"}, HTTPStatus.NOT_FOUND)
 
                     backend.broadcast("room_update", {"room_id": room.id})
+                    if p == "/api/work/team":
+                        fresh = backend.bootstrap(room.id)
+                        return self._json({"room": fresh["active_room"], "rooms": fresh["rooms"],
+                                           "roster": fresh["roster"], "catalog_profiles": fresh["catalog_profiles"],
+                                           "budget": fresh["budget"]})
                     return self._json({
                         "room": backend.serialize_room(room),
                         "rooms": [backend.room_summary(r) for r in backend.db.rooms.values()],

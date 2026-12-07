@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from dotchat.gitops import git
-from dotchat.store import StoreDB
+from dotchat.store import AGENT_TEMPLATES, StoreDB
 from dotchat import teams
 from dotkit.cli import dispatch
 from dotkit.config import plan_for
@@ -60,6 +60,80 @@ class AutomaticTeams(unittest.TestCase):
         self.assertEqual(profiles["frontend"]["model"], "gpt-5-mini")
         self.assertEqual((profiles["systems"]["provider"], profiles["systems"]["alias"], profiles["systems"]["model"]),
                          ("openai", "EQUIPO", "auto"))
+
+    def test_explicit_analysis_repairs_legacy_cards_without_changing_project_authority(self):
+        repo = self.project("chat", {"view.html": "<button>Guardar</button>"})
+        inspection = dispatch(repo, "inspect", target="main")
+        brief = teams.build_brief(repo, "Chat", inspection, "main")
+        brief["catalog"]["chat-local"] = dict(deepcopy(CATALOG["backend"]), name="Chat local",
+                                              skills=["frontend", "backend", "systems"], phases=["execute"])
+        brief["require"] = ["chat-local"]
+        dispatch(repo, "adopt", {"op": "legacy-base", "brief": brief})
+        room = self.db.register_or_adopt(repo)
+        config = room.state()[1]["config"]
+        plan = plan_for(config, ["frontend"])
+        original = teams.bindings_for(room, plan)
+        self.assertEqual(set(original), {"chat-local", "review"})
+        self.db.update_member(original["review"], instructions="Revisa el caso de teclado primero.",
+                              model="fijo", provider="bridge", alias="QA", avatar="🧪", color="#115577")
+        reviewer = deepcopy(self.db.members[original["review"]])
+        legacy = {}
+        for template in AGENT_TEMPLATES:
+            if template["profile"] in ("product", "frontend", "security"):
+                mid = self.db.member(template["name"], "chat-local", "openai", "EQUIPO", "auto",
+                                     template["instructions"], avatar=template["avatar"], color=template["color"])
+                legacy[template["profile"]] = mid
+                room.attach(mid)
+        teams.refresh_if_changed(room)
+        self.assertTrue(all(self.db.members[m]["profile"] == "chat-local" for m in legacy.values()))
+        room.d["permission"] = {"message": 1}
+        info = teams.reassess(room, configure_agents=True)["agent_setup"]
+        self.assertEqual((info["updated"], info["created"], info["total"], info["preserved"]), (3, 0, 5, 2))
+        self.assertEqual(room.d["agent_setup"], info)
+        self.assertIsNone(room.d["permission"])
+        for role, mid in legacy.items():
+            card = self.db.members[mid]
+            self.assertEqual(card["profile"], role)
+            self.assertIn(CATALOG[role]["deliverable"], card["instructions"])
+            self.assertEqual((card["provider"], card["alias"], card["model"]), ("openai", "EQUIPO", "auto"))
+        self.assertEqual(self.db.members[original["review"]], reviewer)
+        self.assertEqual(teams.bindings_for(room, plan), original)
+        self.assertEqual(set(room.status()["available"]), set(original))
+        before = deepcopy(self.db.members)
+        info = teams.reassess(room, configure_agents=True)["agent_setup"]
+        self.assertEqual((info["updated"], info["preserved"]), (0, 5))
+        self.assertEqual(self.db.members, before)
+
+    def test_explicit_analysis_reuses_shared_template_locally_before_filling_vacancies(self):
+        first = self.db.register_or_adopt(self.project("first", {"view.html": "<p>Texto</p>"}),
+                                          attach_starter_team=False)
+        second = self.db.register_or_adopt(self.project("second", {"guide.md": "Texto"}),
+                                           attach_starter_team=False)
+        template = next(t for t in AGENT_TEMPLATES if t["profile"] == "frontend")
+        shared = self.db.member("Sofia", "invitado", instructions=template["instructions"],
+                                avatar="🌻", color="#124578")
+        first.attach(shared)
+        second.attach(shared)
+        unchanged = deepcopy(self.db.members[shared])
+        first.d.update(draft={"message": 12}, permission={"message": 12})
+        setup = teams.reassess(first, configure_agents=True)["agent_setup"]
+        self.assertEqual((setup["created"], setup["updated"], setup["total"]), (1, 1, 2))
+        self.assertIsNone(first.d["draft"])
+        self.assertIsNone(first.d["permission"])
+        self.assertEqual(second.d["members"], [shared])
+        self.assertEqual(self.db.members[shared], unchanged)
+        cards = {self.db.members[m]["profile"]: self.db.members[m] for m in first.d["members"]}
+        self.assertEqual(set(cards), {"frontend", "review"})
+        sofia = cards["frontend"]
+        self.assertNotEqual(sofia["id"], shared)
+        self.assertEqual((sofia["name"], sofia["avatar"], sofia["color"]), ("Sofia", "🌻", "#124578"))
+        self.assertEqual(sofia["provider"], "free")
+        self.assertIn("UX/UI", sofia["instructions"])
+        self.assertIn("independiente", cards["review"]["instructions"])
+        first.d.update(draft={"message": 14}, permission={"message": 14})
+        first.new_discussion()
+        self.assertIsNone(first.d["draft"])
+        self.assertIsNone(first.d["permission"])
 
     def test_analysis_updates_size_without_replacing_explicit_models(self):
         repo = self.project("analysis-scale", {"module0/app.py": "value = 1\n"})

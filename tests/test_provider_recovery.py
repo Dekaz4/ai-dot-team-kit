@@ -141,6 +141,10 @@ class ProviderRecovery(unittest.TestCase):
         self.assertEqual((analysis["primary_model"], analysis["max_tokens"], analysis["reasoning_effort"]),
                          ("gpt-6.2-astra", 1500, "low"))
         self.assertEqual(route(consult_step=1, finding_rule="timeout")["primary_model"], "gpt-6.2-sol")
+        self.assertEqual(route(consult_step=0, candidate_count=3)["primary_model"], "gpt-6.2-sol")
+        self.assertEqual(route(consult_step=1, candidate_count=3, project_risk="high",
+                               finding_rule="timeout")["primary_model"], "gpt-6.2-astra")
+        self.assertEqual(route(consult_step=2, candidate_count=3)["primary_model"], "gpt-6.2-sol")
         self.assertEqual(route(phase="execute", project_complexity="high", source_len=80000,
                                finding_rule="timeout")["primary_model"], "gpt-6.2-sol")
         self.assertEqual(route(phase="verify", task_needs=("identidad-y-acceso",),

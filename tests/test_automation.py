@@ -66,6 +66,83 @@ class Workflow(unittest.TestCase):
     def patch(self, num):
         self.answer(dict(text="Propuesta",content=self.code.replace("True)","True, timeout="+str(num)+")")))
 
+    def delegated_debate(self, objection=False):
+        self.db.set_prefs(auto_work=True, delegated=True)
+        self.sv.send(self.r, "Busca mejoras")
+        self.assertTrue(self.r.d["job"]["consult"]["delegated_search"])
+        self.answer("@Lua, ¿qué indicio priorizarías?")
+        self.answer("[REVISAR] Falta comprobar la compatibilidad." if objection else "Acotaría la llamada lenta.")
+        self.answer("La primera opción es comprobable.")
+        self.assertIsNone(self.r.d.get("permission"))
+
+    def test_delegated_search_reviews_and_integrates_only_the_checked_revision(self):
+        self.delegated_debate()
+        self.assertTrue(self.r.d["work"]["delegated"])
+        self.assertEqual(self.until("execute")["mid"], self.a)
+        self.patch(10)
+        review = self.until("verify")
+        self.assertEqual(review["mid"], self.b)
+        self.assertEqual(git(self.repo,"rev-parse","HEAD"), self.head)
+        self.answer(dict(text="Correcto", decision="approve", sha=review["sha"]))
+        for _ in range(4):
+            if not self.r.d["work"]:
+                break
+            self.sv.tick(self.r)
+        self.assertIsNone(self.r.d["work"])
+        self.assertEqual(git(self.repo,"rev-parse","HEAD"), review["sha"])
+        self.assertEqual(self.r.status()["last_closure"]["approved"], review["sha"])
+        self.assertFalse(any("El permiso vale" in e["text"] or "Preparar mejora" in e["text"] for e in self.r.events()))
+
+    def test_delegated_scope_change_stays_on_branch(self):
+        self.delegated_debate()
+        self.until("execute")
+        self.answer(dict(text="Ajuste", content=self.code.replace("True)", "True, timeout=10)") + "other = 42\n"))
+        review = self.until("verify")
+        self.answer(dict(text="Aprobado", decision="approve", sha=review["sha"]))
+        self.until("close")
+        info = ChatBackend(self.db).serialize_room(self.r)["automation"]
+        self.assertTrue(info["can_integrate"])
+        self.assertIn("impact_reason", self.r.d["work"])
+        self.assertEqual(git(self.repo,"rev-parse","HEAD"), self.head)
+
+    def test_review_objection_stops_delegated_work(self):
+        self.delegated_debate(objection=True)
+        self.assertIsNone(self.r.d["work"])
+        self.assertIsNone(self.r.d["draft"])
+        self.assertIn("Aplazo", self.r.events()[-1]["text"])
+        self.assertEqual(self.r.d["count"], 3)
+
+    def test_second_search_never_interrupts_work_and_revocation_stops_the_next_call(self):
+        self.delegated_debate()
+        job = self.until("execute")
+        message = self.r.last_human()
+        for query in ("Busca mejoras", "Revisa el código"):
+            with self.assertRaisesRegex(ValueError, "conserva el turno"):
+                self.sv.send(self.r, query)
+        self.assertEqual(message, self.r.last_human())
+        self.db.set_prefs(delegated=False)
+        self.patch(10)
+        self.assertEqual(self.r.d["job"]["run"], job["run"])
+        self.assertEqual(self.r.d["job"]["state"], "ready")
+        self.assertFalse(self.r.d["work"]["auto"])
+        self.assertFalse(self.sv.tick(self.r))
+        self.assertEqual(git(self.repo,"rev-parse","HEAD"), self.head)
+
+    def test_delegation_respects_read_only_and_saved_revocation(self):
+        self.db.set_prefs(auto_work=True, delegated=True)
+        self.sv.send(self.r, "Solo revisa el código")
+        for text in ("Consulta", "Riesgo", "Propuesta"):
+            self.answer(text)
+        self.assertIsNone(self.r.d["work"])
+        self.assertIsNone(self.r.d.get("permission"))
+        self.db.set_prefs(delegated=False)
+        self.sv.send(self.r, "Dale")
+        self.assertEqual(self.r.d["permission"]["path"], "api.py")
+        self.db.set_prefs(delegated=True)
+        automation.accept_pending(self.r)
+        self.assertTrue(self.r.d["work"]["delegated"])
+        self.assertIsNone(self.r.d.get("permission"))
+
     def test_followups_use_the_inspection_and_keep_file_permission_explicit(self):
         message = self.sv.send(self.r, "Compruébalo entonces")
         self.assertEqual(self.r.d["job"]["consult"]["message"], message)

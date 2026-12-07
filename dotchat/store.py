@@ -87,6 +87,7 @@ DEFAULT_PREFS = {
     "theme": "pastel",
     "auto_handoff": True,
     "auto_work": True,
+    "delegated": None,  # Unset until a local operator chooses a policy.
     "max_hops": 3,
 }
 
@@ -199,6 +200,8 @@ class StoreDB:
             prefs["theme"] = updates["theme"]
         if "auto_work" in updates:
             prefs["auto_work"] = updates["auto_work"] is True
+        if "delegated" in updates:
+            prefs["delegated"] = updates["delegated"] is True
         if "auto_handoff" in updates:
             prefs["auto_handoff"] = bool(updates["auto_handoff"])
         if "max_hops" in updates:
@@ -668,7 +671,7 @@ class Room:
               "Resuelve la pausa, la entrega o la ejecución pendiente antes de renovar la ronda.")
         if d["work"]:
             self.current()
-        d.update(count=0, tokens=0, reserved=0, began=None, queue=[], draft=None)
+        d.update(count=0, tokens=0, reserved=0, began=None, queue=[], draft=None, permission=None)
         if not st["task"]:
             d["tools"] = 0
         self.event("Sistema", "Nuevo debate iniciado. Se conservan el historial y el estado de la tarea.")

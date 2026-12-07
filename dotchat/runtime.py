@@ -136,7 +136,8 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         consult.validate(room, consultation, s)
         remaining = 3 - consultation["step"]
         needed_output = sum(
-            min(consultation_output_cap(room.store.members[consult.participant(consultation, step)]["provider"], step),
+            min(consultation_output_cap(room.store.members[consult.participant(consultation, step)]["provider"], step,
+                                        len(consultation.get("candidates", ()))),
                 limits["output"])
             for step in range(consultation["step"], 3)
         )
@@ -208,6 +209,7 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         profile=m["profile"],
         phase=phase,
         consult_step=consultation["step"] if consultation else None,
+        candidate_count=len((consultation or {}).get("candidates", ())),
         user_text=focus_msg,
         has_attachments=bool(atts),
         source_len=len(src_code),
@@ -500,7 +502,12 @@ def receive(room, result):
                 text = reply["decision"] + " · " + reply["sha"] + "\n" + text
         job.update(answer=reply, state="ready")
     else:
-        text = consult.chat_text(room, job.get("consult"), safe(raw_text))
+        discussion = job.get("consult")
+        if discussion and discussion["step"] == 1 and raw_text.lstrip().startswith("[REVISAR]"):
+            # A review objection may stop a proposal. Conversation can never grant permission.
+            discussion["review_block"] = True
+            raw_text = raw_text.lstrip()[len("[REVISAR]"):].strip() or "Falta confirmar el alcance de esta propuesta."
+        text = consult.chat_text(room, discussion, safe(raw_text))
         d["job"] = None
     tokens = result.get("tokens")
     rid = result.get("request")
@@ -543,23 +550,10 @@ def receive(room, result):
     job["event"] = event_id
     if turn and turn["step"] == 2:
         report = turn["report"]
-        detail = (
-            "He localizado el punto que debe comprobar el equipo." if turn.get("execute") and d.get("draft") == turn else
-            "Pulsa Preparar mejora para confirmar el borrador."
-            if d.get("draft") == turn
-            else "Solo lectura. El adaptador no admite editar este archivo."
-            if not report["editable"]
-            else "Hay un mensaje posterior. Pide otra revisión para preparar el cambio."
-        )
-        room.event(
-            "Propuesta local",
-            f"{report['path']} · línea {report['line']} · {job['sha'][:10]}\n{detail}",
-            inspection=True,
-            path=report["path"],
-            line=report["line"],
-            editable=report["editable"],
-            revision=job["sha"],
-        )
+        if d.get("draft") != turn:
+            detail = ("Conservo el análisis en el chat. El archivo solo admite lectura."
+                      if not report["editable"] else "Hay un mensaje posterior. No he iniciado el cambio.")
+            automation.announce(room, detail, reply=turn["message"], revision=job["sha"])
         try:
             automation.draft_ready(room, turn)
         except (ValueError, RuntimeError, OSError) as exc:
@@ -692,6 +686,13 @@ class Supervisor:
         status_message = automation.progress(room, text, reply)
         if status_message is not None:
             return status_message
+        if not reply and consult.requested(text):
+            # A second search must not count as a clarification of a job in progress.
+            check(not any(room.d.get(k) for k in ("work", "job", "queue", "pending", "blocked")),
+                  "El equipo ya tiene una intervención pendiente. Se conserva el turno actual.")
+            status = room.status()
+            check(not (status["task"] or status["running"] or status["paused"]),
+                  "Hay una tarea o una pausa en el proyecto. Se conserva el turno actual.")
         check(not (room.d.get("job") or {}).get("candidate"),
               "Recupera la entrega guardada antes de enviar otro mensaje. No se ha iniciado ninguna llamada.")
         message = room.human(text, reply)
@@ -754,7 +755,8 @@ class Supervisor:
                     from .teams import refresh_if_changed
                     refresh_if_changed(room)
                 turn = consult.team(room, message)
-                turn["execute"] = consult.execute_requested(text) and room.store.get_prefs()["auto_work"]
+                turn["delegated_search"] = automation.delegated(room) and consult.delegation_requested(text)
+                turn["execute"] = (turn["delegated_search"] or consult.execute_requested(text)) and room.store.get_prefs()["auto_work"]
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                 return delivery_error(room, str(exc) if isinstance(exc, ValueError) else "Revisa el estado local.")
         else:

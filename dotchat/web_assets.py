@@ -516,6 +516,27 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 .team-profile .avatar-circle { width: 32px; height: 32px; font-size: 15px; flex-shrink: 0; }
 .team-profile .member-name { overflow-wrap: anywhere; flex-wrap: wrap; }
 .team-profile .member-sub { white-space: normal; overflow-wrap: anywhere; }
+.team-model { display: block; color: var(--accent); font-size: 11px; font-weight: 600; margin-top: 2px; }
+#btnTeamAnalysis { width: 100%; margin-top: 10px; padding: 10px; }
+#teamAnalysisHelp { line-height: 1.5; margin-bottom: 0; }
+.review-options { display: grid; gap: 9px; margin-top: 10px; }
+.review-option { padding: 9px 11px; border-radius: 12px; background: var(--input-bg); min-width: 0; }
+.review-option strong { display: block; margin: 4px 0; line-height: 1.4; overflow-wrap: anywhere; }
+.review-option small { font-size: 11.5px; color: var(--muted); }
+.review-option .review-priority { color: var(--accent); font-weight: 700; }
+.review-option code { display: block; overflow-wrap: anywhere; font-size: 11.5px; }
+#delegationHint { color: var(--accent); font-weight: 600; margin: 0 0 8px; }
+#agAssignment {
+  border-radius: 14px; padding: 12px 14px; margin-bottom: 16px; background: var(--accent-soft);
+  line-height: 1.45; font-size: 13px; overflow-wrap: anywhere;
+}
+#agAssignment .ag-role { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; justify-content: space-between; }
+#agAssignment .ag-connection { font-weight: 600; font-size: 12px; background: var(--card-bg); padding: 3px 9px; border-radius: 12px; }
+#agAssignment .ag-specialty { margin-top: 4px; font-size: 12px; }
+#modalAgent .field { min-width: 0; }
+#modalAgent .modal-head h2 { overflow-wrap: anywhere; }
+#modalAgent .modal-close { flex-shrink: 0; }
+#agInstructions { line-height: 1.5; resize: vertical; min-height: 90px; }
 .team-now { color: var(--accent); font-weight: 700; font-size: 11.5px; }
 #drawerMembers { max-height: 36vh; overflow: auto; }
 #drawerWorkBox .card-actions button { width: 100%; }
@@ -817,7 +838,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
       </div>
       <div class="header-actions">
         <button class="hdr-btn" id="btnTeamDebate" title="Debate abierto entre todos los agentes del grupo">💬 @equipo</button>
-        <button class="hdr-btn" id="btnConsultCode" title="Inspeccionar repositorio y proponer mejora">🔍 Revisar repo</button>
+        <button class="hdr-btn" id="btnConsultCode" title="Comparar oportunidades y aplicar la política de coordinación">🔍 Buscar mejoras</button>
         <button class="hdr-btn" id="btnRetryTop" style="display:none">↻ Reintentar</button>
         <button class="hdr-btn danger" id="btnStopResume" style="display:none">⏹ Detener</button>
         <button class="hdr-btn icon-only" id="btnToggleLogs" title="Mostrar u ocultar eventos técnicos de Git/Kit">🧾</button>
@@ -843,7 +864,8 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
         <div class="quick-menu" id="plusMenu">
           <div class="quick-menu-item" data-act="attach-file">📎 Adjuntar #archivo del repo</div>
           <div class="quick-menu-item" data-act="team-round">🤝 Pedir debate a @equipo</div>
-          <div class="quick-menu-item" data-act="inspect-code">🔍 Consultar mejora de código</div>
+          <div class="quick-menu-item" data-act="search-code">🔍 Buscar mejoras</div>
+          <div class="quick-menu-item" data-act="inspect-code">Revisar sin hacer cambios</div>
           <div class="quick-menu-item" data-act="new-work">🚀 Iniciar Nueva mejora guiada</div>
           <div class="quick-menu-item" data-act="new-debate">🧹 Reiniciar contador de debate</div>
         </div>
@@ -887,8 +909,8 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
       <div class="team-tabs" id="teamTabs" role="group" aria-label="Participación en el proyecto"></div>
       <div id="drawerMembers"></div>
       <div id="drawerNeeds"></div>
-      <button class="btn-secondary" id="btnTeamAnalysis" style="width:100%;margin-top:8px">Analizar equipo</button>
-      <div class="work-note" id="teamAnalysisHelp"></div>
+      <button class="btn-primary" id="btnTeamAnalysis" aria-describedby="teamAnalysisHelp">Analizar equipo y ajustar agentes</button>
+      <div class="work-note" id="teamAnalysisHelp" aria-live="polite"></div>
     </div>
 
     <div class="drawer-section">
@@ -896,6 +918,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
         <span>Mejora de código</span>
         <span id="kitPhaseBadge" class="chip-api-tag">Libre</span>
       </div>
+      <div id="delegationHint" class="work-note" hidden>Delegado a Dekaz · solo revisas cambios importantes</div>
       <div id="drawerWorkBox" aria-live="polite"></div>
     </div>
 
@@ -933,7 +956,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
             <label>Modo por defecto al crear agentes</label>
             <select id="prefDefaultProvider">
               <option value="auto">Automático (modo Gratis)</option>
-              <option value="openai">OpenAI Smart Auto (Nano / Mini / o4-mini / GPT-5)</option>
+              <option value="openai">OpenAI Auto · Luna, Sol y Astra</option>
               <option value="free">Gratuito por defecto (Auto-Fallback $0)</option>
               <option value="gemini">Google Gemini Smart Auto</option>
               <option value="deepseek">DeepSeek Smart Auto</option>
@@ -964,7 +987,9 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 
       <div class="provider-card">
         <label><input type="checkbox" id="prefAutoWork" checked> <strong>Coordinar automáticamente las mejoras que encargue</strong></label>
-        <p class="work-note">Al pedir «Mejorad este proyecto», el equipo podrá preparar el cambio en una rama y revisarlo. Tú decides cuándo integrarlo. Si desactivas esta opción, podrás iniciar el trabajo desde una propuesta.</p>
+        <p class="work-note">El equipo prepara el cambio en una rama y otro agente lo revisa. Si desactivas la coordinación, las búsquedas se quedan en propuestas.</p>
+        <label><input type="checkbox" id="prefDelegated"> <strong>Delegar las decisiones en Dekaz para todos los proyectos</strong></label>
+        <p class="work-note">Con la coordinación activa, «Buscar mejoras» permite enviar el archivo y sus cambios a las conexiones de los agentes. Puede consumir saldo. Dekaz integra localmente las correcciones comprobadas y te reserva los cambios importantes o de alcance incierto. No publica en GitHub.</p>
       </div>
       <div id="connectionsList"></div>
     </div>
@@ -977,14 +1002,14 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 
 <!-- MODAL 2: Add / Edit Agent & Per-Agent API Override -->
 <div class="modal-backdrop" id="modalAgent">
-  <div class="modal-card">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="agentModalTitle">
     <div class="modal-head">
       <h2 id="agentModalTitle">✨ Configurar Agente</h2>
-      <button class="modal-close" data-close="modalAgent">✕</button>
+      <button class="modal-close" data-close="modalAgent" aria-label="Cerrar">✕</button>
     </div>
     <div class="modal-body">
       <div id="agentTemplatesSection">
-        <div class="drawer-label">Añadir especialista en 1 clic (con modelo gratuito)</div>
+        <div class="drawer-label">Añadir especialista con la conexión predeterminada</div>
         <div class="template-grid" id="agentTemplatesGrid"></div>
         <div id="existingRosterBox" style="margin-bottom:14px;display:none">
           <label style="font-size:12px;font-weight:700;display:block;margin-bottom:5px">O reutilizar agente de otro proyecto:</label>
@@ -997,53 +1022,54 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
       </div>
 
       <input type="hidden" id="agMid">
+      <div id="agAssignment" hidden></div>
       <div class="grid-2">
         <div class="field">
-          <label>Nombre del agente (sin espacios)</label>
-          <input type="text" id="agName" placeholder="Ej: Sofia, Iria, Brais">
+          <label for="agName">Nombre del agente (sin espacios)</label>
+          <input type="text" id="agName" maxlength="32" placeholder="Sofia, Iria, Brais">
         </div>
         <div class="field">
-          <label>Avatar y Color</label>
+          <label for="agAvatar">Avatar y color</label>
           <div style="display:flex;gap:8px">
             <input type="text" id="agAvatar" value="✨" style="width:64px;text-align:center;font-size:18px">
-            <input type="color" id="agColor" value="#8b5cf6" style="height:40px;padding:3px;cursor:pointer">
+            <input type="color" id="agColor" aria-label="Color del agente" value="#8b5cf6" style="height:40px;padding:3px;cursor:pointer">
           </div>
         </div>
       </div>
 
       <div class="grid-2">
         <div class="field">
-          <label>Rol en el equipo</label>
+          <label for="agProfile">Rol en el equipo</label>
           <select id="agProfile"></select>
         </div>
         <div class="field">
-          <label>API para este agente</label>
+          <label for="agProvider">API para este agente</label>
           <select id="agProvider"></select>
         </div>
       </div>
 
       <div class="grid-2">
         <div class="field">
-          <label>Modelo</label>
+          <label for="agModel">Modelo</label>
           <input type="text" id="agModel" list="agModelSuggestions" placeholder="auto / openrouter/free">
           <datalist id="agModelSuggestions"></datalist>
           <small id="agProviderHint">Por defecto usa el modelo gratuito activo con auto-fallback.</small>
         </div>
         <div class="field">
-          <label>Alias de clave</label>
+          <label for="agAlias">Alias de clave</label>
           <input type="text" id="agAlias" value="DEFAULT" placeholder="DEFAULT">
           <small>Usa DEFAULT o un alias distinto por cuenta.</small>
         </div>
       </div>
 
       <div class="field" id="agCustomUrlWrap" style="display:none">
-        <label>Base URL compatible con OpenAI</label>
+        <label for="agCustomUrl">URL compatible con OpenAI</label>
         <input type="text" id="agCustomUrl" placeholder="http://127.0.0.1:1234/v1/chat/completions">
       </div>
 
       <div class="field">
-        <label>Personalidad, instrucciones y especialidad</label>
-        <textarea id="agInstructions" rows="3" placeholder="Indica cómo debe colaborar, revisar o programar este agente..."></textarea>
+        <label for="agInstructions">Personalidad, instrucciones y especialidad</label>
+        <textarea id="agInstructions" rows="4" maxlength="2000" placeholder="Indica cómo debe colaborar, revisar o programar este agente..."></textarea>
       </div>
 
       <div id="agPingResult" style="font-size:12.5px;margin-top:6px"></div>
@@ -1215,6 +1241,7 @@ let S = {
   teamView: "project",
   decision: null,
   workBusy: false,
+  consultBusy: false,
   suggestItems: [],
   suggestIdx: 0,
 };
@@ -1362,6 +1389,24 @@ function renderSidebar() {
 }
 
 /* Render Active Room Header, Feed & Right Drawer */
+function inspectionCard(e) {
+  const priority = {high:"Alta", medium:"Media", low:"Baja"};
+  const items = e.options.map((item, i) => {
+    const status = item.actionable && item.editable ? "Corrección verificable" : "Por investigar";
+    const count = item.occurrences > 1 ? " · " + esc(item.occurrences) + " casos" : "";
+    return `<div class="review-option">
+      <small><span class="review-priority">${i+1} · ${esc(item.area)}</span> · Prioridad ${esc(priority[item.priority] || "por evaluar")}</small>
+      <strong>${esc(item.goal)}</strong>
+      <code>${esc(item.path)} · ${esc(item.line)}</code>
+      <small>${status}${count}</small>
+    </div>`;
+  }).join("");
+  return `<div class="rich-card" id="ev-${Number(e.id)}">
+    <div class="rich-card-title">Mejoras en estudio</div>
+    <div class="work-note">${esc(e.text.split("\n")[0])}</div>
+    <div class="review-options">${items}</div></div>`;
+}
+
 function renderRoom(scrollBottom = false) {
   const r = S.room;
   const hdr = document.getElementById("chatHeader");
@@ -1423,6 +1468,7 @@ function renderRoom(scrollBottom = false) {
 
   // Stop / Resume & Retry Buttons
   const btnStop = document.getElementById("btnStopResume");
+  document.getElementById("btnConsultCode").disabled = S.consultBusy || searchUnavailable(r);
   if ((r.blocked && (a.can_resume !== false || a.confirm_stop)) ||
       (!r.blocked && !a.can_integrate && (r.live?.active || a.active || r.job_card?.state === "error"))) {
     btnStop.style.display = "inline-flex";
@@ -1476,6 +1522,10 @@ function renderRoom(scrollBottom = false) {
         continue;
       }
       if (e.inspection) {
+        if (e.options?.length) {
+          itemsHtml.push(inspectionCard(e));
+          continue;
+        }
         itemsHtml.push(`
           <div class="rich-card">
             <div class="rich-card-head">
@@ -1699,9 +1749,10 @@ function workPanel(r, inline) {
   } else {
     if (inline) return "";
     title = S.prefs.auto_work === false ? "Conversación manual" : "Pide una mejora en el chat";
-    detail = S.prefs.auto_work === false ? "Puedes revisar una idea antes de empezar." :
+    detail = a.delegated ? "El equipo comparará opciones. Dekaz decidirá qué abordar y comprobará el resultado antes de integrarlo." :
+      S.prefs.auto_work === false ? "Puedes revisar una idea antes de empezar." :
       "Escribe «Mejorad este proyecto». El equipo preparará el cambio y tú decidirás si se integra.";
-    if (!live) actions.push(button("inspect", "Buscar una mejora", true), button("manual", "Definir manualmente"));
+    if (!live) actions.push(button("inspect", "Buscar mejoras", true), button("manual", "Definir manualmente"));
   }
   return `<section class="work-status ${inline ? 'rich-card work-inline' : ''}" data-tone="${tone}">
     <div class="rich-card-title">${esc(title)}</div>
@@ -1710,6 +1761,17 @@ function workPanel(r, inline) {
     ${extra}
     ${actions.length ? `<div class="card-actions">${actions.join("")}</div>` : ""}
   </section>`;
+}
+
+function roleLabel(role, team = S.room?.team) {
+  return team?.find(p => p.profile === role)?.role_name || S.catalog_profiles[role] || role;
+}
+
+function agentConnection(provider, model) {
+  if (!provider) return "";
+  const label = S.connections.find(c => c.id === provider)?.label?.split(" (")[0] || provider;
+  const name = provider === "openai" ? "OpenAI" : provider === "free" ? "Gratis" : label;
+  return [name, /^(auto|smart)$/i.test(model) ? "Auto" : model].filter(Boolean).join(" · ");
 }
 
 function drawTeam(r) {
@@ -1741,10 +1803,11 @@ function drawTeam(r) {
         <span class="avatar-circle" style="background:${color}">${esc(p.avatar || "✦")}</span>
         <span class="member-info"><span class="member-name">@${esc(p.name)}
           ${p.active ? '<span class="team-now">En turno</span>' : ""}
-        </span><span class="member-sub team-role">${esc(S.catalog_profiles[p.profile] || p.profile)}</span></span>
+        </span><span class="member-sub team-role">${esc(roleLabel(p.profile, profiles))}</span>
+        ${p.provider ? `<span class="team-model">${esc(agentConnection(p.provider, p.model))}</span>` : ""}</span>
       </span></summary>
       ${line("Motivo", p.reason)}${line("Responsabilidad", p.responsibility)}${line("Entrega", p.deliverable)}
-      ${line("Cuándo interviene", p.activation)}${line("Conexión", [p.provider, p.model].filter(Boolean).join(" · "))}
+      ${line("Cuándo interviene", p.activation)}
       ${p.active && r.live?.active && r.live.name === p.name ? line("Modelo en uso", [r.live.model, r.live.route_reason].filter(Boolean).join(" · ")) : ""}
       ${editable ? `<button class="icon-pill" data-id="${esc(editable.id)}" onclick="openEditAgent(this.dataset.id)">Configurar agente</button>` : ""}
     </details>`;
@@ -1756,18 +1819,23 @@ function drawTeam(r) {
   document.getElementById("drawerNeeds").innerHTML = needs.length ? "<strong>Consultas especializadas</strong>" +
     needs.map(n => `<details class="team-profile"><summary>${esc(n.name || n.skill)} · ${esc(states[n.status] || n.status)}</summary>
       ${line("Especialidad", n.skill)}${line("Motivo", n.reason)}${line("Entrega", n.deliverable)}</details>`).join("") : "";
-  const lock = !!(r.kit_status?.task || r.live?.active || r.pending || r.blocked || r.automation?.active || r.automation?.status === "permission");
+  const lock = !!(r.kit_status?.task || r.live?.active || r.pending || r.blocked || r.automation?.active || r.job_card);
   document.getElementById("btnTeamAnalysis").disabled = lock || S.workBusy;
   const assessment = r.team_assessment;
   const levels = {low:"bajo",medium:"medio",high:"alto"};
   const complexity = {low:"baja",medium:"media",high:"alta"};
-  document.getElementById("teamAnalysisHelp").textContent = lock ? "Podrás revisar la composición entre tareas." : assessment
-    ? `Analizado ${assessment.revision.slice(0,10)} · Complejidad ${complexity[assessment.complexity]} · Riesgo ${levels[assessment.risk]}`
-    : "Despliega cada agente para ver su función.";
+  const setup = r.agent_setup;
+  const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const result = setup && setup.revision === assessment?.revision
+    ? `${count(setup.total,"ficha")} · ${count(setup.updated,"actualizada")} · ${count(setup.created,"nueva")} · ${setup.preserved} sin cambios`
+    : "Configura las fichas de todos los agentes de esta sala.";
+  document.getElementById("teamAnalysisHelp").textContent = lock ? "Podrás ajustar el equipo entre tareas." :
+    result + (assessment ? `\n${assessment.revision.slice(0,10)} · Complejidad ${complexity[assessment.complexity]} · Riesgo ${levels[assessment.risk]}` : "");
 }
 
 function renderDrawer(r) {
   drawTeam(r);
+  document.getElementById("delegationHint").hidden = !r.automation?.delegated;
   const t = r.kit_status?.task;
   const a = r.automation || {};
   const phases = {define:"Preparación", execute:"Desarrollo", verify:"Revisión", close:"Integración"};
@@ -1912,13 +1980,28 @@ async function sendMessage() {
   }
 }
 
+function searchUnavailable(r) {
+  return !!(r.work || r.job_card || r.live?.active || r.pending || r.blocked ||
+    r.kit_status?.task || r.kit_status?.paused || r.kit_status?.running?.length);
+}
+
 async function doConsult(mode) {
-  if (!S.room) return;
+  if (!S.room || S.consultBusy || S.workBusy) return;
+  if (mode !== "team" && searchUnavailable(S.room)) return toast("El equipo está ocupado. Se conserva el turno actual.");
+  const id = S.room.id;
+  S.consultBusy = true;
+  const button = document.getElementById("btnConsultCode");
+  button.disabled = true;
   try {
-    const res = await api("/api/consult", { room_id: S.room.id, mode });
+    const res = await api("/api/consult", { room_id: id, mode });
+    if (S.room?.id !== id) return;
     S.room = res.room; S.rooms = res.rooms;
     renderSidebar(); renderRoom(true);
   } catch (e) { toast(e.message, true); }
+  finally {
+    S.consultBusy = false;
+    button.disabled = !S.room || searchUnavailable(S.room);
+  }
 }
 
 async function doRetry(messageId) {
@@ -1954,6 +2037,7 @@ async function workAction(kind, payload = {}) {
     S.room = res.room; S.rooms = res.rooms;
     if (res.budget) S.budget = res.budget;
     if (res.roster) S.roster = res.roster;
+    if (res.catalog_profiles) S.catalog_profiles = res.catalog_profiles;
     renderSidebar();
     if (kind === "team") S.teamView = "project";
     return true;
@@ -1977,7 +2061,7 @@ function openDecision(kind) {
   const a = S.room.automation || {};
   const target = a.target || S.room.kit_status?.target;
   const options = {
-    team: ["Analizar equipo", "Objetivo del proyecto (opcional)", "Revisar y configurar equipo"],
+    team: ["Analizar equipo y ajustar agentes", "Nuevo objetivo del proyecto (opcional)", "Autoconfigurar equipo"],
     changes: ["Pedir ajustes", "¿Qué debe corregir el equipo?", "Enviar al equipo"],
     integrate: ["Confirmar integración", "", `Integrar en ${target}`],
     withdraw: ["Cancelar mejora", "Motivo de la cancelación", "Cancelar y archivar"],
@@ -1985,7 +2069,7 @@ function openDecision(kind) {
   };
   const [title, label, action] = options[kind];
   const notes = {
-    team: "Dekaz revisará el proyecto, reutilizará perfiles y justificará las asignaciones. Puedes dejar el objetivo vacío para conservar el actual.",
+    team: "Dekaz revisará el código y todas las fichas de esta sala. Ajustará el rol, la especialidad y las instrucciones de cada agente. Conservará las conexiones, los modelos fijos y tus indicaciones personalizadas. Si dejas el objetivo en blanco, se mantiene el actual.",
     changes: "El equipo deberá revisar los cambios posteriores antes de integrarlos.",
     integrate: `Se incorporará esta versión revisada a la rama ${target}. La publicación en GitHub es independiente.`,
     withdraw: (a.confirm_stop ? "Comprueba en el proveedor que la ejecución terminó antes de confirmar. " : "") +
@@ -2049,7 +2133,7 @@ function runWorkButton(kind) {
     case "integrate": case "changes": case "withdraw": case "confirmStop": case "team": return openDecision(kind);
     case "draft": return openWorkModal(true);
     case "manual": return openWorkModal(false);
-    case "inspect": return doConsult("inspect");
+    case "inspect": return doConsult("search");
     case "refresh": return loadBootstrap(r.id, false).catch(e => toast(e.message, true));
     case "file": return openRepoFile(r.draft.report.path);
     case "diff":
@@ -2146,6 +2230,7 @@ async function openConnectionsModal() {
     document.getElementById("prefFreePrimary").value = S.prefs.free_primary || "openrouter";
     document.getElementById("prefMaxHops").value = String(S.prefs.max_hops ?? 3);
     document.getElementById("prefAutoWork").checked = S.prefs.auto_work !== false;
+    document.getElementById("prefDelegated").checked = S.prefs.delegated === true;
     renderConnectionsList();
   } catch (e) { toast(e.message, true); }
 }
@@ -2233,16 +2318,42 @@ async function pingProviderCard(pid, defModel) {
 function populateAgentSelectors(selectedProfile = "invitado", selectedProvider = "free") {
   const profSel = document.getElementById("agProfile");
   const avail = S.room?.kit_status?.available || [];
-  const allRoles = Array.from(new Set([...avail, ...Object.keys(S.catalog_profiles), selectedProfile, "invitado"]));
+  const allRoles = Array.from(new Set([...avail, ...(S.room?.team || []).map(p => p.profile),
+    ...Object.keys(S.catalog_profiles), selectedProfile, "invitado"]));
   profSel.innerHTML = allRoles.map(r =>
-    `<option value="${esc(r)}" ${r === selectedProfile ? "selected" : ""}>${esc(S.catalog_profiles[r] || r)} (${esc(r)})</option>`
+    `<option value="${esc(r)}" title="${esc(r)}">${esc(roleLabel(r))}</option>`
   ).join("");
+  profSel.value = selectedProfile;
 
   const provSel = document.getElementById("agProvider");
-  provSel.innerHTML = S.connections.map(c =>
-    `<option value="${esc(c.id)}" ${c.id === selectedProvider ? "selected" : ""}>${c.free ? "🟢 " : "🟣 "}${esc(c.label)}</option>`
+  // A saved connector can be absent from this installation's list of suggestions.
+  const options = [...S.connections];
+  if (!options.some(c => c.id === selectedProvider)) options.push({id:selectedProvider, label:selectedProvider});
+  provSel.innerHTML = options.map(c =>
+    `<option value="${esc(c.id)}" title="${esc(c.label)}">${esc(agentConnection(c.id))}</option>`
   ).join("");
+  provSel.value = selectedProvider;
   onAgentProviderChange();
+}
+
+function showAgentAssignment() {
+  const box = document.getElementById("agAssignment");
+  const role = document.getElementById("agProfile").value;
+  const pid = document.getElementById("agProvider").value;
+  const model = document.getElementById("agModel").value.trim() || "auto";
+  const conn = S.connections.find(c => c.id === pid);
+  document.getElementById("agProviderHint").textContent = pid === "openai" && !/^(auto|smart)$/i.test(model)
+    ? "Modelo fijo. Escribe auto para elegir el modelo según la tarea." : conn?.note || "";
+  const mid = document.getElementById("agMid").value;
+  box.hidden = !mid;
+  if (!mid) return;
+  const member = S.room?.members.find(m => m.id === mid);
+  const assignment = S.room?.team?.find(p => p.profile === role && p.name === member?.name);
+  const skills = (assignment?.skills || []).filter(s => s !== role).map(s => roleLabel(s));
+  box.innerHTML = `<div class="ag-role"><strong>${esc(roleLabel(role))}</strong>
+    <span class="ag-connection">${esc(agentConnection(pid, model))}</span></div>` +
+    (skills.length ? `<div class="ag-specialty">${esc(skills.join(" · "))}</div>` : "") +
+    (assignment?.deliverable ? `<div class="ag-specialty"><strong>Entrega</strong> · ${esc(assignment.deliverable)}</div>` : "");
 }
 
 function onAgentProviderChange() {
@@ -2250,18 +2361,15 @@ function onAgentProviderChange() {
   const conn = S.connections.find(c => c.id === pid);
   const dl = document.getElementById("agModelSuggestions");
   const modInp = document.getElementById("agModel");
-  const hint = document.getElementById("agProviderHint");
   const urlWrap = document.getElementById("agCustomUrlWrap");
 
   urlWrap.style.display = pid === "custom" ? "block" : "none";
-  if (conn) {
-    dl.innerHTML = (conn.models || []).map(m => `<option value="${esc(m)}"></option>`).join("");
-    if (!modInp.value || modInp.dataset.autoSet === "1") {
-      modInp.value = conn.default_model || "auto";
-      modInp.dataset.autoSet = "1";
-    }
-    hint.textContent = conn.note || "";
+  dl.innerHTML = (conn?.models || []).map(m => `<option value="${esc(m)}"></option>`).join("");
+  if (conn && (!modInp.value || modInp.dataset.autoSet === "1")) {
+    modInp.value = conn.default_model || "auto";
+    modInp.dataset.autoSet = "1";
   }
+  showAgentAssignment();
 }
 
 function openNewAgent() {
@@ -2521,7 +2629,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   };
 
   document.getElementById("btnTeamDebate").onclick = () => doConsult("team");
-  document.getElementById("btnConsultCode").onclick = () => doConsult("inspect");
+  document.getElementById("btnConsultCode").onclick = () => doConsult("search");
   document.getElementById("btnStopResume").onclick = () => runWorkButton(S.room?.blocked ? "resume" : "stop");
   document.getElementById("decisionConfirm").onclick = confirmDecision;
   document.getElementById("btnTeamAnalysis").onclick = () => runWorkButton("team");
@@ -2539,8 +2647,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   document.getElementById("btnAddAgent").onclick = openNewAgent;
+  document.getElementById("agProfile").onchange = showAgentAssignment;
   document.getElementById("agProvider").onchange = onAgentProviderChange;
-  document.getElementById("agModel").oninput = e => { e.target.dataset.autoSet = "0"; };
+  document.getElementById("agModel").oninput = e => { e.target.dataset.autoSet = "0"; showAgentAssignment(); };
 
   document.getElementById("btnApplyOpenAIAll").onclick = async () => {
     try {
@@ -2558,12 +2667,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       const free_primary = document.getElementById("prefFreePrimary").value;
       const max_hops = parseInt(document.getElementById("prefMaxHops").value, 10);
       const auto_work = document.getElementById("prefAutoWork").checked;
-      const data = await api("/api/prefs", { default_provider, free_primary, max_hops, auto_handoff: max_hops > 0, auto_work });
+      const delegated = document.getElementById("prefDelegated").checked;
+      const data = await api("/api/prefs", { default_provider, free_primary, max_hops, auto_handoff: max_hops > 0,
+        auto_work, delegated, room_id:S.room?.id });
       S.prefs = data.prefs;
       S.preferred_provider = data.preferred_provider;
       if (data.budget) S.budget = data.budget;
       closeModal("modalConnections");
-      renderRoom(false);
+      await loadBootstrap(S.room?.id, false);
       toast("Preferencias guardadas");
     } catch (e) { toast(e.message, true); }
   };
@@ -2740,7 +2851,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         inp.focus(); updateAutocomplete();
       } else if (act === "team-round") {
         doConsult("team");
-      } else if (act === "inspect-code") {
+        } else if (act === "search-code") {
+          doConsult("search");
+        } else if (act === "inspect-code") {
         doConsult("inspect");
       } else if (act === "new-work") {
         openWorkModal(false);

@@ -222,7 +222,9 @@ def role_policy(profile):
     )
 
 
-def consultation_output_cap(provider, step):
+def consultation_output_cap(provider, step, candidate_count=0):
+    if provider == "openai" and candidate_count > 1:
+        return (1050, 2000, 1200)[min(2, step)]
     caps = (430, 2000, 850) if provider == "openai" else (320, 650, 400)
     return caps[min(2, step)]
 
@@ -239,6 +241,7 @@ def select_route(
     profile="backend",
     phase=None,
     consult_step=None,
+    candidate_count=0,
     user_text="",
     has_attachments=False,
     source_len=0,
@@ -275,7 +278,12 @@ def select_route(
             tier, effort, hist, reason = ("mini", "low", 5, "Auto · síntesis del análisis") if (
                 is_openai and advanced
             ) else ("nano", "minimal", 5, "Auto · síntesis breve")
-        cap = consultation_output_cap(provider, consult_step)
+        if is_openai and candidate_count > 1:
+            if consult_step == 1 and (advanced or project_risk == "high" or project_complexity == "high"):
+                tier, effort, reason = "reasoning", "medium", "Auto · revisión de prioridades y riesgos"
+            else:
+                tier, effort, reason = "mini", "low", "Auto · comparación de mejoras"
+        cap = consultation_output_cap(provider, consult_step, candidate_count)
     elif phase == "execute":
         complex_edit = advanced if is_openai else rejections > 0 or source_len > 16000
         if complex_edit:

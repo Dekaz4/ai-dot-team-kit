@@ -23,7 +23,9 @@ La demo utiliza un repositorio temporal. Para trabajar con un repositorio propio
 
 Abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde la carpeta del kit. Elige la raíz de un repositorio local con al menos un commit. La interfaz web local abre una ventana de escritorio y conserva los datos fuera del proyecto. Al vincularlo, indica el objetivo si lo conoces y deja activada la configuración automática del equipo. En una sala existente, usa **Analizar equipo** entre tareas.
 
-- **«¿Qué mejorarías?»** inicia una consulta de lectura y deja una propuesta si encuentra un archivo apto.
+- **«¿Qué mejorarías?»** inicia una consulta de lectura. **Buscar mejoras** compara hasta cuatro opciones y agrupa indicios similares en una sola conversación.
+- **Analizar equipo y ajustar agentes** adapta las fichas a las especialidades detectadas y respeta los ajustes manuales de cada sala.
+- **Delegar las decisiones en Dekaz** permite que el equipo comparta archivos con sus proveedores y que el coordinador integre localmente correcciones acotadas tras una comprobación y revisión independiente. La opción se aplica a todos los proyectos vinculados. Con ella activa, **Buscar mejoras** puede iniciar una tarea. Para consultar sin editar, usa **Revisar sin hacer cambios**.
 - **«Mejorad este proyecto»** encarga una mejora. Con la coordinación automática activada, el equipo trabaja por turnos en una rama aislada tras obtener los permisos necesarios. Si hace falta, pide una consulta especializada de solo lectura. La misma persona revisora comprueba las correcciones de cada versión.
 - **Mejora revisada** permite ver el cambio, pedir ajustes o confirmar **Integrar en main**. El botón utiliza la rama configurada. La integración local requiere un avance rápido seguro. Publicar en GitHub es una operación aparte.
 

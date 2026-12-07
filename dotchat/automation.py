@@ -1,4 +1,4 @@
-"""Coordinate a single, version-bound improvement. Only the final user action can integrate it."""
+"""Coordinate one version-bound improvement, with an optional delegated local close."""
 import json
 import re
 import subprocess
@@ -15,6 +15,26 @@ AUTOMATIC_RETRY_KINDS = ("length", "format", "validation")
 
 def announce(room, text, **meta):
     return room.event("Dekaz", text, coordination=True, **meta)
+
+
+def delegated(room):
+    prefs = room.store.get_prefs()
+    return prefs.get("delegated") is True and prefs["auto_work"]
+
+
+def accept_pending(room):
+    """Consume a single old request on explicit opt-in, never retry a running or uncertain job."""
+    d = room.d
+    p = d.get("permission")
+    if not p or not delegated(room) or any(d.get(k) for k in ("job", "work", "pending", "blocked", "queue")):
+        return
+    try:
+        start(room, authorize=True, sha=p.get("sha"), path=p.get("path"))
+    except (ValueError, OSError, RuntimeError, KeyError, subprocess.TimeoutExpired):
+        if not d.get("work") and not d.get("pending"):
+            d.update(permission=None, draft=None)
+            announce(room, "He descartado el permiso anterior porque no pude validar su versión y sus participantes. "
+                     "La próxima búsqueda usará la delegación.")
 
 
 def progress(room, text, reply=None):
@@ -72,7 +92,7 @@ def progress(room, text, reply=None):
     elif draft:
         detail = "Hay un borrador pendiente de tu decisión."
     elif proceed:
-        detail = "Pulsa «Buscar una mejora» para preparar una propuesta."
+        detail = "Usa «Buscar mejoras» para reunir al equipo o «Revisar sin hacer cambios» para una consulta."
     else:
         detail = "No hay ninguna mejora en marcha."
     if task:
@@ -117,10 +137,21 @@ def _permissions(room, draft):
 
 
 def draft_ready(room, turn):
-    if room.d.get("draft") != turn or not turn.get("execute"):
+    if room.d.get("draft") != turn:
+        return
+    if turn.get("review_block"):
+        room.d.update(draft=None, permission=None)
+        announce(room, "Aplazo esta opción por la objeción de la revisión. Conservo las alternativas en el debate.",
+                 reply=turn["message"], revision=turn["sha"])
+        return
+    if not turn.get("execute") or not room.store.get_prefs()["auto_work"]:
+        return
+    if turn.get("delegated_search") and not delegated(room):
         return
     if not turn["report"].get("actionable", False):
-        announce(room, "Hay una pista, pero falta un criterio verificable. Revisa el borrador antes de iniciar cambios.")
+        room.d.update(draft=None, permission=None)
+        announce(room, "Aplazo el cambio. La inspección ha dado pistas, pero no hay una corrección verificable.",
+                 reply=turn["message"], revision=turn["sha"])
         return
     # Never start work on behalf of a later message or an obsolete consultation.
     check(turn["message"] == room.last_human(), "La petición ha cambiado")
@@ -138,6 +169,8 @@ def start(room, *, authorize=False, sha=None, path=None):
         t = room.current()
         check(t["phase"] != "close", "Esta versión ya está revisada")
         w["versions"] = check_routes(room, w)
+        if not delegated(room):
+            w["delegated"] = False
         w["auto"] = True
         w["human"] = room.last_human()
         w.pop("halt", None)
@@ -151,19 +184,20 @@ def start(room, *, authorize=False, sha=None, path=None):
     scope = assignment(report)
     if any(assignment(task) == scope for task in state.get("withdrawn", ())):
         d.update(draft=None, permission=None)
-        announce(room, "He retirado el borrador porque ese encargo está archivado. Pulsa «Buscar una mejora».",
+        announce(room, "He retirado el borrador porque ese encargo está archivado. Puedes usar «Buscar mejoras».",
                  reply=draft["message"])
         return
     check(report["editable"], "El archivo no admite edición automática")
     needs, bindings, providers = _permissions(room, draft)
     sig = _signature(room, bindings)
-    if providers:
+    delegate = delegated(room)
+    if providers and (not delegate or authorize):
         if not authorize:
             detail = ("Para que el equipo trabaje en " + report["path"] + " se enviarán ese archivo y su cambio a "
                       + ", ".join(providers) + ". Puede consumir saldo. El permiso vale solo para esta tarea y sus revisiones.")
             d["permission"] = dict(detail=detail, sha=draft["sha"], path=report["path"], versions=sig,
                                    message=draft["message"])
-            announce(room, detail, key="permit-" + room.id + "-" + str(draft["message"]))
+            room.save()
             return
         p = d.get("permission") or {}
         check(p and p["sha"] == sha == draft["sha"] and p["path"] == path == report["path"]
@@ -172,11 +206,16 @@ def start(room, *, authorize=False, sha=None, path=None):
     room.start(report["title"], report["criteria"], needs, report["path"], bindings, draft, automated=True)
     d.pop("permission", None)
     w = d["work"]
-    w.update(auto=True, versions=sig, human=room.last_human(), origin=draft["message"])
+    w.update(auto=True, versions=sig, human=room.last_human(), origin=draft["message"], delegated=delegate)
     t = room.current()
     assignments = [f"@{room.store.members[bindings[role]]['name']} ({role})" for role in t["plan"]["execute"]]
     reviewer = room.store.members[bindings[t["plan"]["verify"]]]["name"]
-    announce(room, f"{', '.join(assignments)} se ocupa de {w['path']}. @{reviewer} revisará los cambios y las comprobaciones.",
+    decision = ""
+    if delegate:
+        total = len(draft.get("candidates", []))
+        decision = (f"De las {total} opciones, priorizo esta" if total > 1 else "Doy paso a esta mejora")
+        decision += " porque tiene criterios comprobables y un alcance acotado. "
+    announce(room, decision + f"{', '.join(assignments)} se ocupa de {w['path']}. @{reviewer} revisará los cambios y las comprobaciones.",
              task=t["id"], reply=draft["message"])
 
 
@@ -395,13 +434,24 @@ def _advance(sv, room):
             return False
         proof = _proof(room, t)
         check(proof["ok"] and t.get("approval", {}).get("sha") == t["head"], "Falta comprobar la versión actual")
-        w["presented"] = t["head"]
         reviewer = room.store.members[w["bindings"][t["plan"]["verify"]]]["name"]
         summary = ("Se comprobaron los procesos de ensayo, sin ejecutar el proyecto." if proof["tested"]
                    else "Solo se verificó de forma estática.")
         if proof.get("project_tests"):
             summary = proof["project_tests"]
-        announce(room, f"@{reviewer} ha aprobado {t['head'][:10]}. {summary} Puedes revisar el cambio antes de integrarlo.",
+        decision = "Puedes revisar el cambio antes de integrarlo."
+        if w.get("delegated") and delegated(room) and not d["remote"]:
+            from .impact import assess
+            needs_review, reason = assess(room, t, w)
+            if not needs_review:
+                announce(room, f"@{reviewer} ha aprobado {t['head'][:10]}. {summary} {reason} Integro el cambio localmente.",
+                         task=t["id"], revision=t["head"], key="accept-" + t["id"] + t["head"])
+                integrate(room, t["head"])
+                return True
+            w["impact_reason"] = reason
+            decision = "Te dejo la decisión de integrar. " + reason
+        w["presented"] = t["head"]
+        announce(room, f"@{reviewer} ha aprobado {t['head'][:10]}. {summary} {decision}",
                  task=t["id"], revision=t["head"], key="present-" + t["id"] + t["head"])
         return True
     recover_context(room, t)
@@ -421,12 +471,16 @@ def _advance(sv, room):
 
 
 def drive(sv, room):
-    """Advance only one durable step per tick. Never merge or replay a provider call on restart."""
+    """Advance one step per tick. Never replay a provider call on restart."""
     d, w = room.d, room.d.get("work")
     if not w or not w.get("auto") or d["pending"] or d["blocked"] or w.get("halt") or w.get("presented"):
         return False
     if (d.get("job") or {}).get("state") in ("calling", "unknown"):
         return False
+    if w.get("delegated") and not delegated(room):
+        w.update(auto=False, delegated=False)
+        announce(room, "Delegación desactivada. Conservo el turno actual sin pedir otra intervención.", task=w["id"])
+        return True
     try:
         return _advance(sv, room)
     except Exception as exc:
@@ -447,6 +501,7 @@ def changes(room, sha, reason):
     versions = check_routes(room, w)
     room.operation("changes", task=t["id"], sha=sha, reason=reason)
     w.pop("presented", None)
+    w.pop("impact_reason", None)
     w.pop("halt", None)
     w.update(auto=True, human=room.last_human(), versions=versions)
     announce(room, "He devuelto la entrega al equipo con tus indicaciones. La siguiente versión requerirá una nueva revisión.")
@@ -470,7 +525,7 @@ def withdraw(room, sha, reason, stopped):
 
 
 def integrate(room, sha):
-    """User-confirmed local fast-forward, never check out a different branch or push."""
+    """Local fast-forward after review. Never check out a different branch or push."""
     d, w = room.d, room.d["work"]
     check(w and not d["job"] and not d["pending"] and not d["remote"], "Se requiere una entrega local sin operaciones pendientes")
     t = room.current()
@@ -501,7 +556,9 @@ def integrate(room, sha):
 def presentation(room, s, state):
     d, w, job, task = room.d, room.d.get("work") or {}, room.d.get("job") or {}, s.get("task") or {}
     matching = bool(w and task.get("id") == w["id"])
-    p = d.get("permission") if d.get("draft") and d["draft"]["message"] == room.last_human() and not task else None
+    prefs = room.store.get_prefs()
+    delegate = prefs.get("delegated") is True and prefs["auto_work"]
+    p = d.get("permission") if d.get("draft") and d["draft"]["message"] == room.last_human() and not task and not delegate else None
     blocked = bool(d.get("blocked") or s.get("paused") or d["pending"])
     head, phase = task.get("head", ""), task.get("phase", "")
     mode = "permission" if p else "blocked" if blocked else "error" if job.get("state") == "error" or w.get("halt") else phase or "idle"
@@ -511,13 +568,17 @@ def presentation(room, s, state):
         reviewer = room.store.members.get(mid, {}).get("name", "")
     if matching and head and head != task["base"] and phase == "close":
         diff = git(room.root, "diff", "--no-ext-diff", "--no-textconv", task["base"], head, "--", w["path"])
-    detail = w.get("review_stop") or (p or {}).get("detail") or w.get("halt") or job.get("error") or (s.get("paused") or {}).get("reason", "")
+    detail = w.get("review_stop") or (p or {}).get("detail") or w.get("halt") or w.get("impact_reason") or job.get("error") or (s.get("paused") or {}).get("reason", "")
     if mode == "error" and not detail:
         detail = "La respuesta anterior quedó incompleta. El intento no generó una entrega."
     can_retry = (matching and not blocked and job.get("state") == "error" and not job.get("candidate")
                  and job.get("error_kind") in ("length", "empty", "format", "validation")
                  and not job.get("advisor") and not s.get("expired") and task["attempts"] < s["limits"]["max_attempts"])
-    can_integrate = (matching and not blocked and not job and phase == "close" and not w.get("turn")
+    deciding = bool(matching and phase == "close" and w.get("auto") and w.get("delegated") and delegate
+                    and not d["remote"] and not w.get("presented") and not w.get("halt"))
+    if deciding:
+        detail = "Dekaz está comprobando el alcance de la versión aprobada."
+    can_integrate = (matching and not deciding and not blocked and not job and phase == "close" and not w.get("turn")
                      and (task.get("approval") or {}).get("sha") == head and not d["remote"])
     if can_integrate:
         try:
@@ -528,7 +589,8 @@ def presentation(room, s, state):
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             can_integrate = False
             detail = str(exc) if isinstance(exc, ValueError) else "Comprueba el estado de Git antes de integrar."
-    summary = dict(enabled=room.store.get_prefs()["auto_work"], active=bool(w.get("auto") and not blocked and mode not in ("error", "close")),
+    summary = dict(enabled=prefs["auto_work"], delegated=delegate,
+                   active=bool(w.get("auto") and not blocked and (deciding or mode not in ("error", "close"))),
                    status=mode, detail=detail, can_retry=can_retry, can_integrate=can_integrate,
                    can_start=not blocked and not job and ((matching and not w.get("auto") and phase != "close" and not w["turn"])
                                                           or bool(not task and d.get("draft") and not p)),
@@ -539,13 +601,14 @@ def presentation(room, s, state):
                           for x in d.get("specialists", [])[-12:]])
     profiles = teams.describe_team(room, state)["profiles"] if state else []
     summary["can_withdraw"] = withdrawal_ready(room, state)
-    summary["request_id"] = (p or {}).get("message") or (d.get("draft") or {}).get("message")
+    summary["request_id"] = (d.get("draft") or {}).get("message")
     summary["receipt"] = (d.get("pending") or [None, {}])[1].get("op")
     team = []
     for profile in profiles:
         mid = w.get("bindings", {}).get(profile["id"], profile.get("mid"))
         m = room.store.members.get(mid, {})
         team.append(dict(name=m.get("name", profile["name"]), profile=profile["id"], reason=profile["reason"],
+                         role_name=profile["name"], skills=profile["skills"],
                          deliverable=profile["deliverable"], responsibility=profile["responsibility"], activation=profile["activate"],
                          assigned=bool(matching and profile["id"] in s["required"]),
                          active=bool(job.get("state") == "calling" and job.get("mid") == mid),

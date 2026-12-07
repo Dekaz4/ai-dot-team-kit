@@ -8,6 +8,27 @@ from dotchat.web_assets import render_html
 
 @unittest.skipUnless(shutil.which("node"), "Las comprobaciones de la interfaz requieren Node")
 class WorkInterface(unittest.TestCase):
+    def test_comparison_and_delegated_search(self):
+        self.run_ui(r"""
+const r = S.room = testRoom;
+r.work = null; r.kit_status.task = null; r.automation.delegated = true;
+const card = inspectionCard({id:12,text:"abcd · 42 archivos\nMás información", options:[
+  {area:"Procesos",priority:"medium",goal:"Limitar la espera",path:"tests/demo.py",line:42,
+   occurrences:9,editable:true,actionable:true},
+  {area:"Datos",priority:"high",goal:"<SELECT>",path:"src/app.py",line:10}
+]});
+assert.match(card,/9 casos/);
+assert.match(card,/Por investigar/);
+assert.match(card,/42 archivos/);
+assert.match(card,/&lt;SELECT&gt;/);
+assert.doesNotMatch(card,/<SELECT>/);
+assert.match(workPanel(r,false),/Buscar mejoras/);
+const calls=[];
+doConsult=mode=>calls.push(mode);
+runWorkButton("inspect");
+assert.deepEqual(calls,["search"]);
+""")
+
     def run_ui(self, assertions):
         script = render_html("local-test").split("<script>", 1)[1].split("</script>", 1)[0]
         fixture = r"""
