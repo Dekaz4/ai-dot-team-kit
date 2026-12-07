@@ -106,6 +106,10 @@ def _workspace_key(path):
     return value.rstrip("/") or value
 
 
+def _agent_shortname_conflict(exc):
+    return exc.kind == "conflict" and "shortname" in str(exc).casefold() and "already in use" in str(exc).casefold()
+
+
 def _native_role(profile_id, role_kind="execute"):
     if role_kind == "verify":
         return "qa"
@@ -330,13 +334,27 @@ class PaperclipClient:
             if (meta.get("source") == "dotchat" and meta.get("dotchat_room_id") == room_id
                     and meta.get("dotchat_identity") == identity and ag.get("id")):
                 agent_path = f"/api/agents/{quote(str(ag['id']), safe='')}"
-                updated = self._request_json("PATCH", agent_path, {**fields, "metadata": {**meta, **metadata}})
+                update = {**fields, "metadata": {**meta, **metadata}}
+                try:
+                    updated = self._request_json("PATCH", agent_path, update)
+                except PaperclipError as exc:
+                    if not _agent_shortname_conflict(exc):
+                        raise
+                    # Keep the existing native name and identity; Dot Chat shows its own display name.
+                    update = {key: value for key, value in update.items() if key != "name"}
+                    updated = self._request_json("PATCH", agent_path, update)
                 agent = updated if isinstance(updated, dict) and updated.get("id") else ag
                 return self._synced_agent(agent)
 
-        created = self._request_json(
-            "POST", collection, {**fields, "budgetMonthlyCents": 0, "metadata": metadata}, idempotency_key=idem_key,
-        )
+        create = {**fields, "budgetMonthlyCents": 0, "metadata": metadata}
+        try:
+            created = self._request_json("POST", collection, create, idempotency_key=idem_key)
+        except PaperclipError as exc:
+            if not _agent_shortname_conflict(exc):
+                raise
+            # A different agent owns that short name; never take over its record.
+            create = {**create, "name": f"{fields['name'][:80].rstrip()} {identity[:12]}"}
+            created = self._request_json("POST", collection, create, idempotency_key=idem_key + ":alias")
         agent = created.get("agent") if isinstance(created.get("agent"), dict) else created
         return self._synced_agent(agent, created)
 
