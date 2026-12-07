@@ -3,10 +3,12 @@ from copy import deepcopy
 import json
 import secrets
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from demo import demo, fixture, git
 from dotkit.cli import dispatch
@@ -92,6 +94,21 @@ class Integration(unittest.TestCase):
         self.assertTrue(result["valid"])
         self.assertEqual(result["closure"]["approved"], result["closure"]["integrated"])
         self.assertEqual([t["phase"] for t in result["turns"]], ["define","execute","verify","close"])
+
+    def test_demo_reports_timeout_from_verification_child(self):
+        run = subprocess.run
+
+        def stuck_verification(argv, **kwargs):
+            if argv[:4] == [sys.executable, "-I", "-B", "-c"]:
+                self.assertEqual(kwargs["timeout"], 15)
+                self.assertTrue(kwargs["check"])
+                # Exercise a real timeout without waiting the full 15 seconds.
+                return run(argv[:4] + ["import time; time.sleep(60)"], **dict(kwargs, timeout=0.1))
+            return run(argv, **kwargs)
+
+        with patch("subprocess.run", side_effect=stuck_verification):
+            with self.assertRaisesRegex(SystemExit, r"La demo superó el límite de 0\.1 segundos"):
+                runpy.run_module("demo", run_name="__main__")
 
     def test_inspection_stale_or_invalid(self):
         req = fixture(self.repo)

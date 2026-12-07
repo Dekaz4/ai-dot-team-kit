@@ -62,7 +62,7 @@ def demo(repo):
             subprocess.run([sys.executable, "-I", "-B", "-c",
                             "import runpy\nq=runpy.run_path('api.py')['quantity']\n"
                             "assert q(0)==0 and q(3)==3\ntry: q(-1)\nexcept ValueError: pass\n"
-                            "else: raise AssertionError('falta validación')"], cwd=repo, check=True)
+                            "else: raise AssertionError('falta validación')"], cwd=repo, check=True, timeout=15)
             finish.update(evidence="Pruebas de -1, 0 y 3 superadas en un proceso independiente.",
                           sha=task["head"], decision="approve")
         else:
@@ -80,5 +80,8 @@ def demo(repo):
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="dotkit-demo-") as directory:
-        print(json.dumps(demo(Path(directory)), indent=2))
+    try:
+        with TemporaryDirectory(prefix="dotkit-demo-") as directory:
+            print(json.dumps(demo(Path(directory)), indent=2))
+    except subprocess.TimeoutExpired as exc:
+        sys.exit(f"La demo superó el límite de {exc.timeout:g} segundos al esperar a un proceso externo.")
