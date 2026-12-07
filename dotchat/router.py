@@ -1,8 +1,7 @@
 """Automatic per-agent & per-task model router and token/cost optimizer.
 
-Zero extra LLM calls: classifies complexity deterministically in <1ms using agent role,
-workflow phase, attachments, diff size and prompt signals, choosing the cheapest capable
-model tier, context window slice, reasoning effort and completion cap.
+Uses project evidence and the current assignment to choose a model, context window,
+reasoning effort and completion limit without an extra model call.
 """
 import re
 
@@ -103,6 +102,9 @@ TOKEN_SAVING_RULES = (
 
 # Prices in USD per 1,000,000 tokens: (input_usd, cached_input_usd, output_usd)
 MODEL_PRICING_PER_1M = {
+    "gpt-6-luna": (0.10, 0.01, 0.50),
+    "gpt-6.2-sol": (2.00, 0.10, 10.00),
+    "gpt-6.2-astra": (8.00, 0.40, 40.00),
     "gpt-5-nano": (0.05, 0.005, 0.40),
     "gpt-4.1-nano": (0.10, 0.025, 0.40),
     "gpt-5-mini": (0.25, 0.025, 2.00),
@@ -119,13 +121,13 @@ MODEL_PRICING_PER_1M = {
     "claude-3-7-sonnet-latest": (3.00, 0.30, 15.00),
 }
 
-# Ordered fallback chains per provider & tier so Tier-1/Tier-N accounts always succeed
+# Ordered fallbacks for accounts that lack access to a preferred model.
 PROVIDER_TIER_MODELS = {
     "openai": {
-        "nano": ["gpt-5-nano", "gpt-4.1-nano", "gpt-4o-mini"],
-        "mini": ["gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini"],
-        "reasoning": ["o4-mini", "gpt-5-mini", "o3-mini", "gpt-4.1"],
-        "flagship": ["gpt-5", "gpt-4.1", "gpt-4o"],
+        "nano": ["gpt-6-luna", "gpt-5-nano"],
+        "mini": ["gpt-6.2-sol", "gpt-5-mini"],
+        "reasoning": ["gpt-6.2-astra", "gpt-5"],
+        "flagship": ["gpt-6.2-astra", "gpt-5"],
     },
     "deepseek": {
         "nano": ["deepseek-chat"],
@@ -176,14 +178,14 @@ def uses_max_completion_tokens(provider, model):
     if provider != "openai":
         return False
     m = (model or "").lower()
-    return m.startswith(("gpt-5", "o1", "o3", "o4"))
+    return m.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
 
 def supports_reasoning_effort(provider, model):
     if provider != "openai":
         return False
     m = (model or "").lower()
-    return m.startswith(("gpt-5", "o3", "o4"))
+    return m.startswith(("gpt-5", "gpt-6", "o3", "o4"))
 
 
 def estimate_cost_usd(model, prompt_tokens=0, completion_tokens=0, cached_tokens=0, total_tokens=0):
@@ -220,6 +222,16 @@ def role_policy(profile):
     )
 
 
+def consultation_output_cap(provider, step):
+    caps = (430, 2000, 850) if provider == "openai" else (320, 650, 400)
+    return caps[min(2, step)]
+
+
+_HIGH_IMPACT = {"security", "architecture", "identidad-y-acceso", "pagos", "webhooks",
+                "transacciones-sqlite", "concurrencia", "migraciones"}
+_SCOPED_FINDINGS = {"timeout", "docstring", "mutable-default"}
+
+
 def select_route(
     *,
     provider,
@@ -232,33 +244,56 @@ def select_route(
     source_len=0,
     diff_len=0,
     rejections=0,
-    hop=0,
+    project_complexity="low",
+    project_risk="medium",
+    task_needs=(),
+    finding_rule=None,
     limit_output=1800,
 ):
     """Decide model tier, candidate models, history window, completion cap and reasoning effort."""
     pol = role_policy(profile)
     is_auto = not requested_model or requested_model.strip().lower() in ("auto", "smart")
+    txt = (user_text or "").strip()
+    scoped = finding_rule in _SCOPED_FINDINGS
+    advanced = (
+        bool(_HIGH_IMPACT.intersection((*task_needs, profile)))
+        or bool(_DEEP_REASONING_RE.search(txt))
+        or rejections > 0 or len(task_needs) > 1 or diff_len > 6500
+        or not scoped and (project_complexity == "high" or project_risk == "high" or source_len > 16000)
+    )
+    is_openai = provider == "openai"
 
     # 1. Determine functional tier & token budget
     if consult_step is not None:
         if consult_step == 0:
-            tier, cap, effort, hist, reason = "nano", 320, "minimal", 3, "Auto · coordinación"
+            tier, effort, hist, reason = "nano", "minimal", 3, "Auto · coordinación"
         elif consult_step == 1:
-            tier, cap, effort, hist, reason = "mini", 650, "low", 4, "Auto · inspección código"
+            tier, effort, hist, reason = ("reasoning", "medium", 5, "Auto · análisis técnico complejo") if (
+                is_openai and advanced
+            ) else ("mini", "low", 4, "Auto · análisis de evidencias")
         else:
-            tier, cap, effort, hist, reason = "nano", 400, "minimal", 5, "Auto · síntesis breve"
+            tier, effort, hist, reason = ("mini", "low", 5, "Auto · síntesis del análisis") if (
+                is_openai and advanced
+            ) else ("nano", "minimal", 5, "Auto · síntesis breve")
+        cap = consultation_output_cap(provider, consult_step)
     elif phase == "execute":
-        if rejections > 0 or source_len > 16000:
+        complex_edit = advanced if is_openai else rejections > 0 or source_len > 16000
+        if complex_edit:
             tier, cap, effort, hist, reason = "flagship", 4096, "medium", 14, "Auto · entrega compleja"
         else:
             tier, cap, effort, hist, reason = "mini", 3000, "low", 10, "Auto · edición código"
     elif phase == "verify":
-        if diff_len > 2800 or rejections > 0 or profile in ("security", "architecture"):
+        complex_review = advanced if is_openai else diff_len > 2800 or rejections > 0 or profile in ("security", "architecture")
+        if complex_review:
             tier, cap, effort, hist, reason = "reasoning", 2200, "medium", 10, "Auto · auditoría QA"
         else:
             tier, cap, effort, hist, reason = "mini", 1500, "low", 8, "Auto · revisión diff"
+    elif phase == "advice" and is_openai:
+        if advanced:
+            tier, cap, effort, hist, reason = "reasoning", 2400, "medium", 0, "Auto · diagnóstico especializado"
+        else:
+            tier, cap, effort, hist, reason = "mini", 1500, "low", 0, "Auto · consulta técnica"
     else:
-        txt = (user_text or "").strip()
         deep = bool(_DEEP_REASONING_RE.search(txt)) or txt.count("```") >= 2 or len(txt) > 1100
         tech = has_attachments or bool(_TECH_CODE_RE.search(txt)) or len(txt) > 220
 
@@ -281,7 +316,8 @@ def select_route(
     # Reasoning and visible text share the response allowance. Leave room for
     # the patch on small budgets instead of raising the user's output ceiling.
     max_tokens = min(cap, int(limit_output))
-    if phase in ("execute", "verify") and effort == "medium" and max_tokens * 2 < cap:
+    if effort == "medium" and (phase == "execute" and max_tokens * 2 < cap
+                              or (phase in ("verify", "advice") or consult_step is not None) and max_tokens < cap):
         effort = "low"
 
     # 2. Resolve concrete model list

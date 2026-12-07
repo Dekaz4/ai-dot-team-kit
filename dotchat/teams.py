@@ -10,7 +10,7 @@ import unicodedata
 from dotkit.cli import dispatch
 from dotkit.config import check, digest, make_config
 from dotkit.inspection import _LANG, _SENSITIVE, _SKIP, _git
-from dotkit.selection import CATALOG
+from dotkit.selection import CATALOG, TeamBudgetError
 from .store import AGENT_TEMPLATES, safe
 
 
@@ -255,14 +255,15 @@ def _scan(root, snap):
             overview.append(f"Recorrido por comprobar en {module} · " + ", ".join(related))
             if len(overview) >= 12:
                 break
-    return hits, overview
+    source_count = scanned - len(tests) - len(docs)
+    return hits, overview, (source_count, len(modules))
 
 
 def build_brief(root, project_name, snap, branch, objective=""):
     """Create a validated kit brief from local evidence without sending a repository to a provider."""
     name = safe((project_name or PurePosixPath(str(root).replace("\\", "/")).name or "Proyecto").strip()[:80])
     goal = safe(" ".join(objective.split())[:1000]) if objective.strip() else ""
-    hits, overview = _scan(root, snap)
+    hits, overview, (source_count, module_count) = _scan(root, snap)
     requested = _objective_roles(goal)
     needs = list(dict.fromkeys([*requested, *sorted(hits)]))
     if not needs:
@@ -290,12 +291,18 @@ def build_brief(root, project_name, snap, branch, objective=""):
             why = f"El objetivo solicitado requiere {profile['name']}."
         work[skill] = dict(reason=why, deliverable=profile["deliverable"])
     primary = needs[0]
+    if len(needs) > 4 or source_count >= 120 or module_count >= 12:
+        complexity = "high"
+    elif len(needs) > 1 or source_count >= 35 or module_count >= 4:
+        complexity = "medium"
+    else:
+        complexity = "low"
     return dict(project=name, target=branch, commit=snap["commit"],
                 objective=goal or f"Mantener y comprobar las funciones versionadas de {name}.",
                 evidence=evidence, constraints=["Una mejora y un turno por proyecto. Revisar la versión exacta antes de integrar."],
                 tools=sorted(set(snap["tools"]) | {"Git"}), needs=needs, task_needs=[primary],
                 risk="high" if set(needs) & {"pagos", "security", "identidad-y-acceso", "webhooks"} else "medium",
-                complexity="high" if len(needs) > 4 else "medium" if len(needs) > 1 else "low",
+                complexity=complexity,
                 catalog=profiles, work=work,
                 budget=max(10, 1 + sum(_profile(k)["cost"] for k in needs)))
 
@@ -370,6 +377,13 @@ def ensure_team(store, room):
     chosen = _bound(room, profiles)
     if status["task"] or status["paused"] or any(room.d.get(k) for k in ("job", "blocked", "pending", "queue", "work")):
         return chosen
+    connection = None
+    if len(profiles) > len(chosen) >= 2 and store.get_prefs()["default_provider"] == "auto":
+        assigned_connections = {(store.members[mid]["provider"], store.members[mid]["alias"]) for mid in chosen.values()}
+        if len(assigned_connections) == 1:
+            provider, alias = next(iter(assigned_connections))
+            if provider == "openai" and store.has_credential(provider, alias):
+                connection = {"provider": provider, "alias": alias, "model": "auto"}
     additions = []
     for role, profile in profiles.items():
         if role in chosen:
@@ -382,7 +396,7 @@ def ensure_team(store, room):
             store.update_member(mid, instructions=" ".join((profile["responsibility"], profile["deliverable"],
                                                            profile["activate"]))[:2000])
         else:
-            mid = _member(room, role, profile)
+            mid = _member(room, role, profile, connection=connection)
         room.attach(mid)
         chosen[role] = mid
         additions.append(f"@{store.members[mid]['name']} · {profile['name']}. {profile['deliverable']}")
@@ -525,8 +539,8 @@ def _reconfigure(room, current, brief, snap, reason):
     return True
 
 
-def reassess(room, objective=""):
-    """Refresh evidence between tasks. Existing roles, aliases, exclusions and limits are retained."""
+def reassess(room, objective="", *, capacity=None):
+    """Refresh the project scope and honor an explicit approval of the computed minimum."""
     c = _between(room)
     old = c["brief"]
     snap = dispatch(room.root, "inspect", remote=room.d["remote"], target=c["target"])
@@ -539,15 +553,20 @@ def reassess(room, objective=""):
     for field in ("catalog", "work"):
         brief[field] = {**analysis[field], **old.get(field, {})}
     brief["objective"] = analysis["objective"]
-    brief["evidence"] = list(dict.fromkeys([*old["evidence"], *analysis["evidence"]]))
+    brief["evidence"] = list(dict.fromkeys([*analysis["evidence"], *old["evidence"]]))
     brief["task_needs"] = analysis["task_needs"] if objective else old["task_needs"]
     levels = ("low", "medium", "high")
     for field in ("risk", "complexity"):
         brief[field] = max(old[field], analysis[field], key=levels.index)
-    if set(old["needs"]) != set(brief["needs"]):
-        brief["require"] = list(dict.fromkeys([*old.get("require", []), *c["profiles"]]))
-    if set(old["needs"]) != set(brief["needs"]) or brief["objective"] != old["objective"]:
-        _reconfigure(room, c, brief, snap, "He actualizado el equipo al comprobar cambios en el alcance del proyecto.")
+    if c["inspected"] != snap["commit"] or any(brief[k] != old[k] for k in ("needs", "objective", "risk", "complexity")):
+        reason = "He actualizado los perfiles y la evaluación técnica del proyecto."
+        try:
+            _reconfigure(room, c, brief, snap, reason)
+        except TeamBudgetError as exc:
+            if type(capacity) is not int or capacity != exc.minimum:
+                raise
+            brief["budget"] = capacity
+            _reconfigure(room, c, brief, snap, reason)
     ensure_team(room.store, room)
     room.d.update(managed_team=True, team_scan=snap["commit"])
     room.save()
@@ -561,7 +580,15 @@ def refresh_if_changed(room):
     current = _between(room)
     head = _git(room.root, "rev-parse", "refs/heads/" + current["target"]).decode("ascii").strip()
     if head != (room.d.get("team_scan") or current["brief"].get("commit")):
-        reassess(room)
+        try:
+            reassess(room)
+        except TeamBudgetError as exc:
+            room.d["team_scan"] = head
+            room.event("Dekaz", f"El equipo actual sigue disponible. El nuevo alcance requiere {exc.minimum} "
+                       f"unidades de planificación y el límite actual es {exc.budget}. Abre Analizar equipo para decidir.",
+                       key="team-capacity-" + digest([room.id, head, exc.budget, exc.minimum]),
+                       team_change=True)
+            ensure_team(room.store, room)
     else:
         ensure_team(room.store, room)
 

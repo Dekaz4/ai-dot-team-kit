@@ -922,13 +922,13 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
     <div class="modal-body">
       <div class="provider-card" style="background:var(--accent-soft);border-color:var(--accent)">
         <div class="provider-head">
-          <div class="provider-title">Modelo y presupuesto</div>
+          <div class="provider-title">Modelo por defecto</div>
           <button class="btn-primary" id="btnApplyOpenAIAll" title="Configura todos tus agentes existentes en OpenAI con selección automática de modelo">⚡ Activar OpenAI Auto en todos los agentes</button>
         </div>
         <p style="font-size:12.6px;margin:6px 0 10px;line-height:1.45">
           El modelo <strong>auto</strong> se elige según la tarea y el proveedor de cada agente. Una conexión de pago puede generar costes.
         </p>
-        <div class="grid-2" style="margin-bottom:10px">
+        <div style="margin-bottom:10px">
           <div class="field" style="margin:0">
             <label>Modo por defecto al crear agentes</label>
             <select id="prefDefaultProvider">
@@ -938,10 +938,6 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
               <option value="gemini">Google Gemini Smart Auto</option>
               <option value="deepseek">DeepSeek Smart Auto</option>
             </select>
-          </div>
-          <div class="field" style="margin:0">
-            <label>Presupuesto mensual objetivo (USD)</label>
-            <input type="number" id="prefMonthlyBudget" min="1" max="10000" step="1" value="100">
           </div>
         </div>
         <div class="grid-2">
@@ -1153,7 +1149,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
   </div>
 </div>
 
-<!-- MODAL 6: Budget Limits -->
+<!-- MODAL 6: Round Limits -->
 <div class="modal-backdrop" id="modalLimits">
   <div class="modal-card">
     <div class="modal-head">
@@ -1167,6 +1163,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
         <div class="field"><label>Tokens máx. salida por llamada</label><input type="number" id="limOutput" min="64" max="8192"></div>
         <div class="field"><label>Reserva total de salida</label><input type="number" id="limTotal" min="128" max="250000"></div>
       </div>
+      <p id="limWorkHint" hidden>Durante una mejora puedes ampliar las intervenciones y la reserva total de salida.</p>
     </div>
     <div class="modal-foot">
       <button class="btn-secondary" data-close="modalLimits">Cancelar</button>
@@ -1203,8 +1200,8 @@ const THEMES = ["pastel", "telegram", "dark"];
 const THEME_NAMES = { pastel: "✨ Pastel", telegram: "💙 Telegram", dark: "🌙 Oscuro" };
 
 let S = {
-  prefs: { theme: "pastel", default_provider: "auto", monthly_budget_usd: 100, free_primary: "openrouter", max_hops: 3 },
-  budget: { month: "", budget_usd: 100, spent_usd: 0, remaining_usd: 100, percent: 0, calls: 0, tokens: 0, cached_tokens: 0 },
+  prefs: { theme: "pastel", default_provider: "auto", free_primary: "openrouter", max_hops: 3 },
+  budget: { spent_usd: 0, cached_tokens: 0 },
   preferred_provider: "free",
   connections: [],
   templates: [],
@@ -1304,7 +1301,7 @@ function applyTheme(theme) {
   document.getElementById("btnTheme").textContent = THEME_NAMES[S.prefs.theme];
 }
 
-function providerShortBadge(prov, model, routeReason = "", costUsd = 0) {
+function providerShortBadge(prov, model, routeReason = "") {
   let base = "";
   if (prov === "free") base = "Gratis · Auto";
   else if (prov === "openrouter") base = (model || "").includes(":free") || model === "openrouter/free" ? "OpenRouter · Gratis" : `OpenRouter · ${model}`;
@@ -1315,9 +1312,6 @@ function providerShortBadge(prov, model, routeReason = "", costUsd = 0) {
   else if (prov === "deepseek") base = `DeepSeek · ${model || "auto"}`;
   else base = `${prov} · ${model || ""}`;
   if (routeReason && routeReason !== "Modelo fijo") base += ` (${routeReason})`;
-  if (costUsd && costUsd > 0) {
-    base += costUsd < 0.01 ? ` · $${costUsd.toFixed(4)}` : ` · $${costUsd.toFixed(3)}`;
-  }
   return base;
 }
 
@@ -1537,7 +1531,7 @@ function renderRoom(scrollBottom = false) {
         <div class="bubble-header">
           <span class="sender-name" style="color:${esc(e.color || 'var(--accent)')}" data-id="${esc(e.member)}" onclick="openEditAgent(this.dataset.id)">${esc(e.author)}</span>
           <span class="sender-badge">${esc((S.catalog_profiles[e.profile] || e.profile || "agente") + stageTxt)}</span>
-          <span class="sender-model">${esc(providerShortBadge(e.provider || "", e.model || "", e.route_reason || "", e.cost_usd || 0))}</span>
+          <span class="sender-model">${esc(providerShortBadge(e.provider || "", e.model || "", e.route_reason || ""))}</span>
         </div>`;
     }
 
@@ -1751,6 +1745,7 @@ function drawTeam(r) {
       </span></summary>
       ${line("Motivo", p.reason)}${line("Responsabilidad", p.responsibility)}${line("Entrega", p.deliverable)}
       ${line("Cuándo interviene", p.activation)}${line("Conexión", [p.provider, p.model].filter(Boolean).join(" · "))}
+      ${p.active && r.live?.active && r.live.name === p.name ? line("Modelo en uso", [r.live.model, r.live.route_reason].filter(Boolean).join(" · ")) : ""}
       ${editable ? `<button class="icon-pill" data-id="${esc(editable.id)}" onclick="openEditAgent(this.dataset.id)">Configurar agente</button>` : ""}
     </details>`;
   }).join("") || `<p class="work-note">${({project:"Analiza el proyecto para configurar el equipo.", task:"Sin asignaciones en esta tarea.", now:"Nadie está trabajando ahora."})[S.teamView]}</p>`;
@@ -1763,7 +1758,12 @@ function drawTeam(r) {
       ${line("Especialidad", n.skill)}${line("Motivo", n.reason)}${line("Entrega", n.deliverable)}</details>`).join("") : "";
   const lock = !!(r.kit_status?.task || r.live?.active || r.pending || r.blocked || r.automation?.active || r.automation?.status === "permission");
   document.getElementById("btnTeamAnalysis").disabled = lock || S.workBusy;
-  document.getElementById("teamAnalysisHelp").textContent = lock ? "Podrás revisar la composición entre tareas." : "Despliega cada agente para ver su función.";
+  const assessment = r.team_assessment;
+  const levels = {low:"bajo",medium:"medio",high:"alto"};
+  const complexity = {low:"baja",medium:"media",high:"alta"};
+  document.getElementById("teamAnalysisHelp").textContent = lock ? "Podrás revisar la composición entre tareas." : assessment
+    ? `Analizado ${assessment.revision.slice(0,10)} · Complejidad ${complexity[assessment.complexity]} · Riesgo ${levels[assessment.risk]}`
+    : "Despliega cada agente para ver su función.";
 }
 
 function renderDrawer(r) {
@@ -1776,31 +1776,24 @@ function renderDrawer(r) {
     a.can_integrate ? "Tu decisión" : r.job_card?.state === "error" ? "Incompleta" :
     phases[t?.phase] || (a.active ? "En curso" : "Disponible");
   document.getElementById("drawerWorkBox").innerHTML = workPanel(r, false);
-  document.getElementById("btnOpenLimits").disabled = !!(r.work || r.job_card || r.live?.active);
-  document.getElementById("btnOpenLimits").title = r.work ? "Puedes ajustar los límites entre tareas" : "Configura la ronda";
+  document.getElementById("btnOpenLimits").disabled = limitsUnavailable(r);
+  document.getElementById("btnOpenLimits").title = r.work ? "Amplía las intervenciones o la reserva de salida" : "Configura la ronda";
   document.getElementById("btnNewDebateDrawer").disabled = !!(r.pending || r.job_card || r.blocked || r.live?.active || r.kit_status?.running?.length);
 
-  // Usage & Monthly Budget ($100 tracker)
-  const u = r.usage, lim = r.limits, b = S.budget || { budget_usd: 100, spent_usd: 0, percent: 0, cached_tokens: 0 };
-  const barColor = b.percent > 85 ? "#ef4444" : (b.percent > 60 ? "#f59e0b" : "#10b981");
+  const u = r.usage, lim = r.limits, b = S.budget || {};
   document.getElementById("drawerUsage").innerHTML = `
     <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
       <div style="display:flex;justify-content:space-between;font-weight:700;color:var(--ink);font-size:12.5px">
-        <span>Gasto estimado del mes (${esc(b.month || "actual")})</span>
-        <span>$${Number(b.spent_usd || 0).toFixed(4)} / $${Number(b.budget_usd || 100).toFixed(0)}</span>
-      </div>
-      <div style="height:6px;border-radius:999px;background:rgba(139,92,246,0.14);margin:6px 0;overflow:hidden">
-        <div style="height:100%;width:${Math.max(1, b.percent || 0)}%;background:${barColor};border-radius:999px"></div>
+        <span>Gasto total estimado</span>
+        <span>$${Number(b.spent_usd || 0).toFixed(4)}</span>
       </div>
       <div style="font-size:11px;display:flex;justify-content:space-between">
-        <span>Margen estimado · <strong>$${Number(b.remaining_usd ?? 100).toFixed(2)}</strong></span>
         <span>En caché · <strong>${Number(b.cached_tokens || 0)} tok</strong></span>
       </div>
     </div>
     <div>Intervenciones en ronda · <strong>${Number(u.count)} / ${Number(lim.calls)}</strong></div>
-    ${u.count >= lim.calls ? '<div>Límite de ronda alcanzado. Pulsa Nuevo debate al terminar el turno pendiente.</div>' : ''}
+    ${u.count >= lim.calls ? '<div>Límite de intervenciones alcanzado. Pulsa Ajustar para ampliarlo.</div>' : ''}
     <div>Tokens de la ronda · <strong>${Number(u.tokens || 0)}</strong></div>
-    <div>Coste de la sala · <strong>$${Number(u.cost_usd || 0).toFixed(4)}</strong></div>
     <div>Salida por llamada · <strong>${Number(lim.output)} tokens</strong></div>
     <div>Salida reservada · <strong>${Number(u.reserved)} / ${Number(lim.total)}</strong></div>
     ${t ? `<div>Intentos del turno · <strong>${Number(t.attempts)} / ${Number(r.kit_status.limits?.max_attempts)}</strong></div>` : ""}
@@ -1949,6 +1942,15 @@ async function workAction(kind, payload = {}) {
     if (endpoint === "/api/stop") body.action = kind;
     const res = await api(endpoint, body);
     if (S.room?.id !== id) return false;
+    if (kind === "team" && res.team_budget && S.decision?.kind === "team" && S.decision.room === id) {
+      const {current, minimum} = res.team_budget;
+      S.decision.teamCapacity = {minimum, objective:payload.objective};
+      document.getElementById("decisionDetail").innerHTML =
+        `<strong>${esc(S.room.name)}</strong><p>El equipo tiene ${esc(current)} puntos de planificación. Para cubrir las necesidades detectadas hacen falta ${esc(minimum)}.</p>
+        <p>Estos puntos sirven para asignar perfiles. El gasto estimado y las llamadas por ronda se registran aparte.</p>`;
+      document.getElementById("decisionConfirm").textContent = `Configurar con ${minimum} puntos`;
+      return false;
+    }
     S.room = res.room; S.rooms = res.rooms;
     if (res.budget) S.budget = res.budget;
     if (res.roster) S.roster = res.roster;
@@ -2019,7 +2021,8 @@ async function confirmDecision() {
   const text = document.getElementById("decisionText").value.trim();
   if (d.kind === "changes" && !text) return toast("Indica el ajuste que quieres pedir.", true);
   if (d.kind === "withdraw" && !text) return toast("Indica el motivo de la cancelación.", true);
-  const payload = d.kind === "team" ? {objective:text} :
+  const capacity = d.teamCapacity?.objective === text ? d.teamCapacity.minimum : undefined;
+  const payload = d.kind === "team" ? {objective:text, ...(capacity === undefined ? {} : {capacity})} :
     d.kind === "withdraw" ? {sha:d.sha,reason:text,stopped:true} :
     d.kind === "changes" ? {sha:d.sha,reason:text} :
     d.kind === "confirmStop" ? {confirmed:true} : {sha:d.sha};
@@ -2080,6 +2083,57 @@ async function openRepoFile(path) {
 function openModal(id) { document.getElementById(id).classList.add("open"); }
 function closeModal(id) { document.getElementById(id).classList.remove("open"); }
 
+function limitsUnavailable(room) {
+  return !room || !!(room.pending || room.live?.active || room.automation?.confirm_stop);
+}
+
+function openLimitsModal() {
+  const room = S.room;
+  if (limitsUnavailable(room)) return;
+  const {calls, seconds, output, total} = room.limits;
+  const active = Boolean(room.work);
+  const callsInput = document.getElementById("limCalls");
+  const secondsInput = document.getElementById("limSeconds");
+  const outputInput = document.getElementById("limOutput");
+  const totalInput = document.getElementById("limTotal");
+  callsInput.value = calls;
+  callsInput.min = active ? calls : 1;
+  secondsInput.value = seconds;
+  secondsInput.disabled = active;
+  outputInput.value = output;
+  outputInput.disabled = active;
+  totalInput.value = total;
+  totalInput.min = active ? total : 128;
+  document.getElementById("limWorkHint").hidden = !active;
+  S.limitsRoom = room.id;
+  openModal("modalLimits");
+}
+
+async function saveRoundLimits() {
+  const room = S.room;
+  if (!room || S.limitsRoom !== room.id) return;
+  if (limitsUnavailable(room)) return toast("Espera a que termine la operación en curso.", true);
+  const calls = document.getElementById("limCalls").value;
+  const total = document.getElementById("limTotal").value;
+  if (room.work && (Number(calls) < room.limits.calls || Number(total) < room.limits.total)) {
+    return toast("Durante una mejora solo puedes ampliar las intervenciones y la reserva de salida.", true);
+  }
+  try {
+    const res = await api("/api/limits", {
+      room_id: room.id,
+      calls,
+      seconds: room.work ? room.limits.seconds : document.getElementById("limSeconds").value,
+      output: room.work ? room.limits.output : document.getElementById("limOutput").value,
+      total,
+    });
+    if (room.id !== S.room?.id) return;
+    S.room = res.room;
+    closeModal("modalLimits");
+    renderRoom(false);
+    toast("Límites de ronda actualizados");
+  } catch (e) { toast(e.message, true); }
+}
+
 /* Connections & Free Models Modal */
 async function openConnectionsModal() {
   openModal("modalConnections");
@@ -2089,7 +2143,6 @@ async function openConnectionsModal() {
     S.prefs = data.prefs;
     if (data.budget) S.budget = data.budget;
     document.getElementById("prefDefaultProvider").value = S.prefs.default_provider || "auto";
-    document.getElementById("prefMonthlyBudget").value = S.prefs.monthly_budget_usd ?? 100;
     document.getElementById("prefFreePrimary").value = S.prefs.free_primary || "openrouter";
     document.getElementById("prefMaxHops").value = String(S.prefs.max_hops ?? 3);
     document.getElementById("prefAutoWork").checked = S.prefs.auto_work !== false;
@@ -2502,17 +2555,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnSavePrefs").onclick = async () => {
     try {
       const default_provider = document.getElementById("prefDefaultProvider").value;
-      const monthly_budget_usd = parseFloat(document.getElementById("prefMonthlyBudget").value || "100");
       const free_primary = document.getElementById("prefFreePrimary").value;
       const max_hops = parseInt(document.getElementById("prefMaxHops").value, 10);
       const auto_work = document.getElementById("prefAutoWork").checked;
-      const data = await api("/api/prefs", { default_provider, monthly_budget_usd, free_primary, max_hops, auto_handoff: max_hops > 0, auto_work });
+      const data = await api("/api/prefs", { default_provider, free_primary, max_hops, auto_handoff: max_hops > 0, auto_work });
       S.prefs = data.prefs;
       S.preferred_provider = data.preferred_provider;
       if (data.budget) S.budget = data.budget;
       closeModal("modalConnections");
       renderRoom(false);
-      toast("Preferencias y presupuesto guardados");
+      toast("Preferencias guardadas");
     } catch (e) { toast(e.message, true); }
   };
 
@@ -2633,29 +2685,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   };
 
   document.getElementById("btnNewDebateDrawer").onclick = resetDebateNow;
-  document.getElementById("btnOpenLimits").onclick = () => {
-    if (!S.room) return;
-    document.getElementById("limCalls").value = S.room.limits.calls;
-    document.getElementById("limSeconds").value = S.room.limits.seconds;
-    document.getElementById("limOutput").value = S.room.limits.output;
-    document.getElementById("limTotal").value = S.room.limits.total;
-    openModal("modalLimits");
-  };
-
-  document.getElementById("btnSaveLimits").onclick = async () => {
-    if (!S.room) return;
-    try {
-      const res = await api("/api/limits", {
-        room_id: S.room.id,
-        calls: document.getElementById("limCalls").value,
-        seconds: document.getElementById("limSeconds").value,
-        output: document.getElementById("limOutput").value,
-        total: document.getElementById("limTotal").value,
-      });
-      S.room = res.room; closeModal("modalLimits"); renderRoom(false);
-      toast("Límites actualizados");
-    } catch (e) { toast(e.message, true); }
-  };
+  document.getElementById("btnOpenLimits").onclick = openLimitsModal;
+  document.getElementById("btnSaveLimits").onclick = saveRoundLimits;
 
   // Composer interactions
   const inp = document.getElementById("msgInput");

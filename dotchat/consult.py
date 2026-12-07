@@ -2,11 +2,13 @@
 import json
 from pathlib import PurePosixPath
 import re
+import subprocess
 import unicodedata
 
 from dotkit.config import plan_for
+from dotkit.engine import assignment
 from dotkit.inspection import _git, _LANG, _SENSITIVE, _SKIP
-from .evidence import is_test_file, signals
+from .evidence import is_test_file, signals, validate_change
 from .gitops import git, source
 from .store import check, safe
 
@@ -28,7 +30,7 @@ def execute_requested(text):
 
 
 def requested(text):
-    if execute_requested(text):
+    if execute_requested(text) or verification_requested(text):
         return True
     text = " ".join(text.casefold().strip(" ¿¡.!?").split())
     return bool(re.fullmatch(
@@ -45,6 +47,12 @@ def requested(text):
         r"(?:,? por favor)?", text))
 
 
+def verification_requested(text):
+    query = " ".join(text.casefold().strip(" ¡!.").split())
+    return bool(re.fullmatch(r"(?:compru[eé]balo|verif[ií]calo|comprueba eso|verifica eso)"
+                             r"(?: entonces| ahora| por favor)?", query))
+
+
 def team(room, message):
     from .teams import task_needs
 
@@ -53,8 +61,10 @@ def team(room, message):
     check(not status["task"], "Ya hay una mejora activa. Consulta el turno en Estado y versiones.")
     config = state["config"]
     sha = git(room.root, "rev-parse", "refs/heads/" + status["target"])
-    report = inspect(room.root, sha, include_docs="docs" in config["brief"]["needs"])
-    plan = plan_for(config, task_needs(room, report))
+    report = inspect(room.root, sha, include_docs="docs" in config["brief"]["needs"],
+                     withdrawn=state.get("withdrawn", ()))
+    needs = task_needs(room, report)
+    plan = plan_for(config, needs)
     members = room.store.members
 
     def choose(profiles):
@@ -68,7 +78,7 @@ def team(room, message):
     reviewer = choose([plan["verify"]])
     check(lead != reviewer, "Falta una revisión independiente.")
     return dict(message=message, lead=lead, reviewer=reviewer, step=0, state=status["state_commit"],
-                sha=sha, report=report)
+                sha=sha, report=report, needs=needs)
 
 
 def validate(room, turn, status):
@@ -96,6 +106,13 @@ def _reports(path, lang, body, sha):
                          actionable=item["rule"] not in ("sample", "todo", "silent-except"))
 
 
+def _matching_reports(path, lang, body, sha, title):
+    for rank, item in _reports(path, lang, body, sha):
+        legacy = title == "Limitar la espera del proceso externo" and item["rule"] == "timeout"
+        if not title or title in (item["title"], item["goal"]) or legacy:
+            yield rank, item
+
+
 def recover_report(root, base_sha, path, title=""):
     """Reconstruct an old draft from its pinned blob, never from a moving checkout."""
     body = source(root, base_sha, path)
@@ -103,19 +120,62 @@ def recover_report(root, base_sha, path, title=""):
     lang = _LANG.get(suffix) or _DOCS.get(suffix)
     if not lang:
         return None
-    matches = []
-    for rank, item in _reports(path, lang, body, base_sha):
-        matches_title = title in (item["title"], item["goal"])
-        legacy = title == "Limitar la espera del proceso externo" and item["rule"] == "timeout"
-        if not title or matches_title or legacy:
-            matches.append((rank, item))
+    matches = list(_matching_reports(path, lang, body, base_sha, title))
     if not matches:
         return None
     _, chosen = max(matches, key=lambda pair: pair[0])
     return dict(chosen, count=1, editable=True)
 
 
-def inspect(repo, sha, *, include_docs=False):
+def _finding_identity(report):
+    return tuple(report.get(k) for k in ("path", "rule", "symbol", "anchor", "occurrence"))
+
+
+def _withdrawn_findings(repo, withdrawn):
+    """Resolve rejected archived findings from immutable Git blobs, without relying on titles alone."""
+    excluded = set()
+    for task in withdrawn:
+        reviews = [item for item in task["reviews"] if item["decision"] == "reject"]
+        if not reviews:
+            continue
+        base = task["base"]
+        # A previous delivery may have changed the wrong location. Start with the
+        # final rejected version and require evidence before blocking a finding.
+        revision = reviews[-1]["sha"]
+        try:
+            paths = git(repo, "diff", "--name-only", "-z", "--no-ext-diff", base, revision, raw=True)
+            path, separator, extra = paths.decode("utf8").partition("\0")
+            if not path or not separator or extra:
+                continue
+            suffix = PurePosixPath(path).suffix.lower()[1:]
+            lang = _LANG.get(suffix) or _DOCS.get(suffix)
+            if not lang:
+                continue
+            original = source(repo, base, path)
+            matches = [report for _, report in _matching_reports(path, lang, original, base, task["title"])
+                       if report["actionable"]]
+            if len(matches) > 1:
+                # Older task titles might omit the affected symbol or occurrence.
+                # Match the actual edit before suppressing one of those findings.
+                changed = source(repo, revision, path)
+                confirmed = []
+                for report in matches:
+                    try:
+                        validate_change(path, original, changed, report)
+                    except (ValueError, SyntaxError, RecursionError):
+                        continue
+                    confirmed.append(report)
+                matches = confirmed
+            if len(matches) == 1:
+                excluded.add(_finding_identity(matches[0]))
+        except (ValueError, OSError, RecursionError, subprocess.SubprocessError):
+            continue
+    return excluded
+
+
+def inspect(repo, sha, *, include_docs=False, withdrawn=()):
+    excluded_assignments = {assignment(task) for task in withdrawn}
+    excluded_findings = _withdrawn_findings(repo, withdrawn)
     entries = []
     for row in _git(repo, "ls-tree", "-rlz", sha).split(b"\0"):
         if not row.startswith((b"100644 blob ", b"100755 blob ")):
@@ -152,7 +212,8 @@ def inspect(repo, sha, *, include_docs=False):
                     continue
                 safe(body, max_len=64000)
                 for score, report in _reports(path, lang, body, sha):
-                    if score > rank:
+                    if (score > rank and _finding_identity(report) not in excluded_findings
+                            and (not excluded_assignments or assignment(report) not in excluded_assignments)):
                         rank, best = score, report
                 count += 1
             except (ValueError, RecursionError):
@@ -177,7 +238,8 @@ def prepare(room, turn, prompt):
                               for i, raw in history for e in [json.loads(raw)] if i == message or e.get("member")]
     prompt["reply"] = prompt["conversation"][-1]["id"]
     if "report" not in turn:  # Existing queued consultations may predate the initial inspection.
-        turn["report"] = inspect(room.root, turn["sha"])
+        state = room.state()[1]
+        turn["report"] = inspect(room.root, turn["sha"], withdrawn=state.get("withdrawn", ()))
     report = turn["report"]
     if not turn.get("inspected"):
         coverage = " · muestra parcial" if report.get("partial") else ""
@@ -223,14 +285,19 @@ _CLAIM = re.compile(
     r"i (?:ran|have run|changed|verified|updated)|all tests pass|git push realizado)\b"
     r"|\b\d+\s*/\s*\d+\s*(?:tests?|pruebas?|ok)\b"
 )
+_PROPOSED_CHECK = re.compile(r"^(?:comprueba|revisa|contrasta|verifica|valida|prueba)\b", re.IGNORECASE)
+
+
+def _claims_action(text):
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(c for c in normalized if not unicodedata.combining(c))
+    normalized = " ".join(re.sub(r"[*_~`]", "", normalized).split())
+    return bool(_CLAIM.search(normalized))
 
 
 def chat_text(room, turn, text):
     """Do not turn a conversational response into an unverified action or verdict."""
-    normalized = unicodedata.normalize("NFKD", text.casefold())
-    normalized = "".join(c for c in normalized if not unicodedata.combining(c))
-    normalized = " ".join(re.sub(r"[*_~`]", "", normalized).split())
-    if not _CLAIM.search(normalized):
+    if not _claims_action(text):
         return text
     if turn and turn.get("report"):
         r = turn["report"]
@@ -241,12 +308,20 @@ def chat_text(room, turn, text):
             peer = room.store.members[turn["lead"]]["name"]
             return f"@{peer}, revisaría la línea {r['line']}. {r['fact']} ¿Cómo comprobaríamos el caso normal?"
         return f"Propongo {r['criteria'][0].lower()}. También conviene {r['criteria'][1].lower()}."
-    return "La respuesta menciona acciones sin una comprobación vinculada. Consulta los resultados registrados en el chat."
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
+    supported = [part for part in parts if _PROPOSED_CHECK.match(part) and not _claims_action(part)]
+    remaining = " ".join(supported)
+    return remaining if remaining and not _claims_action(remaining) else (
+        "Puedo explicar cómo comprobarlo. Pulsa «Buscar una mejora» para inspeccionar el proyecto."
+    )
+
+
+def participant(turn, step):
+    return turn["reviewer" if step == 1 else "lead"]
 
 
 def entry(turn):
-    mid = turn["reviewer" if turn["step"] == 1 else "lead"]
-    return dict(mid=mid, message=turn["message"], consult=turn)
+    return dict(mid=participant(turn, turn["step"]), message=turn["message"], consult=turn)
 
 
 def advance(room, turn):

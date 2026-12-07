@@ -76,6 +76,27 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             evidence.validate_change(path, "\n" + old, fixed, report)
 
+    def test_archived_rejection_skips_same_finding_after_title_and_line_changes(self):
+        path = "tests/test_cli.py"
+        original = ("import subprocess\nclass Integration:\n"
+                    "    def test_invalid(self):\n        subprocess.run(['adopt'])\n"
+                    "    def test_another(self):\n        subprocess.run(['status'])\n")
+        base = self.commit(path, original)
+        rejected = self.commit(path, original.replace("['adopt'])", "['adopt'], timeout=15)"))
+        current = self.commit(path, "# A comment shifts the original lines\n" + original)
+        withdrawn = dict(base=base, title="Limitar la espera del proceso externo", criteria=["Criterio anterior"],
+                         reviews=[dict(decision="reject", sha=rejected)])
+        before = consult.inspect(self.repo, current)
+        self.assertEqual(before["symbol"], "Integration.test_invalid")
+        self.assertNotEqual(before["title"], withdrawn["title"])
+        excluded = consult._withdrawn_findings(self.repo, [withdrawn])
+        self.assertEqual(excluded, {consult._finding_identity(before)})
+        after = consult.inspect(self.repo, current, withdrawn=[withdrawn])
+        self.assertEqual((after["rule"], after["symbol"]), ("timeout", "Integration.test_another"))
+
+        # A manually cancelled task without a rejection has no finding to exclude.
+        self.assertEqual(consult._withdrawn_findings(self.repo, [dict(withdrawn, reviews=[])]), set())
+
     def test_unverified_claims_do_not_appear_as_receipts_or_leak_location(self):
         room = SimpleNamespace(store=SimpleNamespace(members={"a": {"name": "Vega"}, "b": {"name": "Lúa"}}))
         turn = dict(lead="a", reviewer="b", step=0,
@@ -91,6 +112,11 @@ class EvidenceTest(unittest.TestCase):
                 self.assertNotIn("local.py", reply)
         valid = "@Lúa, ¿qué comprobarías si el envío tarda demasiado?"
         self.assertEqual(consult.chat_text(room, turn, valid), valid)
+        recommendation = "Comprueba el código de retorno y revisa la salida."
+        self.assertEqual(consult.chat_text(room, None, f"He ejecutado las pruebas. {recommendation}"), recommendation)
+        for claim, dependent in (("He ejecutado las pruebas.", "Sin errores."),
+                                 ("He integrado el cambio.", "Ya puedes usarlo.")):
+            self.assertNotIn(dependent, consult.chat_text(room, None, f"{claim} {dependent}"))
 
     def test_verify_checks_exact_candidate_with_isolated_probes_never_launching_repo(self):
         path = "app.py"

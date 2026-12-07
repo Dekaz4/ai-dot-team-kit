@@ -3,6 +3,15 @@
 from copy import deepcopy
 
 
+class TeamBudgetError(ValueError):
+    """The available profiles cover the project above its planning capacity."""
+
+    def __init__(self, budget, minimum):
+        self.budget = budget
+        self.minimum = minimum
+        super().__init__(f"Presupuesto insuficiente ({budget}). Coste mínimo viable: {minimum}.")
+
+
 def _specialist(name, skills, reason, responsibility, deliverable, activate, cost=2):
     return dict(name=name, skills=skills.split(), reason=reason,
                 responsibility=responsibility, deliverable=deliverable,
@@ -254,7 +263,7 @@ def select_team(brief: dict, profiles: dict | None = None) -> dict:
         if not visits[0]:
             raise ValueError("Búsqueda de equipo incompleta. Acota la tarea o las alternativas de perfiles.")
         if min_cost is not None:
-            raise ValueError(f"Presupuesto insuficiente ({budget}). Coste mínimo viable: {min_cost}.")
+            raise TeamBudgetError(budget, min_cost)
         raise ValueError("Falta un revisor independiente de quienes ejecutan la mejora.")
     _, team, plan, live = best
     selected = {k: deepcopy(pool[k]) for k in sorted(team)}

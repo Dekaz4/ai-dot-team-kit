@@ -10,11 +10,15 @@ import time
 from .store import check, safe, uid
 from .providers import connection
 from .gitops import source, git, apply_edits, MAX_SOURCE_BYTES
-from .router import select_route, estimate_cost_usd
+from .router import consultation_output_cap, select_route
 from . import automation
 from . import consult
 
 TEAM_MENTIONS = {"equipo", "todos", "team", "all"}
+
+
+class InvalidDelivery(ValueError):
+    """A complete proposal failed a local check and can be corrected."""
 
 
 def spool(room, run, kind):
@@ -124,23 +128,31 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         not d["began"] or time.time() < d["began"] + limits["seconds"],
         "Tiempo de la ronda agotado. Pulsa Nuevo debate para continuar.",
     )
-    s = room.status()
+    s, state = room.state() if consultation or operational or advisor else (room.status(), {})
+    brief = state.get("config", {}).get("brief", {})
+    active = state.get("active") or {}
     check(not s["paused"], "Proyecto en pausa")
     if consultation:
         consult.validate(room, consultation, s)
         remaining = 3 - consultation["step"]
+        needed_output = sum(
+            min(consultation_output_cap(room.store.members[consult.participant(consultation, step)]["provider"], step),
+                limits["output"])
+            for step in range(consultation["step"], 3)
+        )
         check(
             d["count"] + remaining <= limits["calls"]
-            and d["reserved"] + remaining * limits["output"] <= limits["total"],
+            and d["reserved"] + needed_output <= limits["total"],
             f"La consulta necesita {remaining} intervenciones. Pulsa Nuevo debate o ajusta los límites de la ronda.",
         )
     t, phase, instruction = (
         s["task"],
         None,
         (
-            "Responde en español al mensaje indicado en reply teniendo en cuenta las intervenciones recientes del grupo. "
+            "Responde en español, en una o dos frases, al mensaje indicado en reply. Usa las intervenciones recientes sobre el tema. "
             "Si piden una mejora, sugiere un enfoque concreto y cómo comprobarlo. Si necesitas la visión de otro miembro del grupo, "
-            "menciónalo con @Nombre. Solo estás conversando; los cambios reales en código pasan por Nueva mejora."
+            "menciónalo con @Nombre. Describe las comprobaciones propuestas en futuro. Las acciones reales se registran "
+            "durante una mejora."
         ),
     )
     if w:
@@ -173,23 +185,22 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
 
     full_chat = [x for x in history if x.get("member") or x.get("human") and not x.get("status_query")]
     atts = extract_file_attachments(room, history, reply) if not (consultation or operational or hop or advisor) else []
-    src_code, diff_code, rejections = "", "", 0
+    src_code, diff_code = "", ""
     if operational:
         src_code = safe(source(room.root, t["head"], w["path"]), max_len=MAX_SOURCE_BYTES + 4000)
         if phase == "verify":
             diff_code = git(
-                room.root, "diff", "--no-ext-diff", "--no-textconv", t["base"], t["head"], "--", w["path"]
-            )[:28000]
-        try:
-            _, st_full = room.state()
-            rejections = sum(r["decision"] == "reject" for r in (st_full.get("active") or {}).get("reviews", []))
-        except Exception:
-            rejections = 0
+                room.root, "diff", "--no-ext-diff", "--no-textconv", "--unified=8", t["base"], t["head"], "--", w["path"]
+            )
 
     focus_id = responds_to or reply
     focus_msg = next((x["text"] for x in reversed(full_chat) if x["id"] == focus_id), "")
     if not focus_msg and full_chat:
         focus_msg = full_chat[-1]["text"]
+    if advisor:
+        focus_msg = advisor["question"]
+    report = (consultation or w or {}).get("report") or {}
+    needs = (advisor["skill"],) if advisor else (consultation or active).get("needs", ())
 
     route = select_route(
         provider=m["provider"],
@@ -201,10 +212,16 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         has_attachments=bool(atts),
         source_len=len(src_code),
         diff_len=len(diff_code),
-        rejections=rejections,
-        hop=hop,
+        rejections=sum(r["decision"] == "reject" for r in active.get("reviews", [])),
+        project_complexity=brief.get("complexity", "low"),
+        project_risk=brief.get("risk", "medium"),
+        task_needs=needs,
+        finding_rule=report.get("rule"),
         limit_output=limits["output"],
     )
+    retry_route = (w or {}).get("retry_route") or {}
+    if operational and (phase, t["head"]) == (retry_route.get("phase"), retry_route.get("sha")):
+        route.update({key: value for key, value in retry_route.items() if key not in ("phase", "sha") and value is not None})
 
     # Adaptive history pruning to save input tokens while keeping the replied message & latest clarifications
     sliced = full_chat[-route["history_limit"] :] if len(full_chat) > route["history_limit"] else full_chat
@@ -244,7 +261,8 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
             prompt["attachments"] = atts
     if operational:
         prompt["file"] = w["path"]
-        prompt["source"] = src_code
+        if phase == "execute" or len(src_code) + len(diff_code) <= 42000:
+            prompt["source"] = src_code
         if phase == "execute":
             if len(src_code.splitlines()) > 45:
                 instruction = (
@@ -261,8 +279,10 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         else:
             prompt["diff"] = diff_code
             instruction = (
-                'Revisa el diff y los criterios con concisión. Responde SOLO JSON válido con '
-                '{"text":"pruebas y motivos","decision":"approve o reject","sha":"SHA completo de task.head"}'
+                'Contrasta el diff con todos los criterios y la evidencia. En text indica en hasta 45 palabras '
+                'la comprobación que justifica aprobar o el defecto concreto que impide hacerlo. '
+                'Responde SOLO JSON válido con {"text":"motivo breve","decision":"approve o reject",'
+                '"sha":"SHA completo de task.head"}.'
             )
         instruction = automation.enrich_prompt(room, t, prompt, instruction)
         if phase == "execute" and t["base"] != t["head"]:
@@ -283,25 +303,16 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
                        "no puedes escribir código en la rama, delegar ni aprobar. No inventes resultados.")
     if consultation:
         instruction = consult.prepare(room, consultation, prompt)
+        prompt["project_assessment"] = {key: brief[key] for key in ("complexity", "risk") if key in brief}
     effective_max = min(limits["output"], route["max_tokens"])
     check(d["reserved"] + effective_max <= limits["total"],
           "Límite de salida de la ronda alcanzado. Pulsa Nuevo debate para continuar.")
     prompt["format"] = instruction
     text = json.dumps(prompt, ensure_ascii=False)
-    check(len(text) < 180000, "Contexto demasiado largo")
+    check(len(text) < 180000, "El diff completo supera el contexto de revisión. Acota la entrega." if phase == "verify"
+          else "Contexto demasiado largo")
     for value in (text[i : i + 23000] for i in range(0, len(text), 23000)):
         safe(value, max_len=24000)
-    budget = room.store.get_budget_summary()
-    priced = m["provider"] not in ("bridge", "ollama", "free")
-    reserve = 0.0
-    if priced:
-        models = route["candidates"] or [route["primary_model"]]
-        reserve = max(estimate_cost_usd(model, prompt_tokens=len(text.encode("utf8")) + 600,
-                                        completion_tokens=effective_max) for model in models)
-        pending = sum((r.d.get("job") or {}).get("reserve_usd", 0.0) for r in room.store.rooms.values()
-                      if (r.d.get("job") or {}).get("state") == "calling")
-        check(budget["remaining_usd"] > pending and budget["remaining_usd"] >= pending + reserve,
-              "El presupuesto mensual disponible no cubre la siguiente intervención.")
     if operational or advisor:
         if not w["turn"]:
             room.claim(advisor)
@@ -318,7 +329,6 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         sha=t["head"] if t else None,
         state="calling",
         started=time.time(),
-        reserve_usd=reserve,
         compact_retry=bool(w and operational and w.get("compact")),
         base_edits=prompt.get("edit_base") == "original",
         reply=reply,
@@ -467,7 +477,13 @@ def receive(room, result):
             safe(reply["content"], max_len=MAX_SOURCE_BYTES + 4000)
             if w.get("auto"):
                 from .evidence import validate_change
-                validate_change(w["path"], source(room.root, w["base"], w["path"]), reply["content"], w.get("report"))
+                original = source(room.root, w["base"], w["path"])
+                try:
+                    validate_change(w["path"], original, reply["content"], w.get("report"))
+                except SyntaxError as exc:
+                    raise InvalidDelivery("La propuesta tiene un error de sintaxis.") from exc
+                except ValueError as exc:
+                    raise InvalidDelivery(str(exc)) from exc
                 reviewer = room.store.members[w["bindings"][room.current()["plan"]["verify"]]]["name"]
                 focus = (w.get("report") or {}).get("symbol") or w["path"]
                 text = handoff(room, reviewer, text, f"¿puedes revisar mi propuesta para {focus}?")
@@ -673,10 +689,9 @@ class Supervisor:
         }
 
     def send(self, room, text, reply=None):
-        if not reply:
-            status_message = automation.progress(room, text)
-            if status_message is not None:
-                return status_message
+        status_message = automation.progress(room, text, reply)
+        if status_message is not None:
+            return status_message
         check(not (room.d.get("job") or {}).get("candidate"),
               "Recupera la entrega guardada antes de enviar otro mensaje. No se ha iniciado ninguna llamada.")
         message = room.human(text, reply)
@@ -705,7 +720,10 @@ class Supervisor:
     def route(self, room, message, text, reply, retry_mid=None):
         d = room.d
         if d["blocked"]:
-            return delivery_error(room, "Mensaje guardado. El grupo está detenido. Reanuda antes de enviarlo.")
+            if (d.get("work") or {}).get("review_stop"):
+                return delivery_error(room, "Mensaje guardado. La mejora alcanzó el límite de dos rechazos. "
+                                      "Puedes archivarla con «Cancelar mejora».")
+            return delivery_error(room, "Mensaje guardado. El grupo está detenido. Pulsa «Reanudar» para volver a enviar.")
         if not d["members"]:
             return delivery_error(room, "No hay participantes. Pulsa Añadir agente y después Reintentar.")
         if d["pending"] or (d["job"] and (d["job"]["phase"] or d["job"]["state"] != "calling")):
@@ -858,8 +876,10 @@ class Supervisor:
             d["job"] = job if job["phase"] else None
             drop_round(room, job["reply"])
             agent = room.store.members[job["mid"]]["name"]
-            detail = str(e)[:240] if type(e) is ValueError else "Revisa formato, modelo y conexión."
+            detail = str(e)[:240] if type(e) in (ValueError, InvalidDelivery) else "Revisa formato, modelo y conexión."
             kind = result.get("error_kind") if isinstance(result, dict) else None
+            if isinstance(e, InvalidDelivery):
+                kind = "validation"
             if not complete_receipt:
                 kind = "interrupted"
                 detail = "El recibo de la ejecución está incompleto. Revisa el resultado antes de repetir la llamada."

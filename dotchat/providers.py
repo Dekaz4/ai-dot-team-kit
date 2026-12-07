@@ -116,12 +116,15 @@ PROVIDER_CATALOG = {
         "note": "En modo 'auto' alterna entre deepseek-chat y deepseek-reasoner según dificultad.",
     },
     "openai": {
-        "label": "OpenAI API (Smart Auto · Ahorro de tokens)",
+        "label": "OpenAI API (modelo automático por tarea)",
         "free": False,
         "needs_key": True,
         "default_model": "auto",
         "models": [
             "auto",
+            "gpt-6-luna",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
             "gpt-5-nano",
             "gpt-5-mini",
             "o4-mini",
@@ -133,7 +136,7 @@ PROVIDER_CATALOG = {
             "gpt-4o",
         ],
         "help_url": "https://platform.openai.com/api-keys",
-        "note": "En modo 'auto', cada agente elige solo entre gpt-5-nano (charla/coordinación), gpt-5-mini (código), o4-mini (revisión QA) y gpt-5 (alta complejidad).",
+        "note": "Auto elige Luna para coordinación, Sol para análisis y código y Astra para encargos complejos y revisiones de riesgo.",
     },
     "anthropic": {
         "label": "Anthropic Claude API",
@@ -299,8 +302,10 @@ def build_messages(job):
                                  '"replace". No devuelvas el archivo completo. Conserva la indentación. '
                                  'Resume el cambio en una frase de menos de 25 palabras.')
             sys_parts.append("IMPORTANTE: Devuelve ÚNICAMENTE un objeto JSON válido, sin bloques markdown ```json ni texto adicional fuera del JSON.")
+        for field in ("agent", "profile", "project", "instructions", "role_context", "format"):
+            data.pop(field, None)
         return [{"role": "system", "content": "\n\n".join(p for p in sys_parts if p)}], [
-            {"role": "user", "content": raw_prompt}
+            {"role": "user", "content": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}
         ]
 
     # Natural multi-agent chat mode — static prefix FIRST to maximize OpenAI Prompt Caching hits (90% discount)
@@ -565,8 +570,12 @@ def _build_chat_payload(provider_name, model, messages, max_tokens, stream=False
         payload["max_tokens"] = max_tokens
     if reasoning_effort and supports_reasoning_effort(provider_name, model):
         eff = reasoning_effort
-        if model.lower().startswith(("o3", "o4")) and eff == "minimal":
-            eff = "low"
+        if eff == "minimal":
+            key = model.lower()
+            if key.startswith("gpt-6-luna"):
+                eff = "none"
+            elif key.startswith(("gpt-6", "o3", "o4")):
+                eff = "low"
         payload["reasoning_effort"] = eff
     if stream and include_stream_usage and provider_name in ("openai", "deepseek", "openrouter"):
         payload["stream_options"] = {"include_usage": True}
@@ -847,8 +856,7 @@ def _request(job, env=None):
             )
         except urllib.error.HTTPError as exc:
             last_exc = exc
-            # Auto reserves the most expensive candidate up front. Only retry a
-            # definitive refusal, once, inside the same OpenAI account. A fixed
+            # Only retry a definitive refusal, once, inside the same OpenAI account. A fixed
             # model has a single candidate. _check_rejection guards billed errors.
             if provider == "openai" and exc.code == 404 and idx == 0 and len(candidates) > 1:
                 exc.close()

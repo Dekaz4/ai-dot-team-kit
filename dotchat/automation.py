@@ -4,26 +4,48 @@ import re
 import subprocess
 import time
 from dotkit.config import plan_for
-from dotkit.engine import can_withdraw
+from dotkit.engine import assignment, can_withdraw
 from .gitops import git, source
 from .store import check, safe
 from . import consult, teams, evidence
+
+
+AUTOMATIC_RETRY_KINDS = ("length", "format", "validation")
 
 
 def announce(room, text, **meta):
     return room.event("Dekaz", text, coordination=True, **meta)
 
 
-def progress(room, text):
-    """Answer from local receipts. Asking for status never invalidates a turn or a draft."""
+def progress(room, text, reply=None):
+    """Handle short follow-ups using the current draft or recorded work."""
     query = " ".join(text.casefold().strip(" ¿?¡!.").split())
-    if not re.fullmatch(r"(?:@?dekaz,? )?¿?(?:c[oó]mo (?:va|vais|vamos|vas)(?: (?:la tarea|la mejora|el proyecto|esto))?"
-                        r"|estado(?: de la (?:mejora|tarea)| del proyecto)?|qu[eé] (?:falta|queda pendiente)|en qu[eé] fase estamos)", query):
+    is_question = "?" in text or "¿" in text
+    if not is_question and query in {"vale", "ok", "de acuerdo", "entendido", "gracias"}:
+        return room.human(text, reply, status_query=True)
+    if reply:
+        return None
+    verify = consult.verification_requested(text)
+    proceed = not is_question and query in {"dale", "adelante", "hazlo", "aplica eso", "implementa eso"}
+    if not (verify or proceed or re.fullmatch(
+        r"(?:@?dekaz,? )?¿?(?:c[oó]mo (?:va|vais|vamos|vas)(?: (?:la tarea|la mejora|el proyecto|esto))?"
+        r"|estado(?: de la (?:mejora|tarea)| del proyecto)?|qu[eé] (?:falta|queda pendiente)|en qu[eé] fase estamos)", query
+    )):
         return None
     d, w, job = room.d, room.d.get("work") or {}, room.d.get("job") or {}
     status = room.status()
     task = status.get("task") or {}
-    key = room.event("Tú", text, human=True, status_query=True)
+    draft = d.get("draft")
+    if draft and draft["message"] != room.last_human():
+        draft = None
+    if verify and not (draft or task or job or d["pending"] or d["blocked"] or status.get("paused")):
+        return None  # The normal router can start a read-only inspection.
+    key = room.human(text, status_query=True)
+    if (proceed and draft and draft["report"].get("actionable") and not
+            (job or task or d["work"] or d["pending"] or d["blocked"] or d.get("permission") or status.get("paused"))):
+        start(room)
+        return key
+    proof = w.get("proof") or {}
     if d.get("pending"):
         detail = "Hay una operación del kit pendiente de recuperar."
     elif d["blocked"] or status.get("paused"):
@@ -37,13 +59,20 @@ def progress(room, text):
         detail = f"Espero la respuesta de @{name}."
     elif job.get("state") == "ready":
         detail = "Hay una propuesta pendiente de validar."
+    elif verify and proof.get("sha") and proof["sha"] == task.get("head"):
+        detail = proof["summary"]
     elif task:
         detail = {"define":"Estamos concretando los criterios.", "execute":"Queda preparar el cambio.",
                   "verify":"Falta la revisión independiente.", "close":"La versión está aprobada. Falta comprobar la integración."}[task["phase"]]
+    elif verify and draft:
+        report = draft["report"]
+        detail = f"Inspección local en {report['path']}, línea {report['line']} · {draft['sha'][:10]}. {report['fact']}"
     elif d.get("permission"):
-        detail = "Falta tu permiso para compartir el archivo de esta propuesta."
-    elif d.get("draft"):
+        detail = "Pulsa «Autorizar este archivo y continuar» en la propuesta para compartir el archivo indicado."
+    elif draft:
         detail = "Hay un borrador pendiente de tu decisión."
+    elif proceed:
+        detail = "Pulsa «Buscar una mejora» para preparar una propuesta."
     else:
         detail = "No hay ninguna mejora en marcha."
     if task:
@@ -116,8 +145,15 @@ def start(room, *, authorize=False, sha=None, path=None):
         return
     draft = d.get("draft")
     check(draft and draft["message"] == room.last_human(), "No hay una propuesta vigente")
-    consult.validate(room, draft, room.status())
+    status, state = room.state()
+    consult.validate(room, draft, status)
     report = draft["report"]
+    scope = assignment(report)
+    if any(assignment(task) == scope for task in state.get("withdrawn", ())):
+        d.update(draft=None, permission=None)
+        announce(room, "He retirado el borrador porque ese encargo está archivado. Pulsa «Buscar una mejora».",
+                 reply=draft["message"])
+        return
     check(report["editable"], "El archivo no admite edición automática")
     needs, bindings, providers = _permissions(room, draft)
     sig = _signature(room, bindings)
@@ -176,6 +212,9 @@ def enrich_prompt(room, task, prompt, instruction):
     if w.get("feedback"):
         prompt["last_feedback"] = w["feedback"]
         instruction += " Corrige la causa original y la observación pendiente de la revisión."
+    if w.get("validation_feedback"):
+        prompt["local_validation_feedback"] = w["validation_feedback"]
+        instruction += " Corrige la comprobación local que falló sin cambiar el alcance."
     if task.get("last_change"):
         prompt["requested_changes"] = task["last_change"]["reason"]
     if w.get("auto"):
@@ -198,6 +237,9 @@ def enrich_prompt(room, task, prompt, instruction):
                             'No solicites una consulta por cuota, errores de red o para sustituir a un revisor.')
     if task["phase"] == "execute":
         instruction += " Prefiere un parche mínimo, con search exacto y único. Devuelve solo los bloques necesarios."
+        if (report or {}).get("rule") == "timeout":
+            instruction += (" En la llamada al proceso, conserva la función invocada, todos los argumentos y las opciones "
+                            "actuales. Añade solo timeout con un valor positivo en segundos al lugar señalado.")
         if w.get("compact"):
             instruction += " Es un reintento breve. Omite explicaciones largas. No devuelvas el archivo entero."
     elif w.get("proof", {}).get("sha") == task["head"]:
@@ -265,6 +307,8 @@ def _complete(room):
     w.pop("compact", None)
     w.pop("requested_advice", None)
     w.pop("retry_for", None)
+    w.pop("retry_route", None)
+    w.pop("validation_feedback", None)
     w["last_message"] = job.get("event")
     if job["phase"] == "verify":
         verdict = result["task"].get("last_review") or {}
@@ -299,21 +343,30 @@ def retry(room, *, automatic=False):
           "Comprueba la conexión y el resultado del proveedor antes de descartar el intento y continuar.")
     if automatic:
         check(job.get("human") == w.get("human") == room.last_human(), "Ha llegado un mensaje. Revisa el encargo antes de reintentar.")
-        check(kind in ("length", "format") and not w.get("retry_for"), "Se requiere revisar el fallo")
+        check(kind in AUTOMATIC_RETRY_KINDS and not w.get("retry_for"), "Se requiere revisar el fallo")
     check(not d.get("pending") and not d["blocked"], "Hay una operación pendiente")
     recover_context(room, task)
     status = room.status()
     check(task["attempts"] < status["limits"]["max_attempts"] and task["runs_used"] < status["limits"]["max_runs"],
           "No quedan intentos del turno. Pausa para revisar el bloqueo.")
     dlimit = d["limits"]
-    check(d["count"] < dlimit["calls"] and d["reserved"] + dlimit["output"] <= dlimit["total"]
+    output = min(dlimit["output"], job.get("max_tokens", dlimit["output"]))
+    check(d["count"] < dlimit["calls"] and d["reserved"] + output <= dlimit["total"]
           and (not d["began"] or time.time() < d["began"] + dlimit["seconds"]),
           "La ronda no tiene margen. Descarta el intento fallido y renueva la ronda antes de continuar.")
     w.update(compact=True, retry_for=job["run"], human=room.last_human(),
              versions=check_routes(room, w), auto=True)
+    if job.get("model") and job.get("max_tokens"):
+        w["retry_route"] = dict(phase=job["phase"], sha=job["sha"], primary_model=job["model"], max_tokens=output,
+                                candidates=job.get("model_candidates", []), reasoning_effort=job.get("reasoning_effort"),
+                                tier=job.get("route_tier"), reason=job.get("route_reason"))
+    if kind == "validation":
+        w["validation_feedback"] = job["error"][:400]
     w.pop("halt", None)
     discard(room, retrying=True)
-    announce(room, "Retomo el mismo encargo con una respuesta breve. Se conservan la rama y la revisión anterior.",
+    message = ("La comprobación local detectó un problema. Pido una corrección sobre la misma versión."
+               if kind == "validation" else "Reintento el turno con una respuesta más breve.")
+    announce(room, message,
              task=task["id"])
 
 
@@ -322,7 +375,7 @@ def _advance(sv, room):
     if job:
         if job["state"] == "ready":
             _complete(room)
-        elif job["state"] == "error" and job.get("error_kind") in ("length", "format") and not w.get("retry_for"):
+        elif job["state"] == "error" and job.get("error_kind") in AUTOMATIC_RETRY_KINDS and not w.get("retry_for"):
             retry(room, automatic=True)
         else:
             w["auto"] = False

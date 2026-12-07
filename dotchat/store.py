@@ -84,7 +84,6 @@ DEFAULT_PREFS = {
     "default_provider": "auto",
     "free_primary": "openrouter",
     "free_model": "openrouter/free",
-    "monthly_budget_usd": 100.0,
     "theme": "pastel",
     "auto_handoff": True,
     "auto_work": True,
@@ -182,6 +181,7 @@ class StoreDB:
     def get_prefs(self):
         row = self.db.execute("select value from settings where key='prefs'").fetchone()
         saved = json.loads(row[0]) if row else {}
+        saved.pop("monthly_budget_usd", None)
         return {**DEFAULT_PREFS, **saved}
 
     def set_prefs(self, **updates):
@@ -191,10 +191,6 @@ class StoreDB:
                   "Cambia la conexión gratuita cuando termine la tarea que la usa.")
         if "default_provider" in updates and updates["default_provider"] in ("auto", "openai", "free", "gemini", "groq", "deepseek", "anthropic", "ollama"):
             prefs["default_provider"] = updates["default_provider"]
-        if "monthly_budget_usd" in updates:
-            val = float(updates["monthly_budget_usd"])
-            check(0.5 <= val <= 100000.0, "Presupuesto mensual fuera de rango")
-            prefs["monthly_budget_usd"] = round(val, 2)
         if "free_primary" in updates and updates["free_primary"] in ("openrouter", "gemini", "groq", "ollama"):
             prefs["free_primary"] = updates["free_primary"]
         if "free_model" in updates and isinstance(updates["free_model"], str):
@@ -272,23 +268,13 @@ class StoreDB:
         return cur
 
     def get_budget_summary(self):
-        prefs = self.get_prefs()
-        cap = float(prefs.get("monthly_budget_usd", 100.0))
-        row = self.db.execute("select value from settings where key=?", (self._month_key(),)).fetchone()
-        cur = json.loads(row[0]) if row else {"usd": 0.0, "calls": 0, "tokens": 0, "cached_tokens": 0, "by_model": {}}
-        spent = round(float(cur.get("usd", 0.0)), 4)
-        pct = round(min(100.0, (spent / cap) * 100.0), 2) if cap > 0 else 0.0
-        return {
-            "month": time.strftime("%Y-%m"),
-            "budget_usd": cap,
-            "spent_usd": spent,
-            "remaining_usd": round(max(0.0, cap - spent), 4),
-            "percent": pct,
-            "calls": cur.get("calls", 0),
-            "tokens": cur.get("tokens", 0),
-            "cached_tokens": cur.get("cached_tokens", 0),
-            "by_model": cur.get("by_model", {}),
-        }
+        """Report recorded spending across all months, independent of round limits."""
+        months = [json.loads(row[0]) for row in
+                  self.db.execute("select value from settings where key like 'spend:____-__'")]
+        return {"spent_usd": round(sum(month.get("usd", 0.0) for month in months), 4),
+                "calls": sum(month.get("calls", 0) for month in months),
+                "tokens": sum(month.get("tokens", 0) for month in months),
+                "cached_tokens": sum(month.get("cached_tokens", 0) for month in months)}
 
     def set_api_key(self, provider, api_key="", alias="DEFAULT", custom_url=""):
         connection(provider, alias)
@@ -434,7 +420,7 @@ class StoreDB:
             count=0,
             tokens=0,
             reserved=0,
-            limits=dict(calls=20, seconds=900, output=1800, total=36000),
+            limits=dict(calls=24, seconds=900, output=1800, total=43200),
             began=None,
             tools=0,
             queue=[],
@@ -650,21 +636,29 @@ class Room:
         check(oid == s["state_commit"], "Estado modificado. Vuelve a consultar.")
         return s, data
 
-    def human(self, text, reply=None):
+    def human(self, text, reply=None, *, status_query=False):
         if reply:
             check(
                 self.db.execute("select 1 from events where id=? and room=?", (reply, self.id)).fetchone(),
                 "Mensaje fuera del grupo",
             )
-        return self.event("Tú", text, reply=reply, human=True)
+        return self.event("Tú", text, reply=reply, human=True, status_query=status_query)
 
     def limits(self, calls, seconds, output, total):
-        check(not self.d["work"] and not self.d["job"], "Ajusta los límites entre tareas")
+        d = self.d
+        job = d["job"] or {}
+        check(not d["pending"] and job.get("state") not in ("calling", "unknown"),
+              "Espera a que termine el turno antes de ajustar la ronda")
+        if d["work"]:
+            previous = d["limits"]
+            check(seconds == previous["seconds"] and output == previous["output"]
+                  and calls >= previous["calls"] and total >= previous["total"],
+                  "Con una mejora activa puedes ampliar las intervenciones y la reserva total de la ronda.")
         check(
             1 <= calls <= 120 and 10 <= seconds <= 7200 and 64 <= output <= 8192 and output <= total <= 250000,
             "Límites fuera del intervalo",
         )
-        self.d["limits"] = dict(calls=calls, seconds=seconds, output=output, total=total)
+        d["limits"] = dict(calls=calls, seconds=seconds, output=output, total=total)
         self.save()
 
     def new_discussion(self):

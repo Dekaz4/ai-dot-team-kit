@@ -123,6 +123,42 @@ class ProviderRecovery(unittest.TestCase):
         sys_msgs, _ = providers.build_messages(dict(prompt=prompt, system="Consulta breve"))
         self.assertEqual(sys_msgs[0]["content"], "Consulta breve")
 
+    def test_auto_review_uses_brief_verdict_budget_without_changing_explicit_models(self):
+        opts = dict(provider="openai", phase="verify", profile="review", rejections=1)
+        route = providers.select_route(**opts, limit_output=1500)
+        self.assertEqual((route["primary_model"], route["reasoning_effort"], route["max_tokens"]),
+                         ("gpt-6.2-astra", "low", 1500))
+        route = providers.select_route(**opts, limit_output=3000)
+        self.assertEqual((route["primary_model"], route["reasoning_effort"]), ("gpt-6.2-astra", "medium"))
+        route = providers.select_route(**opts, limit_output=1500, requested_model="o4-mini")
+        self.assertEqual(route["candidates"], ["o4-mini"])
+
+    def test_quality_routing_uses_scope_and_compatible_openai_parameters(self):
+        def route(**kwargs):
+            return providers.select_route(provider="openai", **kwargs)
+
+        analysis = route(consult_step=1, project_complexity="high", task_needs=("architecture",), limit_output=1500)
+        self.assertEqual((analysis["primary_model"], analysis["max_tokens"], analysis["reasoning_effort"]),
+                         ("gpt-6.2-astra", 1500, "low"))
+        self.assertEqual(route(consult_step=1, finding_rule="timeout")["primary_model"], "gpt-6.2-sol")
+        self.assertEqual(route(phase="execute", project_complexity="high", source_len=80000,
+                               finding_rule="timeout")["primary_model"], "gpt-6.2-sol")
+        self.assertEqual(route(phase="verify", task_needs=("identidad-y-acceso",),
+                               finding_rule="timeout")["primary_model"], "gpt-6.2-astra")
+        self.assertEqual(route(phase="advice", user_text="¿Qué contrato conserva esta función?")["primary_model"],
+                         "gpt-6.2-sol")
+        self.assertEqual(route(phase="advice", task_needs=("pagos",))["primary_model"], "gpt-6.2-astra")
+        self.assertEqual(route(phase="verify", diff_len=30000)["candidates"], ["gpt-6.2-astra", "gpt-5"])
+        legacy = providers.select_route(provider="anthropic", phase="verify", diff_len=3000)
+        self.assertEqual(legacy["primary_model"], "claude-3-7-sonnet-latest")
+
+        for model, effort in (("gpt-6-luna", "none"), ("gpt-6.2-sol", "low"), ("gpt-6.2-astra", "low")):
+            with self.subTest(model=model):
+                payload = providers._build_chat_payload("openai", model, [], 700, reasoning_effort="minimal")
+                self.assertEqual(payload["max_completion_tokens"], 700)
+                self.assertEqual(payload["reasoning_effort"], effort)
+                self.assertNotIn("max_tokens", payload)
+
     def test_non_streaming_anthropic_does_not_return_truncated_tool_or_empty_text(self):
         blob = {"content": [{"type": "text", "text": "private"}], "stop_reason": "max_tokens",
                 "usage": {"input_tokens": 12, "output_tokens": 5}}

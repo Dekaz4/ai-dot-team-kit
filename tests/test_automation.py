@@ -8,7 +8,7 @@ from demo import fixture, git
 from dotkit.cli import dispatch
 from dotchat.store import StoreDB
 from dotchat.runtime import Supervisor, spool
-from dotchat import automation
+from dotchat import automation, consult
 from dotchat.webapp import ChatBackend
 
 
@@ -66,6 +66,67 @@ class Workflow(unittest.TestCase):
     def patch(self, num):
         self.answer(dict(text="Propuesta",content=self.code.replace("True)","True, timeout="+str(num)+")")))
 
+    def test_followups_use_the_inspection_and_keep_file_permission_explicit(self):
+        message = self.sv.send(self.r, "Compruébalo entonces")
+        self.assertEqual(self.r.d["job"]["consult"]["message"], message)
+        self.answer("@Lua, ¿cómo probarías el caso lento?")
+        self.answer("@Vega, comprueba el retorno.")
+        self.answer("Propongo acotar la espera.")
+        self.assertIsNone(self.r.d["work"])
+        self.assertIsNone(self.r.d.get("permission"))
+        self.assertIsNone(automation.progress(self.r, "¿Implementa eso?"))
+        count = self.r.d["count"]
+
+        quoted = self.r.events()[-1]["id"]
+        self.sv.send(self.r, "Vale", reply=quoted)
+        self.assertEqual(self.r.events()[-1]["reply"], quoted)
+        self.assertEqual(self.r.last_human(), message)
+        self.sv.send(self.r, "Compruébalo entonces")
+        self.assertIn("Inspección local en api.py", self.r.events()[-1]["text"])
+        self.sv.send(self.r, "Dale")
+        permission = self.r.d["permission"]
+        self.assertEqual(permission["path"], "api.py")
+        self.sv.send(self.r, "Adelante")
+        self.assertIn("Autorizar este archivo y continuar", self.r.events()[-1]["text"])
+        self.assertEqual(self.r.d["permission"], permission)
+        self.assertEqual(self.r.d["count"], count)
+        self.assertIsNone(self.r.d["job"])
+        self.assertIsNone(self.r.status()["task"])
+
+    def test_withdrawn_assignment_is_skipped_before_another_call(self):
+        (self.repo / "api.py").write_text(
+            self.code + "\ndef second():\n    subprocess.run(['another'])\n", encoding="utf-8"
+        )
+        git(self.repo, "commit", "-qam", "another finding")
+        sha = git(self.repo, "rev-parse", "HEAD")
+        report = consult.inspect(self.repo, sha)
+        self.assertEqual(report["symbol"], "first")
+        self.r.start(report["title"], report["criteria"], ["backend"], report["path"],
+                     {"backend": self.a, "review": self.b})
+        self.sv.stop(self.r)
+        automation.withdraw(self.r, sha, "Se retira el encargo", True)
+        _, state = self.r.state()
+        self.assertEqual(state["withdrawn"][-1]["reviews"], [])
+
+        message = self.r.human("Mejorad este proyecto")
+        turn = consult.team(self.r, message)
+        self.assertEqual(turn["report"]["symbol"], "second")
+
+        # A draft persisted by the previous version can still contain the retired report.
+        self.r.d.update(draft=dict(turn, report=report), permission={"path": report["path"]})
+        automation.start(self.r)
+        self.assertIsNone(self.r.d["draft"])
+        self.assertIsNone(self.r.d["permission"])
+        self.assertIsNone(self.r.d["work"])
+        self.assertIsNone(self.r.d["job"])
+        self.assertIsNone(self.r.status()["task"])
+
+        self.r.d["draft"] = turn
+        automation.start(self.r)
+        permission = self.r.d["permission"]
+        automation.start(self.r, authorize=True, sha=permission["sha"], path=permission["path"])
+        self.assertEqual(self.r.status()["task"]["title"], turn["report"]["title"])
+
     def test_order_rejection_correction_and_confirmed_fast_forward(self):
         job = self.begin()
         before = self.r.last_human(), self.r.d["count"], job["run"]
@@ -119,6 +180,30 @@ class Workflow(unittest.TestCase):
         self.assertIn("capture_output",json.loads(job["prompt"])["advice"][0])
         self.assertEqual(self.r.current()["head"],self.head)
         self.assertEqual(len(self.r.d["specialists"]),1)
+
+    def test_review_uses_the_full_diff(self):
+        self.begin()
+        note = "".join("    # Datos de prueba para contrastar la cobertura del diff.\n" for _ in range(600))
+        candidate = self.code.replace("    return", note + "    # final del diff\n    return").replace("True)", "True, timeout=8)")
+        self.answer({"text": "Propuesta", "content": candidate})
+        audit = self.until("verify")
+        prompt = json.loads(audit["prompt"])
+        self.assertGreater(len(prompt["diff"]), 28000)
+        self.assertIn("+    # final del diff", prompt["diff"])
+        self.assertNotIn("source", prompt)
+
+    def test_review_retry_reserves_the_actual_route_size(self):
+        self.begin()
+        self.patch(8)
+        audit = self.until("verify")
+        self.assertEqual(audit["max_tokens"], 1500)
+        audit["max_tokens"] = 1400  # Receipt from the previous routing policy.
+        self.r.d["limits"]["total"] = self.r.d["reserved"] + 1450
+        self.answer(error="Respuesta truncada", error_kind="length", tokens=5)
+        self.assertEqual(self.r.d["work"]["retry_for"], audit["run"])
+        new_audit = self.until("verify")
+        self.assertEqual(new_audit["max_tokens"], 1400)
+        self.assertNotEqual(new_audit["run"], audit["run"])
 
     def test_incomplete_bounded_retry_and_wrong_change(self):
         initial = self.begin()

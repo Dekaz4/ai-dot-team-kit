@@ -46,9 +46,9 @@ Las comprobaciones de Python, JSON y texto son estáticas. Para un hallazgo de e
 | Trabajo detenido | **Pausar** vacía la cola y detiene el proceso local. Si la ejecución externa es incierta, comprueba su parada antes de **Reanudar**. La recuperación no reenvía automáticamente la llamada. |
 | Cancelar una mejora en pausa | Pulsa **Cancelar mejora**, indica el motivo y confirma con **Cancelar y archivar**. Se conservan la rama, el historial y los dictámenes. El proyecto queda libre para otro encargo distinto. Tras dos rechazos, esta es la salida de la tarea. |
 
-Las salas nuevas empiezan con 20 intervenciones, 15 minutos y hasta 1.800 tokens de salida por intervención, con una reserva total de 36.000 por ronda. Las existentes conservan sus ajustes. Pasar de la consulta a la ejecución automática mantiene el consumo y el plazo de esa ronda. El límite de ejecuciones de la tarea es independiente.
+Las salas nuevas empiezan con 24 intervenciones, 15 minutos y hasta 1.800 tokens de salida por intervención, con una reserva total de 43.200 por ronda. Las existentes conservan sus ajustes. Durante una mejora puedes ampliar las intervenciones y la reserva total cuando termine la llamada en curso. El límite de ejecuciones de la tarea se mantiene.
 
-El coste relativo de los perfiles, las reservas de salida, el gasto mensual estimado y la cuota del proveedor son medidas distintas. Una llamada fallida también puede consumir recursos. Las tarifas reales dependen del proveedor. El modo **Gratis** puede usar OpenRouter o modelos locales de Ollama. Si priorizas Gemini o Groq, comprueba la disponibilidad de su capa gratuita en tu cuenta. Si necesitas que el contenido permanezca en el equipo, configura Ollama explícitamente en cada perfil.
+**Consumo** muestra el gasto estimado acumulado de las respuestas registradas. El proveedor aplica los cargos y sus propias cuotas. Una llamada fallida también puede consumir recursos. Los puntos de planificación sirven para asignar perfiles. El modo **Gratis** puede usar OpenRouter o modelos locales de Ollama. Si priorizas Gemini o Groq, comprueba la disponibilidad de su capa gratuita en tu cuenta. Si necesitas que el contenido permanezca en el equipo, configura Ollama explícitamente en cada perfil.
 
 ## Privacidad y conexiones
 

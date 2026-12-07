@@ -476,6 +476,17 @@ class ChatTest(unittest.TestCase):
             self.sv.begin(self.r, self.b)
         self.assertEqual(self.r.d["count"], 1)
 
+    def test_round_can_be_expanded_with_work_waiting_between_turns(self):
+        self.start()
+        before = self.r.status()
+        previous = self.r.d["limits"].copy()
+        with self.assertRaises(ValueError):
+            self.r.limits(previous["calls"] - 1, previous["seconds"], previous["output"], previous["total"])
+        self.r.limits(30, previous["seconds"], previous["output"], 60000)
+        self.assertEqual(self.r.d["limits"]["calls"], 30)
+        self.assertEqual(self.r.status()["limits"], before["limits"])
+        self.assertEqual(self.r.status()["state_commit"], before["state_commit"])
+
     def test_stale_proposal_and_pause(self):
         self.start()
         self.propose("x = 1\n")
@@ -729,22 +740,22 @@ class ChatTest(unittest.TestCase):
         from dotchat.router import select_route, estimate_cost_usd
         from dotchat.providers import _build_chat_payload
 
-        # 1. Casual short chat -> gpt-5-nano + minimal reasoning + pruned history
+        # 1. Casual short chat uses Luna with a short history.
         r_light = select_route(provider="openai", requested_model="auto", profile="product", user_text="Hola equipo, ¿qué tal?")
-        self.assertEqual((r_light["tier"], r_light["primary_model"], r_light["reasoning_effort"]), ("nano", "gpt-5-nano", "minimal"))
+        self.assertEqual((r_light["tier"], r_light["primary_model"], r_light["reasoning_effort"]), ("nano", "gpt-6-luna", "minimal"))
         self.assertLessEqual(r_light["history_limit"], 6)
 
-        # 2. Coding / file attachment -> gpt-5-mini + low reasoning
+        # 2. Implementation questions use Sol.
         r_code = select_route(provider="openai", requested_model="auto", profile="backend", user_text="Implementa validación en api.py", has_attachments=True)
-        self.assertEqual((r_code["tier"], r_code["primary_model"], r_code["reasoning_effort"]), ("mini", "gpt-5-mini", "low"))
+        self.assertEqual((r_code["tier"], r_code["primary_model"], r_code["reasoning_effort"]), ("mini", "gpt-6.2-sol", "low"))
 
-        # 3. Deep QA/security audit -> o4-mini reasoning
+        # 3. Deep QA uses Astra.
         r_audit = select_route(provider="openai", requested_model="auto", profile="review", user_text="Haz una auditoría de seguridad y concurrencia")
-        self.assertEqual((r_audit["tier"], r_audit["primary_model"]), ("reasoning", "o4-mini"))
+        self.assertEqual((r_audit["tier"], r_audit["primary_model"]), ("reasoning", "gpt-6.2-astra"))
 
-        # 4. Complex execute retry -> flagship gpt-5
+        # 4. A rejected implementation gets a stronger model on its correction.
         r_exec = select_route(provider="openai", requested_model="auto", profile="backend", phase="execute", rejections=1)
-        self.assertEqual((r_exec["tier"], r_exec["primary_model"]), ("flagship", "gpt-5"))
+        self.assertEqual((r_exec["tier"], r_exec["primary_model"]), ("flagship", "gpt-6.2-astra"))
 
         # 5. OpenAI payload compatibility (max_completion_tokens vs max_tokens)
         p_gpt5 = _build_chat_payload("openai", "gpt-5-mini", [{"role": "user", "content": "hi"}], 600, stream=True, reasoning_effort="minimal")
@@ -755,7 +766,7 @@ class ChatTest(unittest.TestCase):
         p_o4 = _build_chat_payload("openai", "o4-mini", [{"role": "user", "content": "hi"}], 1400, stream=False, reasoning_effort="minimal")
         self.assertEqual(p_o4["reasoning_effort"], "low")
 
-        # 6. Monthly $100 budget ledger & 1-click OpenAI Smart Auto switch
+        # 6. Estimated spending ledger and the shared OpenAI configuration
         self.db.set_api_key("openai", "sk-proj-test1234567890")
         self.assertEqual(self.db.preferred_agent_provider(), "free")
         self.db.set_prefs(default_provider="openai")
@@ -768,8 +779,10 @@ class ChatTest(unittest.TestCase):
         cost = estimate_cost_usd("gpt-5-mini", prompt_tokens=4000, completion_tokens=500, cached_tokens=2000)
         self.assertGreater(cost, 0.0)
         self.assertLess(cost, 0.01)
-        self.db.record_spend(cost_usd=cost, tokens=4500, cached_tokens=2000, model="gpt-5-mini")
+        for month in ("spend:2026-11", "spend:2026-12"):
+            with patch.object(self.db, "_month_key", return_value=month):
+                self.db.record_spend(cost_usd=cost, tokens=4500, cached_tokens=2000, model="gpt-5-mini")
         summary = self.db.get_budget_summary()
-        self.assertEqual(summary["budget_usd"], 100.0)
-        self.assertAlmostEqual(summary["spent_usd"], round(cost, 4))
-        self.assertEqual(summary["cached_tokens"], 2000)
+        self.assertNotIn("budget_usd", summary)
+        self.assertAlmostEqual(summary["spent_usd"], round(cost * 2, 4))
+        self.assertEqual(summary["cached_tokens"], 4000)

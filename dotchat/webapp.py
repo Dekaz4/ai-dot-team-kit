@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 from dotkit.config import plan_for
-from dotkit.selection import CATALOG
+from dotkit.selection import CATALOG, TeamBudgetError
 from .gitops import list_tracked_files, source, git
 from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
@@ -295,6 +295,8 @@ class ChatBackend:
         return {
             "automation": info,
             "team": team,
+            "team_assessment": {"revision": conf["inspected"], "risk": conf["brief"]["risk"],
+                                "complexity": conf["brief"]["complexity"]} if conf else None,
             "id": room.id,
             "name": d["name"],
             "root": room.root,
@@ -650,7 +652,7 @@ def make_handler(backend, html_renderer):
                     room = backend.db.rooms[body["room_id"]]
 
                     if p.startswith("/api/work/") and p.rsplit("/", 1)[-1] in {
-                            "retry", "discard", "apply", "auto", "turn", "replay", "integrate", "changes", "cancel", "withdraw"}:
+                            "retry", "discard", "apply", "auto", "turn", "replay", "integrate", "changes", "cancel", "withdraw", "team"}:
                         status = room.status()
                         d = room.d
                         job = d["job"] or {}
@@ -692,9 +694,11 @@ def make_handler(backend, html_renderer):
                     elif p == "/api/work/auto":
                         automation.start(room, authorize=body.get("authorize") is True, sha=body.get("sha"), path=body.get("path"))
                     elif p == "/api/work/team":
-                        teams.reassess(room, (body.get("objective") or "").strip()[:1600])
-                        room.d["managed_team"] = True
-                        room.save()
+                        try:
+                            teams.reassess(room, (body.get("objective") or "").strip()[:1600],
+                                           capacity=body.get("capacity"))
+                        except TeamBudgetError as exc:
+                            return self._json({"team_budget": {"current": exc.budget, "minimum": exc.minimum}})
                     elif p == "/api/work/cancel":
                         automation.cancel_permission(room, body["sha"], body["path"])
                     elif p == "/api/work/retry":

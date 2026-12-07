@@ -9,7 +9,7 @@ from dotchat.store import StoreDB
 from dotchat import teams
 from dotkit.cli import dispatch
 from dotkit.config import plan_for
-from dotkit.selection import CATALOG, select_team
+from dotkit.selection import CATALOG, TeamBudgetError, select_team
 
 
 class AutomaticTeams(unittest.TestCase):
@@ -44,6 +44,80 @@ class AutomaticTeams(unittest.TestCase):
         before = room.status()["state_commit"], list(room.d["members"])
         teams.refresh_if_changed(room)
         self.assertEqual(before, (room.status()["state_commit"], room.d["members"]))
+
+    def test_analysis_reuses_a_shared_openai_connection_for_new_profiles(self):
+        repo = self.project("shared-connection", {"view.html": "<form><button>Guardar</button></form>"})
+        room = self.db.register_or_adopt(repo)
+        self.db.set_api_key("openai", "sk-proj-test1234567890", alias="EQUIPO")
+        for mid in room.d["members"]:
+            self.db.update_member(mid, provider="openai", model="gpt-5-mini", alias="EQUIPO")
+        (repo / "worker.py").write_text("import subprocess\nsubprocess.run(['worker'])\n", encoding="utf-8")
+        git(repo, "add", "worker.py")
+        git(repo, "commit", "-m", "process worker")
+
+        teams.reassess(room)
+        profiles = {self.db.members[mid]["profile"]: self.db.members[mid] for mid in room.d["members"]}
+        self.assertEqual(profiles["frontend"]["model"], "gpt-5-mini")
+        self.assertEqual((profiles["systems"]["provider"], profiles["systems"]["alias"], profiles["systems"]["model"]),
+                         ("openai", "EQUIPO", "auto"))
+
+    def test_analysis_updates_size_without_replacing_explicit_models(self):
+        repo = self.project("analysis-scale", {"module0/app.py": "value = 1\n"})
+        room = self.db.register_or_adopt(repo)
+        before = room.state()[1]["config"]
+        self.assertEqual(before["brief"]["complexity"], "low")
+        mid = room.d["members"][0]
+        self.db.update_member(mid, provider="openai", model="gpt-5-mini", alias="EQUIPO")
+        saved = deepcopy(self.db.members[mid])
+        for index in range(1, 12):
+            path = repo / f"module{index}" / "app.py"
+            path.parent.mkdir()
+            path.write_text("value = 1\n", encoding="utf-8")
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "more modules of the same kind")
+
+        teams.reassess(room)
+        cfg = room.state()[1]["config"]
+        self.assertEqual(cfg["brief"]["needs"], before["brief"]["needs"])
+        self.assertEqual(cfg["brief"]["complexity"], "high")
+        self.assertEqual(cfg["inspected"], git(repo, "rev-parse", "HEAD"))
+        self.assertEqual(self.db.members[mid], saved)
+
+    def test_capacity_change_requires_approval_of_the_current_minimum(self):
+        repo = self.project("planning", {"view.html": "<form><button>Guardar</button></form>"})
+        inspection = dispatch(repo, "inspect", target="main")
+        brief = teams.build_brief(repo, "Proyecto", inspection, "main")
+        brief.update(budget=3, require=["review"], prefer=["frontend"], exclude=["graphics"])
+        dispatch(repo, "adopt", {"op": "planning-base", "brief": brief})
+        room = self.db.register_or_adopt(repo)
+        original_status, original = room.state()
+        (repo / "worker.py").write_text("import subprocess\nsubprocess.run(['worker'])\n")
+        git(repo, "add", "worker.py")
+        git(repo, "commit", "-m", "process worker")
+
+        teams.refresh_if_changed(room)
+        self.assertEqual(room.state()[1]["config"], original["config"])
+        self.assertEqual(room.status()["state_commit"], original_status["state_commit"])
+        self.assertEqual(room.d["team_scan"], git(repo, "rev-parse", "HEAD"))
+        notices = [event for event in room.events() if "unidades de planificación" in event["text"]]
+        self.assertEqual(len(notices), 1)
+        teams.refresh_if_changed(room)
+        self.assertEqual([event for event in room.events() if "unidades de planificación" in event["text"]], notices)
+
+        for capacity in (None, 5.0, "5", 6):
+            with self.subTest(capacity=capacity), self.assertRaises(TeamBudgetError) as raised:
+                teams.reassess(room, capacity=capacity)
+            self.assertEqual((raised.exception.budget, raised.exception.minimum), (3, 5))
+            self.assertEqual(str(raised.exception), "Presupuesto insuficiente (3). Coste mínimo viable: 5.")
+            self.assertEqual(room.state()[1]["config"], original["config"])
+        result = teams.reassess(room, capacity=5)
+        self.assertEqual(result["budget"], 5)
+        self.assertEqual(set(room.status()["available"]), {"frontend", "systems", "review"})
+        updated = room.state()[1]["config"]
+        for preference in ("require", "prefer", "exclude"):
+            self.assertEqual(updated["brief"][preference], brief[preference])
+        self.assertEqual(updated["limits"], original["config"]["limits"])
+        self.assertTrue(dispatch(repo, "validate")["valid"])
 
     def test_docs_only_names_and_unused_dependencies_do_not_invent_roles(self):
         root = self.project("game-mobile-backend", {"README.md": "Objetivo de la guía", "package.json": '{"dependencies":{"stripe":"latest"}}'})

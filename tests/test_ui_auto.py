@@ -163,3 +163,75 @@ release();
 assert.equal(await one,true);
 assert.equal(S.workBusy,false);
 """)
+
+    def test_team_capacity_is_confirmed_for_the_same_objective(self):
+        self.run_ui(r"""
+const r = S.room = testRoom, sent = [];
+r.work = null;
+r.kit_status.task = null;
+renderRoom = () => {};
+toast = () => {};
+api = async (path, params) => {
+  sent.push(params);
+  return params.capacity ? {room:r,rooms:[]} : {team_budget:{current:5,minimum:15}};
+};
+openDecision("team");
+document.getElementById("decisionText").value = "Primer alcance";
+await confirmDecision();
+assert.equal(sent[0].capacity, undefined);
+assert.match(document.getElementById("decisionConfirm").textContent, /15 puntos/);
+document.getElementById("decisionText").value = "Otro alcance";
+await confirmDecision();
+assert.equal(sent[1].capacity, undefined);
+await confirmDecision();
+assert.equal(sent[2].capacity, 15);
+assert.equal(sent[2].objective, "Otro alcance");
+""")
+
+    def test_consumption_shows_spend_and_allows_expanding_an_open_task(self):
+        self.assertNotIn("prefMonthlyBudget", render_html("local-test"))
+        self.run_ui(r"""
+const r = S.room = testRoom, sent = [];
+const input = id => document.getElementById(id);
+r.limits = {calls:20,seconds:600,output:1500,total:18000};
+r.usage = {count:20,reserved:17000,tokens:23000,cost_usd:2};
+r.kit_status.running = [{run:"attempt"}];
+r.job_card = {state:"error", phase:"execute", agent:"Vega", run:"attempt"};
+S.budget = {spent_usd:3.125,cached_tokens:150};
+renderDrawer(r);
+assert.match(input("drawerUsage").innerHTML, /Gasto total estimado/);
+assert.match(input("drawerUsage").innerHTML, /\$3\.1250/);
+assert.match(input("drawerUsage").innerHTML, /23000/);
+assert.doesNotMatch(input("drawerUsage").innerHTML, /Margen estimado|Gasto estimado del mes|Coste de la sala/);
+assert.equal(input("btnOpenLimits").disabled, false);
+assert.equal(input("btnNewDebateDrawer").disabled, true);
+toast = () => {};
+api = async (path, params) => { sent.push([path, params]); return {room:r}; };
+openLimitsModal();
+assert.equal(input("limSeconds").disabled, true);
+assert.equal(input("limOutput").disabled, true);
+assert.equal(input("limCalls").min,20);
+assert.equal(input("limTotal").min,18000);
+input("limCalls").value = "19";
+await saveRoundLimits();
+assert.equal(sent.length,0);
+input("limCalls").value = "24";
+input("limTotal").value = "36000";
+input("limSeconds").value = "900";
+input("limOutput").value = "2000";
+for (const state of [{live:{active:true}}, {pending:true}]) {
+  Object.assign(r,state);
+  renderDrawer(r);
+  assert.equal(input("btnOpenLimits").disabled,true);
+  await saveRoundLimits();
+  assert.equal(sent.length,0);
+  r.live = null;
+  r.pending = false;
+}
+await saveRoundLimits();
+assert.deepEqual(sent,[["/api/limits",{room_id:r.id,calls:"24",seconds:600,output:1500,total:"36000"}]]);
+r.work = null;
+openLimitsModal();
+assert.equal(input("limSeconds").disabled,false);
+assert.equal(input("limOutput").disabled,false);
+""")
