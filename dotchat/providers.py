@@ -1,5 +1,6 @@
 """One request per child. Supports free-tier auto-fallback, custom APIs, streaming SSE and zero raw error leaks."""
 import json
+from http.client import HTTPException
 import math
 import os
 from pathlib import Path
@@ -178,30 +179,46 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("Redirección rechazada")
 
 
-class ProviderQuota(ValueError):
+class ProviderFailure(ValueError):
+    """Redacted failure. Never put partial text or a raw provider body in a receipt."""
+
+    def __init__(self, kind, message, **receipt):
+        super().__init__(message)
+        self.kind = kind
+        self.receipt = receipt
+        self.started = False
+
+
+class ProviderQuota(ProviderFailure):
     def __init__(self, provider, status, headers=None):
-        wait = (headers or {}).get("Retry-After", "")
+        wait = str((headers or {}).get("Retry-After", ""))
         try:
             seconds = int(wait) if wait.isdecimal() else math.ceil(parsedate_to_datetime(wait).timestamp() - time.time())
         except (ValueError, TypeError, OverflowError, OSError):
             seconds = 0
         advice = f" Reintenta dentro de {seconds} s." if 0 < seconds <= 604800 else " Reintenta cuando se renueve la cuota."
         reason = "Cuota del proveedor agotada" if status == 429 else "Saldo del proveedor insuficiente"
-        super().__init__(f"{provider} · HTTP {status}. {reason}.{advice}")
+        super().__init__("quota", f"{provider} · HTTP {status}. {reason}.{advice}", resolved_provider=provider)
 
 
 def check_api_response(data, provider):
     if not isinstance(data, dict):
-        raise ValueError("Respuesta del proveedor no válida.")
+        raise ProviderFailure("unknown", "Respuesta del proveedor no válida.")
     if "error" in data:
         err = data["error"]
         err = err if isinstance(err, dict) else {}
         codes = {str(err.get(k, "")).lower() for k in ("code", "status", "type")}
+        details = err.get("details")
+        if isinstance(details, list):
+            codes.update(str(item.get("reason", "")).lower() for item in details if isinstance(item, dict))
         if codes & {"429", "resource_exhausted", "rate_limit_exceeded", "rate_limit_error", "insufficient_quota"}:
             raise ProviderQuota(provider, 429)
         if "402" in codes:
             raise ProviderQuota(provider, 402)
-        raise ValueError("El proveedor devolvió un error en la respuesta.")
+        if codes & {"401", "403", "invalid_api_key", "api_key_invalid", "authentication_error", "permission_error",
+                    "permission_denied", "unauthenticated", "invalid_authentication"}:
+            raise ProviderFailure("auth", "El proveedor rechazó las credenciales o el acceso al modelo.")
+        raise ProviderFailure("unknown", "El proveedor devolvió un error en la respuesta.")
 
 
 def validate_custom_url(url):
@@ -252,7 +269,7 @@ def detect_ollama_models(timeout=1.5):
 def build_messages(job):
     """Turn dotchat's structured JSON prompt into natural multi-turn LLM messages."""
     raw_prompt = job["prompt"]
-    if job.get("system"):
+    if job.get("system") and job.get("phase") not in ("execute", "verify"):
         return [{"role": "system", "content": job["system"]}], [{"role": "user", "content": raw_prompt}]
     try:
         data = json.loads(raw_prompt)
@@ -275,6 +292,12 @@ def build_messages(job):
             fmt,
         ]
         if job.get("phase") in ("execute", "verify"):
+            sys_parts.append("Escribe una frase breve y natural en text. Distingue lo que propones de lo que se ha "
+                             "ejecutado. Solo afirma resultados de pruebas respaldados por la evidencia recibida.")
+            if job.get("compact_retry") and job["phase"] == "execute":
+                sys_parts.append('Entrega únicamente los cambios imprescindibles en "edits" con "search" literal y '
+                                 '"replace". No devuelvas el archivo completo. Conserva la indentación. '
+                                 'Resume el cambio en una frase de menos de 25 palabras.')
             sys_parts.append("IMPORTANTE: Devuelve ÚNICAMENTE un objeto JSON válido, sin bloques markdown ```json ni texto adicional fuera del JSON.")
         return [{"role": "system", "content": "\n\n".join(p for p in sys_parts if p)}], [
             {"role": "user", "content": raw_prompt}
@@ -298,7 +321,9 @@ def build_messages(job):
         )
     sys_lines.append(
         "Estilo: Responde siempre en español con naturalidad y precisión técnica, como en un chat profesional "
-        "tipo Telegram/WhatsApp. Usa Markdown limpio sin escribir tu propio nombre como prefijo. " + fmt
+        "tipo Telegram/WhatsApp. Contesta a la última pregunta concreta y evita repetir lo ya dicho. "
+        "No afirmes que ejecutaste una acción sin un resultado real que la respalde. "
+        "Usa Markdown limpio sin escribir tu propio nombre como prefijo. " + fmt
     )
     # Dynamic context at the tail so the static prefix above stays cacheable
     if data.get("task"):
@@ -349,13 +374,20 @@ def _write_stream(stream_path, text, provider, model):
 
 
 def _extract_usage(usage_obj, model):
-    u = usage_obj or {}
-    p_tok = int(u.get("prompt_tokens") or 0)
-    c_tok = int(u.get("completion_tokens") or 0)
-    t_tok = int(u.get("total_tokens") or (p_tok + c_tok) or 0)
-    details = u.get("prompt_tokens_details") or {}
-    cached = int(details.get("cached_tokens") or u.get("prompt_cache_hit_tokens") or 0)
-    cost = estimate_cost_usd(model, p_tok, c_tok, cached, t_tok)
+    u = usage_obj if isinstance(usage_obj, dict) else {}
+
+    def count(value):
+        return value if type(value) is int and value >= 0 else 0
+
+    p_tok = count(u.get("prompt_tokens")) or count(u.get("input_tokens"))
+    c_tok = count(u.get("completion_tokens")) or count(u.get("output_tokens"))
+    t_tok = count(u.get("total_tokens")) or p_tok + c_tok
+    details = u.get("prompt_tokens_details")
+    cached = count(details.get("cached_tokens")) if isinstance(details, dict) else 0
+    cached = cached or count(u.get("prompt_cache_hit_tokens"))
+    cost = u.get("cost_usd", u.get("cost"))
+    if type(cost) not in (int, float) or not 0 <= cost < math.inf:
+        cost = estimate_cost_usd(model, p_tok, c_tok, cached, t_tok)
     return {
         "tokens": t_tok or None,
         "prompt_tokens": p_tok,
@@ -363,6 +395,166 @@ def _extract_usage(usage_obj, model):
         "cached_tokens": cached,
         "cost_usd": cost,
     }
+
+
+def _receipt(provider, model, packet, previous=None):
+    """Keep cumulative usage even if the final frame reports a failure."""
+    meta = dict(previous or {}, resolved_provider=provider)
+    actual = packet.get("model")
+    if isinstance(actual, str) and re.fullmatch(r"[\w./:@+-]{1,180}", actual):
+        meta["resolved_model"] = actual
+    actual = meta.setdefault("resolved_model", model)
+    rid = packet.get("id")
+    if isinstance(rid, str) and re.fullmatch(r"[\w./:@+-]{1,240}", rid):
+        meta["request"] = rid
+    if packet.get("usage"):
+        meta.update(_extract_usage(packet["usage"], actual))
+    return meta
+
+
+def _finish(text, reason, meta, stream_path, *, done=False):
+    if isinstance(reason, str):
+        reason = reason.lower()
+    if reason in ("length", "max_tokens", "max_output_tokens", "model_context_window_exceeded"):
+        raise ProviderFailure("length", "El proveedor alcanzó el límite de salida. La respuesta se descartó.", **meta)
+    if not reason and not done:
+        raise ProviderFailure("interrupted", "La conexión terminó sin confirmar el fin de la respuesta.", **meta)
+    if reason and reason not in ("stop", "end_turn", "stop_sequence"):
+        raise ProviderFailure("unknown", "El proveedor no confirmó una respuesta de texto utilizable.", **meta)
+    if not isinstance(text, str) or not text.strip():
+        raise ProviderFailure("empty", "El proveedor terminó sin devolver texto.", **meta)
+    text = text.strip()
+    _write_stream(stream_path, text, meta["resolved_provider"], meta["resolved_model"])
+    return dict(text=text, **meta)
+
+
+def _read_packet(response):
+    try:
+        raw = response.read(524289)
+        if len(raw) > 524288:
+            raise ProviderFailure("interrupted", "La respuesta del proveedor es demasiado grande.")
+        packet = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ProviderFailure("interrupted", "El proveedor devolvió una respuesta JSON incompleta o ilegible.") from exc
+    if not isinstance(packet, dict):
+        raise ProviderFailure("unknown", "El proveedor no devolvió un objeto JSON.")
+    return packet
+
+
+def _check_rejection(exc, provider, model):
+    """A rejected HTTP request may still include billable usage or a quota signal."""
+    try:
+        packet = _read_packet(exc)
+    except (ValueError, OSError, HTTPException):
+        return
+    meta = _receipt(provider, model, packet)
+    failure = None
+    if exc.code in (402, 429):
+        failure = ProviderQuota(provider, exc.code, exc.headers)
+    else:
+        try:
+            check_api_response(packet, provider)
+        except ProviderFailure as error:
+            if error.kind in ("auth", "quota"):
+                failure = error
+    if meta.get("tokens") or meta.get("cost_usd"):
+        if not failure:
+            kind = "auth" if exc.code in (401, 403) else "unknown"
+            failure = ProviderFailure(kind, diagnosis(exc, provider))
+        failure.started = True
+    if failure:
+        failure.receipt.update(meta)
+        raise failure from exc
+
+
+def _read_completion(response, provider, model, stream_path):
+    packet = _read_packet(response)
+    meta = _receipt(provider, model, packet)
+    try:
+        check_api_response(packet, provider)
+    except ProviderFailure as failure:
+        failure.receipt.update(meta)
+        failure.started = bool(meta.get("tokens") or meta.get("cost_usd"))
+        raise
+    if provider == "anthropic":
+        blocks = packet.get("content") or []
+        text = "\n".join(b["text"] for b in blocks
+                         if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+        return _finish(text, packet.get("stop_reason"), meta, stream_path)
+    choices = packet.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ProviderFailure("unknown", "La respuesta no incluye un resultado de texto.", **meta)
+    choice = choices[0]
+    msg = choice.get("message")
+    text = msg.get("content") if isinstance(msg, dict) else None
+    # Some local OpenAI-compatible servers only return a complete, non-streaming JSON envelope.
+    complete = provider in ("custom", "ollama") and "finish_reason" not in choice
+    return _finish(text, choice.get("finish_reason") or choice.get("native_finish_reason"),
+                   meta, stream_path, done=complete)
+
+
+def _read_stream(response, provider, model, stream_path):
+    chunks, last_flush = [], 0.0
+    meta = _receipt(provider, model, {})
+    reason, done, corrupt = None, False, False
+    try:
+        for raw in response:
+            if not raw.startswith(b"data:"):
+                continue
+            frame = raw[5:].strip()
+            if frame == b"[DONE]":
+                done = True
+                break
+            if not frame:
+                continue
+            try:
+                packet = json.loads(frame)
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+                # Do not join pieces around a missing frame. Still collect any final usage.
+                corrupt = True
+                continue
+            if not isinstance(packet, dict):
+                corrupt = True
+                continue
+            meta = _receipt(provider, model, packet, meta)
+            check_api_response(packet, provider)
+            choices = packet.get("choices")
+            if choices == [] or choices is None and packet.get("usage"):
+                continue
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                corrupt = True
+                continue
+            choice = choices[0]
+            delta = choice.get("delta") or choice.get("message") or {}
+            if not isinstance(delta, dict):
+                corrupt = True
+                continue
+            piece = delta.get("content")
+            if piece:
+                if reason or not isinstance(piece, str):
+                    corrupt = True
+                else:
+                    chunks.append(piece)
+                    now = time.monotonic()
+                    if not corrupt and now - last_flush >= 0.06:
+                        _write_stream(stream_path, "".join(chunks), provider, meta["resolved_model"])
+                        last_flush = now
+            end = choice.get("finish_reason") or choice.get("native_finish_reason")
+            if end:
+                if reason and reason != end:
+                    corrupt = True
+                reason = end
+    except ProviderFailure as failure:
+        failure.receipt.update(meta)
+        failure.started = bool(chunks or corrupt or meta.get("tokens") or meta.get("cost_usd"))
+        raise
+    except (OSError, HTTPException) as exc:
+        if isinstance(exc, TimeoutError):
+            raise ProviderFailure("timeout", "Se agotó la espera durante la respuesta del proveedor.", **meta) from exc
+        raise ProviderFailure("interrupted", "Se cortó la conexión durante la respuesta.", **meta) from exc
+    if corrupt:
+        raise ProviderFailure("interrupted", "Se recibió un fragmento de respuesta ilegible o fuera de orden.", **meta)
+    return _finish("".join(chunks), reason, meta, stream_path, done=done)
 
 
 def _build_chat_payload(provider_name, model, messages, max_tokens, stream=False, reasoning_effort=None, include_stream_usage=True):
@@ -394,103 +586,28 @@ def _call_openai_compat(url, key, model, sys_msgs, turns, max_tokens, run_id, pr
         headers["Authorization"] = "Bearer " + key
 
     messages = [*sys_msgs, *turns]
-    use_stream = bool(stream_path)
-
-    if use_stream:
-        payload = _build_chat_payload(provider_name, model, messages, max_tokens, True, reasoning_effort, True)
+    # Retry only explicitly rejected optional parameters. Once any response bytes
+    # have arrived the invocation may have been billed, so never send it again.
+    attempts = [(bool(stream_path), reasoning_effort)]
+    if stream_path:
+        attempts.append((False, reasoning_effort))
+    if reasoning_effort and supports_reasoning_effort(provider_name, model):
+        attempts.append((False, None))
+    for idx, (stream, effort) in enumerate(attempts):
+        payload = _build_chat_payload(provider_name, model, messages, max_tokens, stream, effort)
         req = urllib.request.Request(url, headers=headers, data=json.dumps(payload).encode("utf-8"))
         try:
-            with client.open(req, timeout=45) as response:
-                ctype = (response.headers.get("Content-Type") or "").lower()
-                if "text/event-stream" not in ctype:
-                    raw = json.loads(response.read(524288))
-                    check_api_response(raw, provider_name)
-                    text = (raw["choices"][0]["message"]["content"] or "").strip()
-                    if not text:
-                        raise ValueError("El proveedor no devolvió texto dentro del límite de salida.")
-                    actual_m = raw.get("model") or model
-                    _write_stream(stream_path, text, provider_name, actual_m)
-                    return dict(
-                        text=text,
-                        request=raw.get("id"),
-                        resolved_provider=provider_name,
-                        resolved_model=actual_m,
-                        **_extract_usage(raw.get("usage"), actual_m),
-                    )
-                chunks, rid, usage_raw, actual_model, last_flush = [], None, None, model, 0.0
-                completed = False
-                for raw_line in response:
-                    line = raw_line.decode("utf-8", "replace").strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        completed = True
-                        break
-                    try:
-                        pkt = json.loads(data_str)
-                    except ValueError:
-                        continue
-                    check_api_response(pkt, provider_name)
-                    rid = pkt.get("id") or rid
-                    actual_model = pkt.get("model") or actual_model
-                    if pkt.get("usage"):
-                        usage_raw = pkt.get("usage")
-                    choices = pkt.get("choices") or []
-                    if choices:
-                        completed |= bool(choices[0].get("finish_reason"))
-                        delta = choices[0].get("delta") or choices[0].get("message") or {}
-                        piece = delta.get("content") or ""
-                        if piece:
-                            chunks.append(piece)
-                            now = time.time()
-                            if now - last_flush >= 0.06:
-                                _write_stream(stream_path, "".join(chunks), provider_name, actual_model)
-                                last_flush = now
-                full = "".join(chunks).strip()
-                if full and completed:
-                    _write_stream(stream_path, full, provider_name, actual_model)
-                    return dict(
-                        text=full,
-                        request=rid,
-                        resolved_provider=provider_name,
-                        resolved_model=actual_model,
-                        **_extract_usage(usage_raw, actual_model),
-                    )
-                raise ValueError("El proveedor no completó la respuesta dentro del límite de salida.")
+            response = client.open(req, timeout=45)
         except urllib.error.HTTPError as exc:
-            if exc.code not in (400, 422):
-                raise
-
-    # Non-streaming call (or automatic fallback if an optional parameter like reasoning_effort was rejected)
-    eff_chain = []
-    for item in ([reasoning_effort, "low", None] if reasoning_effort else [None]):
-        if item not in eff_chain:
-            eff_chain.append(item)
-    for eff_try in eff_chain:
-        try:
-            payload = _build_chat_payload(provider_name, model, messages, max_tokens, False, eff_try, False)
-            req = urllib.request.Request(url, headers=headers, data=json.dumps(payload).encode("utf-8"))
-            with client.open(req, timeout=45) as response:
-                data = json.loads(response.read(524288))
-            check_api_response(data, provider_name)
-            msg = data["choices"][0]["message"]
-            content = (msg.get("content") or "").strip()
-            if not content:
-                raise ValueError("El proveedor no devolvió texto dentro del límite de salida.")
-            actual_m = data.get("model") or model
-            _write_stream(stream_path, content, provider_name, actual_m)
-            return dict(
-                text=content,
-                request=data.get("id"),
-                resolved_provider=provider_name,
-                resolved_model=actual_m,
-                **_extract_usage(data.get("usage"), actual_m),
-            )
-        except urllib.error.HTTPError as exc:
-            if eff_try is not None and exc.code in (400, 422):
+            _check_rejection(exc, provider_name, model)
+            if exc.code in (400, 422) and idx + 1 < len(attempts):
+                exc.close()
                 continue
             raise
+        with response:
+            if "text/event-stream" in (response.headers.get("Content-Type") or "").lower():
+                return _read_stream(response, provider_name, model, stream_path)
+            return _read_completion(response, provider_name, model, stream_path)
 
 
 def _call_anthropic(key, model, sys_msgs, turns, max_tokens, stream_path=None):
@@ -505,15 +622,12 @@ def _call_anthropic(key, model, sys_msgs, turns, max_tokens, stream_path=None):
     if system_txt:
         payload["system"] = system_txt
     req = urllib.request.Request(URLS["anthropic"], headers=headers, data=json.dumps(payload).encode("utf-8"))
-    with client.open(req, timeout=40) as response:
-        data = json.loads(response.read(524288))
-    blocks = data.get("content") or []
-    text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
-    usage = data.get("usage") or {}
-    total = (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
-    _write_stream(stream_path, text, "anthropic", model)
-    return dict(text=text, request=data.get("id"), tokens=total or None,
-                resolved_provider="anthropic", resolved_model=data.get("model") or model)
+    try:
+        with client.open(req, timeout=40) as response:
+            return _read_completion(response, "anthropic", model, stream_path)
+    except urllib.error.HTTPError as exc:
+        _check_rejection(exc, "anthropic", model)
+        raise
 
 
 def resolve_free_candidates(requested_model="", env=None):
@@ -575,6 +689,23 @@ def resolve_free_candidates(requested_model="", env=None):
 
 
 def request(job, env=None):
+    result = _request(job, env)
+    if job.get("phase") in ("execute", "verify"):
+        raw = result.get("text", "").strip()
+        fence = re.fullmatch(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.S | re.I)
+        if fence:
+            raw = fence[1]
+        try:
+            valid = isinstance(json.loads(raw), dict)
+        except (json.JSONDecodeError, RecursionError):
+            valid = False
+        if not valid:
+            meta = {k: v for k, v in result.items() if k != "text"}
+            raise ProviderFailure("format", "El agente no entregó un objeto JSON completo. No se aplicó ningún cambio.", **meta)
+    return result
+
+
+def _request(job, env=None):
     env = os.environ if env is None else env
     provider = job["provider"]
     alias = job.get("alias", "DEFAULT")
@@ -584,8 +715,8 @@ def request(job, env=None):
     if provider == "free":
         candidates = resolve_free_candidates((job.get("model") or "").strip(), env)
         if not candidates:
-            raise ValueError(
-                "Configura OpenRouter, elige Gemini o Groq como prioritario con tu cuenta gratuita, o inicia Ollama."
+            raise ProviderFailure(
+                "auth", "Configura OpenRouter, elige Gemini o Groq como prioritario con tu cuenta gratuita, o inicia Ollama."
             )
         last_err, quota_err, exhausted = None, None, set()
         for prov_name, url, key, model in candidates:
@@ -595,15 +726,26 @@ def request(job, env=None):
                 return _call_openai_compat(
                     url, key, model, sys_msgs, turns, job["max_tokens"], job["run"], prov_name, stream_path
                 )
-            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as exc:
+            except (urllib.error.URLError, ProviderFailure) as exc:
                 last_err = exc
+                if isinstance(exc, ProviderFailure) and exc.started:
+                    raise
                 if isinstance(exc, urllib.error.HTTPError) and exc.code in (402, 429):
                     exc = ProviderQuota(prov_name, exc.code, exc.headers)
                 if isinstance(exc, ProviderQuota):
                     quota_err = exc
                     exhausted.add(prov_name)
-                elif isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403):
+                elif (isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403)
+                      or isinstance(exc, ProviderFailure) and exc.kind == "auth"):
                     exhausted.add(prov_name)
+                elif isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 404, 422):
+                    pass  # Explicit refusal before generation, another free model is eligible.
+                elif isinstance(getattr(exc, "reason", None), (socket.gaierror, ConnectionRefusedError)):
+                    exhausted.add(prov_name)
+                elif quota_err and isinstance(exc, urllib.error.URLError) and not isinstance(exc.reason, TimeoutError):
+                    raise quota_err from exc
+                else:
+                    raise
                 if stream_path:
                     Path(stream_path).unlink(missing_ok=True)
         raise quota_err or last_err or ValueError("Ningún modelo gratuito pudo responder ahora.")
@@ -611,7 +753,7 @@ def request(job, env=None):
     key_name = connection(provider, alias)
     key = env.get(key_name, "")
     if provider not in ("ollama", "custom") and not key:
-        raise ValueError("Falta la variable " + key_name)
+        raise ProviderFailure("auth", "Falta la variable " + key_name)
 
     if provider == "lobehub":
         client = _client()
@@ -624,7 +766,9 @@ def request(job, env=None):
                 data=None if payload is None else json.dumps(payload).encode("utf-8"),
             )
             with client.open(req, timeout=25) as response:
-                return json.loads(response.read(262145))
+                result = _read_packet(response)
+            check_api_response(result, "lobehub")
+            return result
 
         agent, vendor, model = job["model"].split("/", 2)
         data = call(
@@ -645,18 +789,19 @@ def request(job, env=None):
         for _ in range(60):
             data = call(path)["data"]
             if data["status"] == "completed":
-                return dict(
-                    text=data["result"]["content"],
+                result = data.get("result") or {}
+                meta = dict(
                     request=rid,
                     tokens=(data.get("usage") or {}).get("totalTokens"),
                     resolved_provider="lobehub",
                     resolved_model=job["model"],
                 )
+                return _finish(result.get("content"), result.get("finish_reason"), meta, stream_path, done=True)
             if data["status"] in {"cancelled", "failed", "abandoned"}:
-                raise ValueError("Ejecución LobeHub terminada sin respuesta")
+                raise ProviderFailure("interrupted", "Ejecución LobeHub terminada sin respuesta.", request=rid)
             time.sleep(1)
         call(path + "/cancel", {})
-        raise ValueError("No se pudo confirmar la terminación remota")
+        raise ProviderFailure("timeout", "No se pudo confirmar la terminación remota.", request=rid)
 
     if provider == "anthropic":
         chosen_m = (job.get("model_candidates") or [job["model"]])[0]
@@ -683,6 +828,8 @@ def request(job, env=None):
                 candidates.append("openrouter/free")
 
     effort = job.get("reasoning_effort")
+    if job.get("compact_retry") and job.get("phase") in ("execute", "verify") and effort in ("medium", "high"):
+        effort = "low"
     last_exc = None
     for idx, cand_model in enumerate(candidates):
         try:
@@ -700,7 +847,15 @@ def request(job, env=None):
             )
         except urllib.error.HTTPError as exc:
             last_exc = exc
-            if idx + 1 < len(candidates) and exc.code in (403, 404, 503):
+            # Auto reserves the most expensive candidate up front. Only retry a
+            # definitive refusal, once, inside the same OpenAI account. A fixed
+            # model has a single candidate. _check_rejection guards billed errors.
+            if provider == "openai" and exc.code == 404 and idx == 0 and len(candidates) > 1:
+                exc.close()
+                continue
+            if idx + 1 < len(candidates) and exc.code == 404 and provider == "openrouter" and (
+                candidates[idx + 1] == "openrouter/free" or candidates[idx + 1].endswith(":free")
+            ):
                 continue
             raise
     raise last_exc
@@ -763,8 +918,10 @@ def cancel_lobe(job):
 
 
 def diagnosis(exc, provider="Proveedor"):
-    if isinstance(exc, ValueError):
+    if isinstance(exc, ProviderFailure):
         return str(exc)[:260]
+    if isinstance(exc, (HTTPException, ConnectionResetError, ConnectionAbortedError)):
+        return "La conexión se interrumpió sin confirmar el resultado."
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code in (402, 429):
             return str(ProviderQuota(provider, exc.code, exc.headers))
@@ -789,6 +946,24 @@ def diagnosis(exc, provider="Proveedor"):
     return "El proveedor no devolvió un mensaje válido. Comprueba el modelo y la conexión."
 
 
+def failure_result(exc, provider="Proveedor"):
+    """Only a complete response with a malformed operational payload uses 'format'."""
+    if isinstance(exc, ProviderFailure):
+        return dict(error=diagnosis(exc, provider), error_kind=exc.kind, **exc.receipt)
+    reason = getattr(exc, "reason", exc)
+    if isinstance(exc, urllib.error.HTTPError):
+        kind = {401: "auth", 403: "auth", 402: "quota", 429: "quota", 404: "model"}.get(exc.code, "unknown")
+    elif isinstance(reason, TimeoutError):
+        kind = "timeout"
+    elif isinstance(reason, (HTTPException, ConnectionResetError, ConnectionAbortedError)):
+        kind = "interrupted"
+    elif isinstance(exc, (urllib.error.URLError, OSError)):
+        kind = "connection"
+    else:
+        kind = "unknown"
+    return dict(error=diagnosis(exc, provider), error_kind=kind)
+
+
 if __name__ == "__main__":
     job = {}
     try:
@@ -796,5 +971,5 @@ if __name__ == "__main__":
         result = cancel_lobe(job) if job.get("cancel") else request(job)
     except Exception as exc:
         provider = job.get("provider", "") if isinstance(job, dict) else ""
-        result = dict(error=diagnosis(exc, provider if provider in VALID_PROVIDERS else "Proveedor"))
+        result = failure_result(exc, provider if provider in VALID_PROVIDERS else "Proveedor")
     print(json.dumps(result), flush=True)

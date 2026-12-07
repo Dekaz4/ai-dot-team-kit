@@ -10,7 +10,8 @@ import time
 from .store import check, safe, uid
 from .providers import connection
 from .gitops import source, git, apply_edits, MAX_SOURCE_BYTES
-from .router import select_route
+from .router import select_route, estimate_cost_usd
+from . import automation
 from . import consult
 
 TEAM_MENTIONS = {"equipo", "todos", "team", "all"}
@@ -110,7 +111,7 @@ def drop_round(room, message):
     ]
 
 
-def proposal(room, mid=None, operational=False, reply=None, consultation=None, responds_to=None, hop=0):
+def proposal(room, mid=None, operational=False, reply=None, consultation=None, responds_to=None, hop=0, advisor=None):
     d, w = room.d, room.d["work"]
     check(not d["job"] and not d["blocked"] and not d["pending"], "Resuelve el turno pendiente o la pausa")
     limits = d["limits"]
@@ -146,9 +147,14 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         t = room.current()
     if operational:
         check(w and t["phase"] in ("execute", "verify"), "Se requiere una tarea en ejecución o revisión")
+        automation.check_routes(room, w)
         phase = t["phase"]
         mid = w["bindings"][t["owner"]]
-    check(mid in d["members"], "Selecciona un participante del grupo")
+    if advisor:
+        check(w and advisor["task"] == t["id"] and advisor["sha"] == t["head"] and advisor["state"] == "queued"
+              and advisor["mid"] not in w["bindings"].values(), "Asesor fuera del encargo")
+        mid, phase = advisor["mid"], "advice"
+    check(mid in d["members"] or advisor, "Selecciona un participante del grupo")
     m = room.store.members[mid]
     key = connection(m["provider"], m["alias"])
     if m["provider"] not in ("bridge", "ollama", "free"):
@@ -165,8 +171,8 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
     else:
         reply = history[-1]["id"] if history else None
 
-    full_chat = [x for x in history if x.get("member") or x.get("human")]
-    atts = extract_file_attachments(room, history, reply) if not (consultation or operational or hop) else []
+    full_chat = [x for x in history if x.get("member") or x.get("human") and not x.get("status_query")]
+    atts = extract_file_attachments(room, history, reply) if not (consultation or operational or hop or advisor) else []
     src_code, diff_code, rejections = "", "", 0
     if operational:
         src_code = safe(source(room.root, t["head"], w["path"]), max_len=MAX_SOURCE_BYTES + 4000)
@@ -225,7 +231,7 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         conversation=context,
         task={k: t[k] for k in ("id", "title", "criteria", "head", "phase")} if t else None,
     )
-    if not consultation and not operational:
+    if not consultation and not operational and not advisor:
         prompt["team"] = [
             {
                 "name": room.store.members[k]["name"],
@@ -258,6 +264,23 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
                 'Revisa el diff y los criterios con concisión. Responde SOLO JSON válido con '
                 '{"text":"pruebas y motivos","decision":"approve o reject","sha":"SHA completo de task.head"}'
             )
+        instruction = automation.enrich_prompt(room, t, prompt, instruction)
+        if phase == "execute" and t["base"] != t["head"]:
+            prompt["previous_diff"] = git(room.root, "diff", "--no-ext-diff", "--no-textconv",
+                                          t["base"], t["head"], "--", w["path"])[:18000]
+            instruction += (" Si el anterior cambio tocó otra función, restáurala. Puedes usar base='original' "
+                            "junto con edits para aplicar el parche a la versión base, conservando solo los cambios pertinentes.")
+            if w.get("compact") and (w.get("report") or {}).get("rule") == "timeout":
+                prompt["source"] = source(room.root, t["base"], w["path"])
+                prompt["edit_base"] = "original"
+                instruction += (" El archivo source corresponde a la base original. Se aplicarán los edits a ese texto. "
+                                "Limítate a la llamada sin timeout del símbolo indicado. Mantén sus comprobaciones de retorno y salida.")
+    if advisor:
+        prompt = dict(project=d["name"], agent=m["name"], profile=m["profile"], instructions=m["instructions"],
+                      evidence={"question": advisor["question"]}, revision=t["head"][:10])
+        instruction = ("Tu participación es una consulta puntual de solo lectura. Responde en español a la pregunta técnica "
+                       "con una recomendación verificable y sus límites en menos de 120 palabras. No has ejecutado pruebas, "
+                       "no puedes escribir código en la rama, delegar ni aprobar. No inventes resultados.")
     if consultation:
         instruction = consult.prepare(room, consultation, prompt)
     effective_max = min(limits["output"], route["max_tokens"])
@@ -268,14 +291,26 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
     check(len(text) < 180000, "Contexto demasiado largo")
     for value in (text[i : i + 23000] for i in range(0, len(text), 23000)):
         safe(value, max_len=24000)
-    if operational:
+    budget = room.store.get_budget_summary()
+    priced = m["provider"] not in ("bridge", "ollama", "free")
+    reserve = 0.0
+    if priced:
+        models = route["candidates"] or [route["primary_model"]]
+        reserve = max(estimate_cost_usd(model, prompt_tokens=len(text.encode("utf8")) + 600,
+                                        completion_tokens=effective_max) for model in models)
+        pending = sum((r.d.get("job") or {}).get("reserve_usd", 0.0) for r in room.store.rooms.values()
+                      if (r.d.get("job") or {}).get("state") == "calling")
+        check(budget["remaining_usd"] > pending and budget["remaining_usd"] >= pending + reserve,
+              "El presupuesto mensual disponible no cubre la siguiente intervención.")
+    if operational or advisor:
         if not w["turn"]:
-            room.claim()
+            room.claim(advisor)
         check(
-            w["turn"]["phase"] == phase and room.current()["head"] == t["head"],
+            w["turn"]["phase"] == t["phase"] and w["turn"].get("advice") == (advisor["id"] if advisor else None)
+            and room.current()["head"] == t["head"],
             "El estado ha cambiado",
         )
-    run = w["turn"]["run"] if operational else uid()
+    run = w["turn"]["run"] if operational or advisor else uid()
     job = dict(
         run=run,
         mid=mid,
@@ -283,6 +318,9 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         sha=t["head"] if t else None,
         state="calling",
         started=time.time(),
+        reserve_usd=reserve,
+        compact_retry=bool(w and operational and w.get("compact")),
+        base_edits=prompt.get("edit_base") == "original",
         reply=reply,
         responds_to=responds_to,
         hop=hop,
@@ -299,6 +337,9 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         custom_url=m.get("custom_url", ""),
         version=m["version"],
     )
+    if advisor:
+        job["advisor"] = advisor["id"]
+        advisor.update(state="calling", run=run)
     if consultation:
         job.update(consult=consultation, sha=consultation["sha"], responds_to=prompt["reply"])
     d["count"] += 1
@@ -360,44 +401,92 @@ def _queue_agent_handoffs(room, job, text, event_id):
         room.save()
 
 
+def handoff(room, peer, text, fallback):
+    """Use the actual explanation, keeping assertions of execution in signed-off events."""
+    clean = []
+    for part in re.split(r"(?<=[.!?])\s+|\n", text):
+        part = re.sub(r"^@[^\s,:]+[:,]?\s*", "", part.strip())
+        if not part or part.casefold() in {"propuesta", "propuesta preparada para revisión.", "correcto", "ok"}:
+            continue
+        if consult.chat_text(room, None, part) != part or len(part) > 400:
+            continue
+        clean.append(part)
+        if len(clean) == 2:
+            break
+    return f"@{peer}, " + (" ".join(clean) or fallback)
+
+
+def account(room, job, result):
+    """Charge each real receipt once, including incomplete responses."""
+    if job.get("accounted"):
+        return
+    import math
+    cost = float(result.get("cost_usd") or 0.0)
+    tokens = result.get("tokens") or 0
+    cached = int(result.get("cached_tokens") or 0)
+    check(math.isfinite(cost) and cost >= 0 and type(tokens) is int and tokens >= 0 and cached >= 0, "Consumo inválido")
+    room.d["tokens"] += tokens
+    room.d["cost_usd"] = round(float(room.d.get("cost_usd") or 0.0) + cost, 6)
+    job["accounted"] = True
+    room.store.record_spend(cost, tokens, cached, result.get("resolved_model") or job["model"], room=room)
+
+
 def receive(room, result):
     d, job = room.d, room.d["job"]
     check(job and job["state"] == "calling" and not d["blocked"], "La ejecución ya no admite respuestas")
     if job["phase"]:
         check(room.current()["head"] == job["sha"], "La versión ha cambiado")
+    account(room, job, result)
     if result.get("error"):
         raise ValueError(safe(result["error"]))
     raw_text = safe(result["text"], max_len=MAX_SOURCE_BYTES + 12000)
     m = room.store.members[job["mid"]]
     if job["phase"]:
-        reply = extract_json_object(raw_text)
+        reply = {"text":raw_text} if job.get("advisor") else extract_json_object(raw_text)
         check(isinstance(reply, dict), "Se esperaba una entrega estructurada")
         raw_exp = (reply.get("text") or reply.get("explanation") or "Propuesta preparada para revisión.").strip()
         text = safe(raw_exp)
         reply["text"] = text
-        if job["phase"] == "execute":
+        if job.get("advisor"):
+            text = reply["text"] = consult.chat_text(room, None, safe(text, max_len=2400))
+        elif "ask" in reply:
+            ask = reply["ask"]
+            check(room.d["work"].get("auto") and isinstance(ask, dict)
+                  and not set(reply).intersection(("files", "edits", "content", "decision")), "Solicitud de apoyo no válida")
+            text = safe(f"@Dekaz, necesito apoyo en {ask['skill']}. {ask['reason']} {ask['question']}", max_len=1200)
+        elif job["phase"] == "execute":
             w = room.d["work"]
             if "edits" in reply and "content" not in reply:
-                base_src = source(room.root, job["sha"], w["path"])
+                origin = w["base"] if job.get("base_edits") or reply.get("base") == "original" else job["sha"]
+                base_src = source(room.root, origin, w["path"])
                 reply["content"] = apply_edits(base_src, reply["edits"])
             if "files" in reply:
                 files = reply.pop("files")
                 check(isinstance(files, dict) and set(files) == {w["path"]}, "La entrega debe limitarse al archivo autorizado")
                 reply["content"] = files[w["path"]]
             safe(reply["content"], max_len=MAX_SOURCE_BYTES + 4000)
+            if w.get("auto"):
+                from .evidence import validate_change
+                validate_change(w["path"], source(room.root, w["base"], w["path"]), reply["content"], w.get("report"))
+                reviewer = room.store.members[w["bindings"][room.current()["plan"]["verify"]]]["name"]
+                focus = (w.get("report") or {}).get("symbol") or w["path"]
+                text = handoff(room, reviewer, text, f"¿puedes revisar mi propuesta para {focus}?")
         else:
             check(
                 reply["sha"] == job["sha"] and reply["decision"] in ("approve", "reject"),
                 "Dictamen inválido",
             )
-            text = reply["decision"] + " · " + reply["sha"] + "\n" + text
+            if d["work"].get("auto"):
+                owner = room.store.members[d["work"]["bindings"][room.current()["plan"]["execute"][0]]]["name"]
+                text = (f"@{owner}, propongo aprobar este cambio." if reply["decision"] == "approve" else
+                        handoff(room, owner, text, "necesito una corrección. Revisa los criterios pendientes."))
+            else:
+                text = reply["decision"] + " · " + reply["sha"] + "\n" + text
         job.update(answer=reply, state="ready")
     else:
-        text = safe(raw_text)
+        text = consult.chat_text(room, job.get("consult"), safe(raw_text))
         d["job"] = None
     tokens = result.get("tokens")
-    if type(tokens) is int and tokens >= 0:
-        d["tokens"] += tokens
     rid = result.get("request")
     if rid is not None:
         check(isinstance(rid, str) and len(rid) < 256, "Identificador de petición inválido")
@@ -410,8 +499,6 @@ def receive(room, result):
     used_model = result.get("resolved_model") or job["model"]
     cost_usd = float(result.get("cost_usd") or 0.0)
     cached_tok = int(result.get("cached_tokens") or 0)
-    d["cost_usd"] = round(float(d.get("cost_usd") or 0.0) + cost_usd, 6)
-    room.store.record_spend(cost_usd=cost_usd, tokens=tokens or 0, cached_tokens=cached_tok, model=used_model)
     event_id = room.event(
         m["name"],
         text,
@@ -434,11 +521,14 @@ def receive(room, result):
         hop=job.get("hop", 0),
         consult_for=job["reply"] if turn else None,
         stage=("Consulta", "Revisión", "Propuesta")[turn["step"]] if turn else None,
+        specialist=bool(job.get("advisor")),
         task=room.d["work"]["id"] if room.d["work"] else None,
     )
+    job["event"] = event_id
     if turn and turn["step"] == 2:
         report = turn["report"]
         detail = (
+            "He localizado el punto que debe comprobar el equipo." if turn.get("execute") and d.get("draft") == turn else
             "Pulsa Preparar mejora para confirmar el borrador."
             if d.get("draft") == turn
             else "Solo lectura. El adaptador no admite editar este archivo."
@@ -454,15 +544,23 @@ def receive(room, result):
             editable=report["editable"],
             revision=job["sha"],
         )
+        try:
+            automation.draft_ready(room, turn)
+        except (ValueError, RuntimeError, OSError) as exc:
+            automation.announce(room, "Borrador conservado. " + (str(exc)[:300] if isinstance(exc, ValueError) else "Revisa el estado del proyecto."))
     elif not job["phase"] and not turn:
         _queue_agent_handoffs(room, job, text, event_id)
 
 
-def discard(room):
+def discard(room, *, retrying=False):
     d, job = room.d, room.d["job"]
     check(job and job["state"] in ("ready", "error"), "No hay una propuesta descartable")
     if job["phase"]:
         check(not job.get("candidate"), "Hay una rama preparada. Recupera la entrega antes de continuar.")
+        if not retrying:
+            d["work"]["auto"] = False
+            d["work"].pop("halt", None)
+            room.save()
         room.finish("Propuesta retirada o error técnico. Consultar " + job["run"], action="fail")
     d.update(job=None, queue=[])
     room.save()
@@ -575,7 +673,22 @@ class Supervisor:
         }
 
     def send(self, room, text, reply=None):
+        if not reply:
+            status_message = automation.progress(room, text)
+            if status_message is not None:
+                return status_message
+        check(not (room.d.get("job") or {}).get("candidate"),
+              "Recupera la entrega guardada antes de enviar otro mensaje. No se ha iniciado ninguna llamada.")
         message = room.human(text, reply)
+        if text.lower().strip(" .!¡") in {"para", "pausa", "detente", "parad", "detener", "pausar", "stop"}:
+            if not room.d["blocked"]:
+                self.stop(room)
+            return message
+        w = room.d.get("work")
+        if w and w.get("auto") and not w.get("presented"):
+            w["clarification"] = text[:1200]
+            room.event("Dekaz", "He guardado tu mensaje. Comprobaré el alcance antes de continuar.", coordination=True)
+            return message
         self.route(room, message, text, reply)
         return message
 
@@ -617,9 +730,13 @@ class Supervisor:
             if row:
                 turn = json.loads(row[0]).get("consult")
         elif not reply and not mentions and not d["work"] and consult.requested(text):
-            d["draft"] = None
+            d.update(draft=None, permission=None)
             try:
+                if d.get("managed_team"):
+                    from .teams import refresh_if_changed
+                    refresh_if_changed(room)
                 turn = consult.team(room, message)
+                turn["execute"] = consult.execute_requested(text) and room.store.get_prefs()["auto_work"]
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                 return delivery_error(room, str(exc) if isinstance(exc, ValueError) else "Revisa el estado local.")
         else:
@@ -631,7 +748,7 @@ class Supervisor:
                         d["members"],
                         key=lambda k: (1 if room.store.members[k]["profile"] == "review" else 0),
                     )
-                    for k in ordered[:4]:
+                    for k in ordered[:max(0, d["limits"]["calls"] - d["count"] - len(d["queue"]))]:
                         if k not in selected:
                             selected.append(k)
                 else:
@@ -684,8 +801,8 @@ class Supervisor:
                     consult=turn,
                 )
 
-    def begin(self, room, mid=None, operational=False, reply=None, consultation=None, responds_to=None, hop=0):
-        job = proposal(room, mid, operational, reply, consultation, responds_to=responds_to, hop=hop)
+    def begin(self, room, mid=None, operational=False, reply=None, consultation=None, responds_to=None, hop=0, advisor=None):
+        job = proposal(room, mid, operational, reply, consultation, responds_to=responds_to, hop=hop, advisor=advisor)
         file = spool(room, job["run"], "request")
         stream_path = spool(room, job["run"], "stream")
         try:
@@ -706,8 +823,8 @@ class Supervisor:
                 self.processes[room.id] = proc
                 job["pid"] = proc.pid
                 room.save()
-        except OSError:
-            job["state"] = "error"
+        except (OSError, ValueError, RuntimeError):
+            job.update(state="error", error_kind="auth", error="No se pudo iniciar el proveedor. Revisa la conexión.")
             room.save()
             raise
         return job["run"]
@@ -715,7 +832,7 @@ class Supervisor:
     def tick(self, room):
         d, job = room.d, room.d["job"]
         if not job or job["state"] != "calling":
-            return False
+            return automation.drive(self, room)
         if time.time() >= d["began"] + d["limits"]["seconds"]:
             self.stop(room)
             return True
@@ -726,11 +843,15 @@ class Supervisor:
         if not proc and not out.exists():
             return False
         self.processes.pop(room.id, None)
+        result = {}
+        complete_receipt = False
         try:
             check(out.stat().st_size < 600000, "Respuesta excesiva")
             result = json.loads(out.read_text(encoding="utf8").splitlines()[-1])
             if job["provider"] == "bridge":
                 check(result["run"] == job["run"] and result.get("request"), "Recibo de ejecución incorrecto")
+            complete_receipt = isinstance(result, dict) and (isinstance(result.get("text"), str)
+                                                             or isinstance(result.get("error"), str))
             receive(room, result)
         except Exception as e:
             job["state"] = "error"
@@ -738,6 +859,15 @@ class Supervisor:
             drop_round(room, job["reply"])
             agent = room.store.members[job["mid"]]["name"]
             detail = str(e)[:240] if type(e) is ValueError else "Revisa formato, modelo y conexión."
+            kind = result.get("error_kind") if isinstance(result, dict) else None
+            if not complete_receipt:
+                kind = "interrupted"
+                detail = "El recibo de la ejecución está incompleto. Revisa el resultado antes de repetir la llamada."
+            job.update(error=detail, error_kind=kind or ("format" if isinstance(e, (json.JSONDecodeError, KeyError)) else "unknown"))
+            if job.get("advisor"):
+                for item in d.get("specialists", []):
+                    if item["id"] == job["advisor"]:
+                        item["state"] = "blocked"
             delivery_error(
                 room,
                 f"{agent} no pudo responder mediante {job['provider']}. " + detail,
@@ -752,11 +882,16 @@ class Supervisor:
             spool(room, job["run"], "request").unlink(missing_ok=True)
             spool(room, job["run"], "stream").unlink(missing_ok=True)
         self.next(room)
+        if not d.get("pending"):
+            automation.drive(self, room)
         return True
 
     def stop(self, room):
         d, job, w = room.d, room.d["job"], room.d["work"]
+        check(not (job or {}).get("candidate"), "Recupera la entrega guardada antes de pausar")
         d.update(blocked=True, queue=[])
+        if w:
+            w["auto"] = False
         room.event("Sistema", "Deteniéndose · no se aceptan más acciones")
         proc = self.processes.get(room.id)
         if proc:

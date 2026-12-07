@@ -489,6 +489,46 @@ button, input, select, textarea { font-family: inherit; }
   background: var(--input-bg); color: var(--ink); font-weight: 600; font-size: 12.5px;
   cursor: pointer;
 }
+button:disabled { opacity: .58; cursor: default; }
+button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.work-status { line-height: 1.5; font-size: 13px; overflow-wrap: anywhere; min-width: 0; }
+.work-status .rich-card-head { flex-wrap: wrap; }
+.work-status .rich-card-title { display: block; }
+.work-note { margin: 6px 0; font-size: 12px; color: var(--muted); white-space: pre-wrap; }
+.work-status summary, .team-profile summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.work-status details, .team-profile { margin: 8px 0; }
+.work-status[data-tone="error"] { border-color: #e5a139; }
+.work-status[data-tone="approved"] { border-color: #10b981; }
+.work-status .diff-box { max-width: 100%; }
+.work-status .card-actions button { min-height: 34px; white-space: normal; }
+.work-inline { margin-bottom: 8px; }
+.team-tabs { display: flex; gap: 3px; border-radius: 12px; background: var(--input-bg); padding: 3px; }
+.team-tabs button {
+  border: 0; flex: 1; min-width: 0; padding: 7px 2px; cursor: pointer; font-size: 11.5px;
+  font-weight: 600; border-radius: 10px; background: transparent; color: var(--muted);
+}
+.team-tabs button[aria-pressed="true"] { color: var(--ink); background: var(--card-bg); box-shadow: var(--shadow-bubble); }
+.team-profile { padding: 5px 0; border-bottom: 1px solid var(--border); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.team-profile summary { color: var(--ink); }
+.team-profile .team-role { color: var(--muted); font-weight: 500; display: block; }
+.team-profile p { margin: 6px 0; }
+.team-profile .member-card { padding: 2px 0; display: inline-flex; max-width: 92%; vertical-align: middle; }
+.team-profile .avatar-circle { width: 32px; height: 32px; font-size: 15px; flex-shrink: 0; }
+.team-profile .member-name { overflow-wrap: anywhere; flex-wrap: wrap; }
+.team-profile .member-sub { white-space: normal; overflow-wrap: anywhere; }
+.team-now { color: var(--accent); font-weight: 700; font-size: 11.5px; }
+#drawerMembers { max-height: 36vh; overflow: auto; }
+#drawerWorkBox .card-actions button { width: 100%; }
+#drawerWorkBox .work-status { margin: 0; }
+#drawerWorkBox .work-status[data-tone="error"] { border-left: 3px solid #e5a139; padding-left: 9px; }
+#drawerNeeds { margin-top: 6px; overflow-wrap: anywhere; }
+#kitPhaseBadge { text-transform: none; letter-spacing: normal; white-space: normal; text-align: right; }
+#btnHideDrawer { display: none; }
+@media(max-width: 1080px) {
+  .info-drawer { position: absolute; inset: 0 0 0 auto; box-shadow: var(--shadow-modal); z-index: 15; }
+  #btnHideDrawer { display: inline-flex; }
+  .rich-card { max-width: 96%; margin-left: 0; }
+}
 
 /* Bottom Composer Bar (Exact style of Sofia screenshot!) */
 .composer-wrap {
@@ -691,12 +731,50 @@ button, input, select, textarea { font-family: inherit; }
 }
 .toast.show { display: block; animation: fadeUp 0.16s ease-out; }
 .toast.err { background: #be123c; }
+.input-pill, .input-pill textarea, .header-actions, .rich-card-title { min-width: 0; }
+.rich-card, .sys-pill { overflow-wrap: anywhere; }
+.rich-card-head, .modal-foot { flex-wrap: wrap; }
+.modal-foot button { white-space: normal; overflow-wrap: anywhere; }
+#btnChatList, #btnHideList { display: none; }
+@media(max-width: 1210px) {
+  #btnTeamDebate { display: none; }
+  .header-actions { gap: 4px; }
+  .chat-header { padding: 10px 12px; gap: 6px; }
+  #headerAvatars .avatar-circle:not(:first-child) { display: none; }
+}
+@media(max-width: 865px) {
+  .sidebar { position: absolute; inset: 0 auto 0 0; transform: translateX(-100%); visibility: hidden; width: min(320px, 100vw); }
+  .sidebar.show-list { transform: none; visibility: visible; box-shadow: var(--shadow-modal); }
+  #btnChatList, #btnHideList { display: inline-flex; }
+  #btnConsultCode { display: none; }
+  .feed { padding: 14px; }
+  .info-drawer { max-width: 100vw; min-width: 0; }
+  .grid-2, .template-grid { grid-template-columns: minmax(0, 1fr); }
+  .toast { left: 12px; right: 12px; }
+}
+@media(max-width: 580px) {
+  .header-left { gap: 2px; }
+  #headerAvatars, #btnToggleLogs, #btnAtHint, #btnHashHint, #btnEmoji { display: none; }
+  .composer-wrap { padding: 8px; }
+  .composer-row { gap: 6px; }
+  .feed { padding: 10px; }
+  .msg-row, .rich-card, .sys-pill { max-width: 100%; }
+  .rich-card { padding: 12px; margin: 4px 0; }
+  .rich-card .card-actions button, .modal-foot button { flex: 1 1 100%; }
+  .rich-card .card-actions button { min-height: 42px; }
+  .modal-backdrop { padding: 8px; }
+  .modal-body, .modal-head, .modal-foot { padding: 12px; }
+  .modal-card { max-height: 94vh; }
+  .header-actions .hdr-btn:not(.icon-only) { padding: 7px 5px; font-size: 11px; }
+  .bubble { padding: 9px 12px; }
+  .msg-avatar { width: 29px; height: 29px; font-size: 14px; }
+}
 </style>
 </head>
 <body>
 <div class="app-shell">
   <!-- LEFT SIDEBAR: Telegram / WhatsApp Chat List -->
-  <aside class="sidebar">
+  <aside class="sidebar" id="projectSidebar">
     <div class="sidebar-top">
       <div class="brand-row">
         <div class="brand-title">
@@ -706,6 +784,7 @@ button, input, select, textarea { font-family: inherit; }
         <div class="top-mini-actions">
           <button class="icon-pill" id="btnTheme" title="Cambiar tema visual (Pastel / Telegram / Oscuro)">✨ Tema</button>
           <button class="icon-pill" id="btnConnectionsTop" title="Configurar APIs y modelos gratuitos">🔑 APIs</button>
+          <button class="icon-pill" id="btnHideList" aria-label="Cerrar lista de proyectos" onclick="document.getElementById('projectSidebar').classList.remove('show-list')">✕</button>
         </div>
       </div>
       <div class="search-box">
@@ -725,6 +804,7 @@ button, input, select, textarea { font-family: inherit; }
   <main class="chat-stage chat-wallpaper" id="chatStage">
     <!-- Header -->
     <header class="chat-header" id="chatHeader" style="display:none">
+      <button class="hdr-btn icon-only" id="btnChatList" aria-label="Ver proyectos" onclick="document.getElementById('projectSidebar').classList.add('show-list')">☰</button>
       <div class="header-left" id="headerInfoToggle" title="Ver participantes y detalles del grupo">
         <div class="avatar-stack" id="headerAvatars"></div>
         <div class="header-titles">
@@ -800,26 +880,28 @@ button, input, select, textarea { font-family: inherit; }
   <aside class="info-drawer" id="infoDrawer">
     <div class="drawer-section">
       <div class="drawer-label">
-        <span>Equipo de Agentes</span>
+        <span>Equipo del proyecto</span>
         <button class="icon-pill" id="btnAddAgent">＋ Añadir</button>
+        <button class="icon-pill" id="btnHideDrawer" aria-label="Cerrar panel" onclick="document.getElementById('infoDrawer').classList.add('collapsed')">✕</button>
       </div>
+      <div class="team-tabs" id="teamTabs" role="group" aria-label="Participación en el proyecto"></div>
       <div id="drawerMembers"></div>
-      <small style="color:var(--muted);font-size:11.5px;display:block;margin-top:6px">
-        Haz clic en un agente para configurar su API (gratuita o propia), modelo, avatar e instrucciones.
-      </small>
+      <div id="drawerNeeds"></div>
+      <button class="btn-secondary" id="btnTeamAnalysis" style="width:100%;margin-top:8px">Analizar equipo</button>
+      <div class="work-note" id="teamAnalysisHelp"></div>
     </div>
 
     <div class="drawer-section">
       <div class="drawer-label">
-        <span>Mejora de Código (Kit)</span>
+        <span>Mejora de código</span>
         <span id="kitPhaseBadge" class="chip-api-tag">Libre</span>
       </div>
-      <div id="drawerWorkBox"></div>
+      <div id="drawerWorkBox" aria-live="polite"></div>
     </div>
 
     <div class="drawer-section">
       <div class="drawer-label">
-        <span>Conexión & Presupuesto</span>
+        <span>Consumo</span>
         <div style="display:flex;gap:5px">
           <button class="icon-pill" id="btnNewDebateDrawer" title="Reiniciar contador de intervenciones y tiempo de esta charla">🔄 Nuevo debate</button>
           <button class="icon-pill" id="btnOpenLimits">Ajustar</button>
@@ -834,21 +916,17 @@ button, input, select, textarea { font-family: inherit; }
 <div class="modal-backdrop" id="modalConnections">
   <div class="modal-card wide">
     <div class="modal-head">
-      <h2>🔑 Conexiones API y Modelo Gratuito por Defecto</h2>
+      <h2>Conexiones, automatización y consumo</h2>
       <button class="modal-close" data-close="modalConnections">✕</button>
     </div>
     <div class="modal-body">
       <div class="provider-card" style="background:var(--accent-soft);border-color:var(--accent)">
         <div class="provider-head">
-          <div class="provider-title">🧠 Enrutamiento Automático de Modelos (Smart Auto · Ahorro de Tokens)</div>
+          <div class="provider-title">Modelo y presupuesto</div>
           <button class="btn-primary" id="btnApplyOpenAIAll" title="Configura todos tus agentes existentes en OpenAI con selección automática de modelo">⚡ Activar OpenAI Auto en todos los agentes</button>
         </div>
         <p style="font-size:12.6px;margin:6px 0 10px;line-height:1.45">
-          Cuando un agente tiene el modelo en <strong><code>auto</code></strong>, elige automáticamente en cada mensaje según su rol y dificultad:
-          <strong><code>gpt-5-nano</code></strong> (charla rápida/coordinación · $0.05/1M),
-          <strong><code>gpt-5-mini</code></strong> (código y análisis · $0.25/1M),
-          <strong><code>o4-mini</code></strong> (auditoría QA y bugs complejos) o
-          <strong><code>gpt-5</code></strong> (entregas críticas), recortando historial innecesario y aprovechando caché de prompts (-90%).
+          El modelo <strong>auto</strong> se elige según la tarea y el proveedor de cada agente. Una conexión de pago puede generar costes.
         </p>
         <div class="grid-2" style="margin-bottom:10px">
           <div class="field" style="margin:0">
@@ -888,6 +966,10 @@ button, input, select, textarea { font-family: inherit; }
         </div>
       </div>
 
+      <div class="provider-card">
+        <label><input type="checkbox" id="prefAutoWork" checked> <strong>Coordinar automáticamente las mejoras que encargue</strong></label>
+        <p class="work-note">Al pedir «Mejorad este proyecto», el equipo podrá preparar el cambio en una rama y revisarlo. Tú decides cuándo integrarlo. Si desactivas esta opción, podrás iniciar el trabajo desde una propuesta.</p>
+      </div>
       <div id="connectionsList"></div>
     </div>
     <div class="modal-foot">
@@ -1003,10 +1085,16 @@ button, input, select, textarea { font-family: inherit; }
         <label>Nombre visible del grupo (opcional)</label>
         <input type="text" id="projName" placeholder="Se detectará automáticamente de la carpeta">
       </div>
+      <div class="field">
+        <label for="projObjective">¿Qué quieres conseguir? (opcional)</label>
+        <textarea id="projObjective" rows="2" maxlength="1000" placeholder="Por ejemplo, evitar pedidos duplicados cuando se corta la conexión"></textarea>
+        <small>El objetivo ayuda a identificar las especialidades que harán falta.</small>
+      </div>
       <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
         <input type="checkbox" id="projStarterTeam" checked>
-        <span>Añadir automáticamente un equipo inicial gratuito (Sofía ✨, Iria 👩‍💻 y Brais 🔍)</span>
+        <span>Configurar el equipo automáticamente según el proyecto</span>
       </label>
+      <p class="work-note">Dekaz revisará el repositorio y te explicará a quién asigna cada entrega. Solo trabajarán los agentes necesarios en cada turno.</p>
     </div>
     <div class="modal-foot">
       <button class="btn-secondary" data-close="modalProject">Cancelar</button>
@@ -1087,7 +1175,26 @@ button, input, select, textarea { font-family: inherit; }
   </div>
 </div>
 
-<div class="toast" id="toast"></div>
+<div class="modal-backdrop" id="modalDecision">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="decisionTitle">
+    <div class="modal-head">
+      <h2 id="decisionTitle"></h2>
+      <button class="modal-close" data-close="modalDecision" aria-label="Cerrar">✕</button>
+    </div>
+    <div class="modal-body work-status">
+      <div id="decisionDetail"></div>
+      <div class="field" id="decisionField">
+        <label for="decisionText" id="decisionLabel"></label>
+        <textarea id="decisionText" rows="3" maxlength="1000"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" data-close="modalDecision">Volver</button>
+      <button class="btn-primary" id="decisionConfirm"></button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast" role="status"></div>
 
 <script>
 const TOKEN = "__DOTCHAT_TOKEN__";
@@ -1108,6 +1215,9 @@ let S = {
   replyTo: null,
   showTechLogs: false,
   useDraftInModal: false,
+  teamView: "project",
+  decision: null,
+  workBusy: false,
   suggestItems: [],
   suggestIdx: 0,
 };
@@ -1213,13 +1323,9 @@ function providerShortBadge(prov, model, routeReason = "", costUsd = 0) {
 
 /* Render Sidebar Chat List */
 function renderSidebar() {
-  const openaiConn = S.connections.find(c => c.id === "openai");
   const anyReady = S.connections.some(c => !["free", "bridge", "ollama"].includes(c.id) && c.configured) || (S.connections.find(c => c.id === "free") || {}).configured;
   const topBtn = document.getElementById("btnConnectionsTop");
-  if (openaiConn && openaiConn.configured) {
-    topBtn.className = "icon-pill ok";
-    topBtn.textContent = "🟢 OpenAI Auto";
-  } else if (anyReady) {
+  if (anyReady) {
     topBtn.className = "icon-pill ok";
     topBtn.textContent = "🟢 APIs";
   } else {
@@ -1244,7 +1350,7 @@ function renderSidebar() {
       ? `✍️ ${esc(r.live.name)} ${esc(r.live.stage)}`
       : (r.last_author ? `<strong>${esc(r.last_author)}:</strong> ${esc(r.last_text)}` : esc(r.last_text));
     return `
-      <div class="chat-item${active}" onclick="switchRoom('${r.id}')">
+      <div class="chat-item${active}" data-id="${esc(r.id)}" onclick="switchRoom(this.dataset.id)">
         <div class="chat-avatar">
           <span>${r.avatars[0] ? esc(r.avatars[0].avatar) : esc(initials)}</span>
           <span class="dot-online" style="background:${r.blocked ? '#ef4444' : 'var(--online)'}"></span>
@@ -1304,29 +1410,34 @@ function renderRoom(scrollBottom = false) {
 
   const dot = document.getElementById("headerDot");
   const sub = document.getElementById("headerSubtitle");
+  const a = r.automation || {};
   if (r.blocked) {
     dot.className = "status-dot paused";
-    sub.textContent = "Grupo en pausa · pulsa Reanudar arriba";
+    sub.textContent = a.detail || "Grupo en pausa";
   } else if (r.live && r.live.active) {
     dot.className = "status-dot typing";
     const qTxt = r.live.queued && r.live.queued.length ? ` (después: @${r.live.queued.join(", @")})` : "";
     sub.textContent = `${r.live.name} está ${r.live.stage}${qTxt}`;
   } else {
     dot.className = "status-dot";
-    const names = r.members.map(m => m.name).join(", ");
-    sub.textContent = r.members.length ? `En línea · ${names}` : "Añade agentes al equipo";
+    sub.textContent = a.can_integrate ? "Pendiente de tu decisión" :
+      a.status === "permission" ? "Permiso pendiente" :
+      a.active ? (a.detail || "Coordinación automática") :
+      r.job_card?.state === "error" ? "Intervención incompleta" :
+      r.members.length ? `${r.members.length} en el equipo · Sin actividad` : "Configura el equipo del proyecto";
   }
 
   // Stop / Resume & Retry Buttons
   const btnStop = document.getElementById("btnStopResume");
-  if (r.blocked || (r.live && r.live.active)) {
+  if ((r.blocked && (a.can_resume !== false || a.confirm_stop)) ||
+      (!r.blocked && !a.can_integrate && (r.live?.active || a.active || r.job_card?.state === "error"))) {
     btnStop.style.display = "inline-flex";
-    btnStop.textContent = r.blocked ? "▶ Reanudar" : "⏹ Detener";
+    btnStop.textContent = r.blocked ? "▶ Reanudar" : "Ⅱ Pausar";
   } else {
     btnStop.style.display = "none";
   }
   const btnRetry = document.getElementById("btnRetryTop");
-  if (r.retry) {
+  if (r.retry && !r.job_card && !a.active && !r.blocked && !a.can_retry && !r.pending) {
     btnRetry.style.display = "inline-flex";
     btnRetry.textContent = `↻ Reintentar #${r.retry.message_id}`;
     btnRetry.onclick = () => doRetry(r.retry.message_id);
@@ -1341,7 +1452,7 @@ function renderRoom(scrollBottom = false) {
       <span>@equipo</span>
     </div>` +
     r.members.map(m => `
-      <div class="agent-chip" onclick="insertMention('${esc(m.name)}')" oncontextmenu="event.preventDefault();openEditAgent('${m.id}')" title="Clic para mencionar a @${esc(m.name)} · Clic derecho para cambiar su API">
+      <div class="agent-chip" data-name="${esc(m.name)}" data-id="${esc(m.id)}" onclick="insertMention(this.dataset.name)" oncontextmenu="event.preventDefault();openEditAgent(this.dataset.id)" title="Clic para mencionar a @${esc(m.name)} · Clic derecho para cambiar su API">
         <span class="chip-av" style="background:${esc(m.color)}">${esc(m.avatar)}</span>
         <span>@${esc(m.name)}</span>
         <span class="chip-api-tag">${esc(m.provider === 'free' ? 'Gratis' : m.provider)}</span>
@@ -1361,12 +1472,12 @@ function renderRoom(scrollBottom = false) {
         const checkLine = lines[1] || "";
         const diffBody = lines.slice(2).join("\n");
         itemsHtml.push(`
-          <div class="rich-card">
-            <div class="rich-card-head">
-              <div class="rich-card-title">🌿 Commit preparado en rama · <code>${esc(headLine)}</code></div>
-              <span class="badge-free">${esc(checkLine)}</span>
-            </div>
-            <div class="diff-box">${renderDiffHtml(diffBody)}</div>
+          <div class="rich-card work-status" id="ev-${Number(e.id)}">
+            <strong>Cambio guardado en la rama de trabajo</strong>
+            <div class="work-note">${esc(checkLine)}</div>
+            <details><summary>Ver cambios</summary><code>${esc(headLine)}</code>
+              <div class="diff-box">${renderDiffHtml(diffBody)}</div>
+            </details>
           </div>`);
         continue;
       }
@@ -1387,6 +1498,24 @@ function renderRoom(scrollBottom = false) {
         itemsHtml.push(`<div class="sys-pill-row"><div class="sys-pill notice">⚠️ ${esc(e.text)}${btnReset}</div></div>`);
         continue;
       }
+      if (["Pruebas", "Validación estática"].includes(e.author) && e.revision && Number.isInteger(e.exit_code)) {
+        itemsHtml.push(`<div class="sys-pill-row" id="ev-${Number(e.id)}">
+          <div class="sys-pill ${e.exit_code ? "notice" : ""}">${esc(e.author)} · ${esc(e.text)}
+            <code>${esc(e.revision.slice(0, 10))}</code>
+          </div></div>`);
+        continue;
+      }
+      if (e.author === "Dekaz" || e.coordination || e.specialist || e.consultation) {
+        itemsHtml.push(`<div class="msg-row theirs" id="ev-${Number(e.id)}">
+          <div class="msg-avatar" style="background:var(--accent)">${esc(e.avatar || "✦")}</div>
+          <div class="msg-col"><div class="bubble">
+            <div class="bubble-header"><span class="sender-name">${esc(e.author)}</span>
+              <span class="sender-badge">${e.specialist || e.consultation ? "Consulta" : "Coordinación"}</span>
+            </div><div class="bubble-text">${renderMarkdown(e.text)}</div>
+          </div><div class="bubble-foot">${fmtTime(e.at)}</div></div>
+        </div>`);
+        continue;
+      }
       if (S.showTechLogs || (e.author === "Sistema" && !e.text.startsWith("Se une @"))) {
         itemsHtml.push(`<div class="sys-pill-row"><div class="sys-pill">${esc(e.author)} · ${esc(e.text.split("\n")[0])}</div></div>`);
       }
@@ -1403,11 +1532,11 @@ function renderRoom(scrollBottom = false) {
 
     let headerHtml = "";
     if (!isMine) {
-      const stageTxt = e.stage ? ` · ${e.stage}` : (e.hop ? " · Relevo" : "");
+      const stageTxt = e.specialist ? " · Consulta" : e.stage ? ` · ${e.stage}` : "";
       headerHtml = `
         <div class="bubble-header">
-          <span class="sender-name" style="color:${esc(e.color || 'var(--accent)')}" onclick="openEditAgent('${e.member}')">${esc(e.author)}</span>
-          <span class="sender-badge">${esc((e.profile || "agente") + stageTxt)}</span>
+          <span class="sender-name" style="color:${esc(e.color || 'var(--accent)')}" data-id="${esc(e.member)}" onclick="openEditAgent(this.dataset.id)">${esc(e.author)}</span>
+          <span class="sender-badge">${esc((S.catalog_profiles[e.profile] || e.profile || "agente") + stageTxt)}</span>
           <span class="sender-model">${esc(providerShortBadge(e.provider || "", e.model || "", e.route_reason || "", e.cost_usd || 0))}</span>
         </div>`;
     }
@@ -1415,14 +1544,14 @@ function renderRoom(scrollBottom = false) {
     let checkHtml = "";
     if (isMine) {
       if (e.receipt === "failed") checkHtml = `<span class="checks failed">Error !</span>`;
-      else if (e.receipt === "read") checkHtml = `<span>Leído</span> <span class="checks read">✓✓</span>`;
+      else if (e.receipt === "read" && e.read_by?.length) checkHtml = `<span>Respondido</span> <span class="checks read">✓✓</span>`;
       else if (e.receipt === "typing") checkHtml = `<span>Escribiendo…</span> <span class="checks read">✓✓</span>`;
-      else checkHtml = `<span>Enviado</span> <span class="checks">✓</span>`;
+      else checkHtml = `<span>Guardado</span> <span class="checks">✓</span>`;
     }
 
     itemsHtml.push(`
       <div class="msg-row ${rowCls}" id="ev-${e.id}">
-        ${!isMine ? `<div class="msg-avatar" style="${avStyle}" onclick="openEditAgent('${e.member}')" title="Configurar a ${esc(e.author)}">${esc(e.avatar || "✨")}</div>` : ""}
+        ${!isMine ? `<div class="msg-avatar" style="${avStyle}" data-id="${esc(e.member)}" onclick="openEditAgent(this.dataset.id)" title="Configurar a ${esc(e.author)}">${esc(e.avatar || "✨")}</div>` : ""}
         <div class="msg-col">
           <div class="bubble">
             ${headerHtml}
@@ -1438,40 +1567,8 @@ function renderRoom(scrollBottom = false) {
       </div>`);
   }
 
-  // Inline Draft Proposal Action Card
-  if (r.draft && r.draft.report) {
-    const rep = r.draft.report;
-    itemsHtml.push(`
-      <div class="rich-card" style="border-color:var(--accent)">
-        <div class="rich-card-head">
-          <div class="rich-card-title">✨ Propuesta lista para llevar a código · <code>${esc(rep.path)}</code></div>
-          <span class="badge-free">Línea ${rep.line}</span>
-        </div>
-        <div style="font-size:13.5px;margin-bottom:6px"><strong>${esc(rep.title)}</strong></div>
-        <div class="card-actions">
-          <button class="btn-primary" onclick="openWorkModal(true)">🚀 Preparar mejora con este borrador</button>
-          <button class="btn-secondary" data-path="${esc(rep.path)}" onclick="openRepoFile(this.dataset.path)">🔍 Inspeccionar archivo</button>
-        </div>
-      </div>`);
-  }
-
-  // Inline Operational Delivery Approval Card (Diff / Review Verdict)
-  if (r.job_card) {
-    const jc = r.job_card;
-    itemsHtml.push(`
-      <div class="rich-card" style="border-color:#10b981">
-        <div class="rich-card-head">
-          <div class="rich-card-title">${esc(jc.avatar)} Entrega propuesta por ${esc(jc.agent)} · <code>${esc(jc.path)}</code></div>
-          <span class="badge-paid">${jc.phase === "execute" ? "Cambio de código" : "Dictamen: " + esc(jc.decision)}</span>
-        </div>
-        ${jc.text ? `<div style="font-size:13.5px;margin-bottom:8px">${renderMarkdown(jc.text)}</div>` : ""}
-        ${jc.diff ? `<div class="diff-box">${renderDiffHtml(jc.diff)}</div>` : ""}
-        <div class="card-actions">
-          ${jc.state === "ready" ? `<button class="btn-primary" onclick="workAction('apply')">✅ Confirmar y entregar al Kit</button>` : ""}
-          <button class="btn-secondary" onclick="workAction('discard')">❌ Descartar propuesta</button>
-        </div>
-      </div>`);
-  }
+  const card = workPanel(r, true);
+  if (card) itemsHtml.push(card);
 
   // Live Streaming / Typing Agent Bubble!
   itemsHtml.push(`<div id="liveStreamSlot"></div>`);
@@ -1493,7 +1590,7 @@ function renderLiveBubble(live) {
     slot.innerHTML = "";
     return;
   }
-  const bodyHtml = live.partial
+  const bodyHtml = live.partial && !S.room?.kit_status?.task
     ? `<div class="bubble-text">${renderMarkdown(live.partial)}</div>`
     : `<div class="typing-dots"><span></span><span></span><span></span></div>`;
   slot.innerHTML = `
@@ -1516,63 +1613,172 @@ function renderLiveBubble(live) {
   }
 }
 
-function renderDrawer(r) {
-  // Members list
-  const memBox = document.getElementById("drawerMembers");
-  memBox.innerHTML = r.members.map(m => {
-    const isFree = ["free", "ollama", "gemini", "groq"].includes(m.provider) || (m.model || "").includes(":free") || m.model === "openrouter/free";
-    return `
-      <div class="member-card" onclick="openEditAgent('${m.id}')">
-        <div class="avatar-circle" style="width:38px;height:38px;font-size:17px;background:${esc(m.color)}">${esc(m.avatar)}</div>
-        <div class="member-info">
-          <div class="member-name">
-            <span>@${esc(m.name)}</span>
-            <span class="api-pill ${isFree ? '' : 'paid'}">${esc(m.provider === 'free' ? 'Gratis' : m.provider)}</span>
-          </div>
-          <div class="member-sub">${esc(S.catalog_profiles[m.profile] || m.profile)} · ${esc(m.model)}</div>
-        </div>
-        <span style="color:var(--muted);font-size:14px">⚙️</span>
-      </div>`;
-  }).join("") || `<div style="font-size:13px;color:var(--muted)">Sin agentes aún. Pulsa + Añadir.</div>`;
+function actionButton(kind, label, primary = false) {
+  return `<button class="${primary ? 'btn-primary' : 'btn-secondary'}" data-work="${esc(kind)}" ${S.workBusy ? 'disabled' : ''}>${esc(label)}</button>`;
+}
 
-  // Governed Kit Work Section
-  const st = r.kit_status || {};
-  const t = st.task;
-  const badge = document.getElementById("kitPhaseBadge");
-  const wbox = document.getElementById("drawerWorkBox");
+// One decision model for the conversation and the drawer. Never infer approval
+// or permission to retry from a message, including text generated by an agent.
+function canWithdraw(r) {
+  const a = r?.automation;
+  return Boolean(a?.can_withdraw && a.sha && r.kit_status?.task?.id &&
+    !r.pending && !r.live?.active);
+}
+
+function workPanel(r, inline) {
+  const a = r.automation || {}, st = r.kit_status || {}, t = st.task;
+  const jc = r.job_card, draft = r.draft?.report, live = r.live?.active;
+  const path = a.path || r.work?.path || jc?.path || draft?.path;
+  const target = a.target || st.target;
+  const button = actionButton, actions = [];
+  let title = "", detail = "", extra = "", tone = "neutral";
   if (r.pending) {
-    badge.textContent = "Pendiente";
-    wbox.innerHTML = `<button class="btn-primary" style="width:100%" onclick="workAction('replay')">↻ Recuperar operación Git</button>`;
-  } else if (!t) {
-    badge.textContent = "Conversación libre";
-    wbox.innerHTML = `
-      <p style="font-size:12.5px;color:var(--muted);margin:0 0 10px;line-height:1.45">
-        Chatea libremente con tus agentes o inicia una mejora formal con control de ramas y revisión independiente.
-      </p>
-      <div style="display:flex;flex-direction:column;gap:7px">
-        ${r.draft ? `<button class="btn-primary" onclick="openWorkModal(true)">✨ Preparar mejora detectada</button>` : ""}
-        <button class="btn-primary" onclick="openWorkModal(false)">🚀 Nueva mejora de código</button>
-        <button class="btn-secondary" onclick="doConsult('inspect')">🔍 Inspeccionar repo con el equipo</button>
-      </div>`;
+    title = "Queda una operación de Git pendiente";
+    detail = "Recupérala antes de volver a pedir el cambio.";
+    actions.push(button("replay", "Recuperar operación", true));
+  } else if (st.error) {
+    title = "No se pudo comprobar el proyecto";
+    detail = st.error; tone = "error";
+    actions.push(button("refresh", "Actualizar estado", true));
+  } else if (r.blocked || st.paused) {
+    title = "Trabajo en pausa";
+    detail = a.detail || st.paused?.reason || "Conservamos el historial y la tarea.";
+    if (a.confirm_stop) actions.push(button("confirmStop", "Comprobar la parada externa", true));
+    else if (r.blocked && a.can_resume !== false) actions.push(button("resume", "Reanudar", true));
+    if (canWithdraw(r)) {
+      extra = '<div class="work-note">La cancelación conserva la rama y el historial de revisiones. Después puedes encargar otra mejora distinta.</div>';
+      actions.push(button("withdraw", "Cancelar mejora", a.can_resume === false));
+    }
+  } else if (a.status === "permission") {
+    title = "El equipo necesita tu permiso";
+    detail = a.detail || "Para trabajar en este archivo los agentes necesitan enviarlo al proveedor configurado. Puede generar gasto.";
+    if (a.path && a.sha) actions.push(button("authorize", "Autorizar este archivo y continuar", true));
+    actions.push(t ? button("stop", "Pausar") : button("cancel", "Cancelar borrador"));
+  } else if (a.can_integrate && a.sha && target) {
+    tone = "approved";
+    title = "Mejora revisada";
+    detail = a.detail || "Tú decides si quieres integrar este cambio.";
+    extra = `<div class="work-note">${a.reviewer ? `Revisión de ${esc(a.reviewer)} · ` : ''}<code>${esc(a.sha.slice(0, 10))}</code></div>` +
+      (a.tests ? `<div class="work-note">${esc(a.tests)}</div>` : "");
+    if (a.diff) actions.push(button("diff", "Ver cambios"));
+    actions.push(button("integrate", `Integrar en ${target}`, true), button("changes", "Pedir ajustes"));
+    if (r.work) actions.push(button("stop", "Pausar"));
+  } else if ((jc?.state === "error" || a.can_retry || a.status === "error") && !live) {
+    tone = "error";
+    title = jc?.agent ? `${jc.agent} no completó el turno` : "El turno no pudo completarse";
+    const notice = (r.events || []).slice().reverse().find(e => e.notice && jc?.run && e.run === jc.run);
+    detail = a.detail || jc?.error || notice?.text || "La respuesta no se puede entregar. Consulta el aviso de este turno.";
+    if (a.can_retry) actions.push(button("retry", "Reintentar este turno", true));
+    else if (a.can_start && !jc) actions.push(button("auto", "Continuar automáticamente", true));
+    if (jc?.candidate) actions.push(button("apply", "Recuperar entrega guardada", true));
+    if (jc && !jc.candidate) actions.push(button("discard", "Descartar intento"));
+    if (t && !jc?.candidate) actions.push(button("stop", "Pausar"));
+  } else if (jc?.state === "ready" && !a.active && !live) {
+    const review = jc.phase === "verify";
+    title = review ? `${jc.agent} ${jc.decision === "approve" ? "propone aprobar" : "pide correcciones"}` :
+      `Propuesta de ${jc.agent}`;
+    detail = jc.text || (review ? "Comprueba el dictamen antes de registrarlo." : "Comprueba el cambio antes de guardarlo en la rama de trabajo.");
+    if (jc.diff) actions.push(button("diff", "Ver cambios"));
+    if (review || jc.diff) actions.push(button("apply", review ? "Registrar revisión" : "Confirmar y entregar al Kit", true));
+    actions.push(button("discard", "Descartar propuesta"));
+  } else if (a.active || (live && t)) {
+    title = t?.title || "Coordinación en curso";
+    detail = a.detail || (live ? `${r.live.name} · ${r.live.stage}` : "El equipo coordina el siguiente turno.");
+    actions.push(button("stop", "Pausar"));
+  } else if (t) {
+    const labels = {define:"Confirmar criterios", execute:"Pedir cambio al agente", verify:"Pedir revisión independiente", close:"Comprobar integración existente"};
+    title = t.title;
+    detail = a.detail || (t.phase === "close" ? "Queda comprobar que la rama contiene la versión aprobada." : "");
+    const owner = (r.team || []).find(m => m.assigned && m.profile === t.owner);
+    extra = `<div class="work-note">${esc(owner?.name || t.owner)} · ${esc((t.head || "").slice(0, 10))}</div>`;
+    if (a.can_start) actions.push(button("auto", "Continuar automáticamente", true));
+    if (!a.active && !jc && !live && r.work && labels[t.phase])
+      actions.push(button("turn", labels[t.phase], !a.can_start));
+    if (r.work && !jc?.candidate) actions.push(button("stop", "Pausar"));
+    if (a.diff) actions.push(button("diff", "Ver cambios"));
+  } else if (draft) {
+    title = draft.title;
+    detail = draft.fact || a.detail || "Propuesta lista para revisar.";
+    if (draft.line) extra = `<div class="work-note">Línea ${esc(draft.line)}${draft.symbol ? " · " + esc(draft.symbol) : ""}</div>`;
+    if (a.can_start) actions.push(button("auto", "Empezar mejora", true));
+    actions.push(button("draft", "Ajustar propuesta", !a.can_start), button("file", "Ver archivo"));
   } else {
-    badge.textContent = `${t.id} · ${t.phase}`;
-    const labels = {
-      define: "✅ 1. Confirmar criterios de tarea",
-      execute: "💻 2. Pedir cambio en código al agente",
-      verify: "🔎 3. Pedir revisión independiente",
-      close: "🏁 4. Verificar integración en rama",
-    };
-    wbox.innerHTML = `
-      <div style="font-size:13px;font-weight:700;margin-bottom:4px">${esc(t.title)}</div>
-      <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px">
-        Responsable: <strong>${esc(t.owner)}</strong> · Commit <code>${esc((t.head || "").slice(0, 9))}</code>
-        ${r.work ? `<br>Archivo: <code>${esc(r.work.path)}</code>` : ""}
-      </div>
-      ${(!r.job_card && !(r.live && r.live.active))
-        ? `<button class="btn-primary" style="width:100%" onclick="workAction('turn')">${labels[t.phase] || "Avanzar turno"}</button>`
-        : `<div style="font-size:12px;color:var(--accent);font-weight:600">Resuelve o espera la propuesta en el chat.</div>`}
-    `;
+    if (inline) return "";
+    title = S.prefs.auto_work === false ? "Conversación manual" : "Pide una mejora en el chat";
+    detail = S.prefs.auto_work === false ? "Puedes revisar una idea antes de empezar." :
+      "Escribe «Mejorad este proyecto». El equipo preparará el cambio y tú decidirás si se integra.";
+    if (!live) actions.push(button("inspect", "Buscar una mejora", true), button("manual", "Definir manualmente"));
   }
+  return `<section class="work-status ${inline ? 'rich-card work-inline' : ''}" data-tone="${tone}">
+    <div class="rich-card-title">${esc(title)}</div>
+    ${path ? `<div class="work-note"><code>${esc(path)}</code></div>` : ""}
+    ${detail ? `<div class="work-note">${esc(detail)}</div>` : ""}
+    ${extra}
+    ${actions.length ? `<div class="card-actions">${actions.join("")}</div>` : ""}
+  </section>`;
+}
+
+function drawTeam(r) {
+  const memBox = document.getElementById("drawerMembers");
+  const roster = r.members || [], profiles = r.team || [];
+  const people = roster.map(m => {
+    const profile = profiles.find(p => p.name === m.name && p.profile === m.profile);
+    return {...m, ...profile, active: !!profile?.active || !!(r.live?.active && r.live.name === m.name)};
+  });
+  for (const p of profiles) {
+    if (!people.some(m => m.name === p.name && m.profile === p.profile)) people.push(p);
+  }
+  const groups = {project:people, task:people.filter(p => p.assigned), now:people.filter(p => p.active)};
+  if (r.live?.active && !groups.now.some(p => p.name === r.live.name)) {
+    const specialist = r.automation?.needs?.find(n => n.name === r.live.name);
+    groups.now.push({...r.live, active:true, profile:specialist?.skill || r.live.stage,
+      reason:specialist?.reason, deliverable:specialist?.deliverable});
+  }
+  const labels = {project:"Proyecto", task:"Tarea", now:"Ahora"};
+  document.getElementById("teamTabs").innerHTML = Object.keys(labels).map(key =>
+    `<button data-team-view="${key}" aria-pressed="${S.teamView === key}">${labels[key]} · ${groups[key].length}</button>`).join("");
+  const open = new Set(Array.from(memBox.querySelectorAll("details[open]"), el => el.dataset.name));
+  const line = (label, value) => value ? `<p><strong>${esc(label)}</strong> · ${esc(value)}</p>` : "";
+  memBox.innerHTML = groups[S.teamView].map(p => {
+    const editable = roster.find(m => m.name === p.name && m.profile === p.profile);
+    const color = /^#[a-f0-9]{6}$/i.test(p.color || "") ? p.color : "var(--accent)";
+    return `<details class="team-profile" data-name="${esc(p.name)}" ${open.has(p.name) ? 'open' : ''}>
+      <summary><span class="member-card">
+        <span class="avatar-circle" style="background:${color}">${esc(p.avatar || "✦")}</span>
+        <span class="member-info"><span class="member-name">@${esc(p.name)}
+          ${p.active ? '<span class="team-now">En turno</span>' : ""}
+        </span><span class="member-sub team-role">${esc(S.catalog_profiles[p.profile] || p.profile)}</span></span>
+      </span></summary>
+      ${line("Motivo", p.reason)}${line("Responsabilidad", p.responsibility)}${line("Entrega", p.deliverable)}
+      ${line("Cuándo interviene", p.activation)}${line("Conexión", [p.provider, p.model].filter(Boolean).join(" · "))}
+      ${editable ? `<button class="icon-pill" data-id="${esc(editable.id)}" onclick="openEditAgent(this.dataset.id)">Configurar agente</button>` : ""}
+    </details>`;
+  }).join("") || `<p class="work-note">${({project:"Analiza el proyecto para configurar el equipo.", task:"Sin asignaciones en esta tarea.", now:"Nadie está trabajando ahora."})[S.teamView]}</p>`;
+  const needs = r.automation?.needs || [];
+  const states = {pending:"Pendiente", active:"En curso", prepared:"Preparada", running:"En curso",
+    blocked:"Bloqueada", done:"Finalizada", ready:"Lista", complete:"Finalizada", completed:"Finalizada",
+    requested:"Solicitada", queued:"En cola", answered:"Resuelta", error:"Error"};
+  document.getElementById("drawerNeeds").innerHTML = needs.length ? "<strong>Consultas especializadas</strong>" +
+    needs.map(n => `<details class="team-profile"><summary>${esc(n.name || n.skill)} · ${esc(states[n.status] || n.status)}</summary>
+      ${line("Especialidad", n.skill)}${line("Motivo", n.reason)}${line("Entrega", n.deliverable)}</details>`).join("") : "";
+  const lock = !!(r.kit_status?.task || r.live?.active || r.pending || r.blocked || r.automation?.active || r.automation?.status === "permission");
+  document.getElementById("btnTeamAnalysis").disabled = lock || S.workBusy;
+  document.getElementById("teamAnalysisHelp").textContent = lock ? "Podrás revisar la composición entre tareas." : "Despliega cada agente para ver su función.";
+}
+
+function renderDrawer(r) {
+  drawTeam(r);
+  const t = r.kit_status?.task;
+  const a = r.automation || {};
+  const phases = {define:"Preparación", execute:"Desarrollo", verify:"Revisión", close:"Integración"};
+  document.getElementById("kitPhaseBadge").textContent = r.pending ? "Recuperación" :
+    r.blocked ? "En pausa" : a.status === "permission" ? "Permiso" :
+    a.can_integrate ? "Tu decisión" : r.job_card?.state === "error" ? "Incompleta" :
+    phases[t?.phase] || (a.active ? "En curso" : "Disponible");
+  document.getElementById("drawerWorkBox").innerHTML = workPanel(r, false);
+  document.getElementById("btnOpenLimits").disabled = !!(r.work || r.job_card || r.live?.active);
+  document.getElementById("btnOpenLimits").title = r.work ? "Puedes ajustar los límites entre tareas" : "Configura la ronda";
+  document.getElementById("btnNewDebateDrawer").disabled = !!(r.pending || r.job_card || r.blocked || r.live?.active || r.kit_status?.running?.length);
 
   // Usage & Monthly Budget ($100 tracker)
   const u = r.usage, lim = r.limits, b = S.budget || { budget_usd: 100, spent_usd: 0, percent: 0, cached_tokens: 0 };
@@ -1587,14 +1793,17 @@ function renderDrawer(r) {
         <div style="height:100%;width:${Math.max(1, b.percent || 0)}%;background:${barColor};border-radius:999px"></div>
       </div>
       <div style="font-size:11px;display:flex;justify-content:space-between">
-        <span>Disponible: <strong>$${Number(b.remaining_usd ?? 100).toFixed(2)}</strong></span>
-        <span>Caché ahorrada: <strong>${b.cached_tokens || 0} tok</strong></span>
+        <span>Margen estimado · <strong>$${Number(b.remaining_usd ?? 100).toFixed(2)}</strong></span>
+        <span>En caché · <strong>${Number(b.cached_tokens || 0)} tok</strong></span>
       </div>
     </div>
-    <div>Intervenciones en ronda: <strong>${u.count} / ${lim.calls}</strong></div>
-    ${u.count >= lim.calls ? '<div>El límite de la ronda se alcanzó. Pulsa Nuevo debate para seguir conversando.</div>' : ''}
-    <div>Tokens en esta sala: <strong>${u.tokens || 0}</strong>${u.cost_usd ? ` · <strong>$${Number(u.cost_usd).toFixed(4)}</strong>` : ""}</div>
-    <div>Salida reservada: <strong>${u.reserved} / ${lim.total}</strong></div>
+    <div>Intervenciones en ronda · <strong>${Number(u.count)} / ${Number(lim.calls)}</strong></div>
+    ${u.count >= lim.calls ? '<div>Límite de ronda alcanzado. Pulsa Nuevo debate al terminar el turno pendiente.</div>' : ''}
+    <div>Tokens de la ronda · <strong>${Number(u.tokens || 0)}</strong></div>
+    <div>Coste de la sala · <strong>$${Number(u.cost_usd || 0).toFixed(4)}</strong></div>
+    <div>Salida por llamada · <strong>${Number(lim.output)} tokens</strong></div>
+    <div>Salida reservada · <strong>${Number(u.reserved)} / ${Number(lim.total)}</strong></div>
+    ${t ? `<div>Intentos del turno · <strong>${Number(t.attempts)} / ${Number(r.kit_status.limits?.max_attempts)}</strong></div>` : ""}
     <div style="margin-top:6px;font-size:11px;word-break:break-all">Repo: <code>${esc(r.root)}</code></div>
   `;
 }
@@ -1624,7 +1833,12 @@ function connectSSE() {
     const rSum = S.rooms.find(x => x.id === pkt.room_id);
     if (rSum) { rSum.live = pkt.live; renderSidebar(); }
     if (S.room && S.room.id === pkt.room_id) {
+      const old = S.room.live;
       S.room.live = pkt.live;
+      if (old?.active !== pkt.live?.active || old?.name !== pkt.live?.name) {
+        renderRoom(false);
+        return;
+      }
       const dot = document.getElementById("headerDot");
       const sub = document.getElementById("headerSubtitle");
       if (pkt.live && pkt.live.active) {
@@ -1636,7 +1850,9 @@ function connectSSE() {
   });
   es.addEventListener("room_update", async ev => {
     const pkt = JSON.parse(ev.data);
-    await loadBootstrap(S.room ? S.room.id : pkt.room_id, true);
+    const feed = document.getElementById("feedContainer");
+    const readingLatest = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140;
+    await loadBootstrap(S.room ? S.room.id : pkt.room_id, readingLatest);
   });
   es.onerror = () => {
     es.close();
@@ -1646,6 +1862,8 @@ function connectSSE() {
 
 /* User Actions */
 async function switchRoom(id) {
+  document.getElementById("projectSidebar").classList.remove("show-list");
+  S.teamView = "project";
   S.replyTo = null;
   updateReplyBanner();
   await loadBootstrap(id, true);
@@ -1718,14 +1936,124 @@ async function doRetry(messageId) {
   } catch (e) { toast(e.message, true); }
 }
 
-async function workAction(kind) {
-  if (!S.room) return;
+async function workAction(kind, payload = {}) {
+  if (!S.room || S.workBusy) return false;
+  const id = S.room.id;
+  S.workBusy = true;
+  document.querySelectorAll("[data-work],#decisionConfirm,#btnStopResume,#btnTeamAnalysis").forEach(el => el.disabled = true);
   try {
-    const res = await api(`/api/work/${kind}`, { room_id: S.room.id });
+    const endpoint = ["stop","resume"].includes(kind) ? "/api/stop" : `/api/work/${kind}`;
+    const body = endpoint === "/api/stop" ? {room_id:id, ...payload} : {room_id:id, ...payload, expected_task:S.room.kit_status?.task?.id || null,
+      expected_run:S.room.job_card?.run || null, expected_op:S.room.automation?.receipt || null,
+      expected_message:S.room.automation?.request_id || null, expected_state:S.room.kit_status?.state_commit || null};
+    if (endpoint === "/api/stop") body.action = kind;
+    const res = await api(endpoint, body);
+    if (S.room?.id !== id) return false;
     S.room = res.room; S.rooms = res.rooms;
-    renderSidebar(); renderRoom(true);
-    toast("Operación completada");
-  } catch (e) { toast(e.message, true); }
+    if (res.budget) S.budget = res.budget;
+    if (res.roster) S.roster = res.roster;
+    renderSidebar();
+    if (kind === "team") S.teamView = "project";
+    return true;
+  } catch (e) {
+    toast(e.message, true);
+    // A lost response may have committed the operation. Read the state once;
+    // neither a retry nor another provider call is safe to infer here.
+    if (S.room?.id === id) await loadBootstrap(id, false).catch(() => {});
+    return false;
+  } finally {
+    S.workBusy = false;
+    document.getElementById("btnStopResume").disabled = false;
+    document.getElementById("decisionConfirm").disabled = false;
+    renderRoom(S.room?.id === id);
+  }
+}
+
+function openDecision(kind) {
+  if (!S.room || S.workBusy) return;
+  if (kind === "withdraw" && !canWithdraw(S.room)) return;
+  const a = S.room.automation || {};
+  const target = a.target || S.room.kit_status?.target;
+  const options = {
+    team: ["Analizar equipo", "Objetivo del proyecto (opcional)", "Revisar y configurar equipo"],
+    changes: ["Pedir ajustes", "¿Qué debe corregir el equipo?", "Enviar al equipo"],
+    integrate: ["Confirmar integración", "", `Integrar en ${target}`],
+    withdraw: ["Cancelar mejora", "Motivo de la cancelación", "Cancelar y archivar"],
+    confirmStop: ["Comprobar la parada externa", "", "He comprobado la parada. Reanudar"],
+  };
+  const [title, label, action] = options[kind];
+  const notes = {
+    team: "Dekaz revisará el proyecto, reutilizará perfiles y justificará las asignaciones. Puedes dejar el objetivo vacío para conservar el actual.",
+    changes: "El equipo deberá revisar los cambios posteriores antes de integrarlos.",
+    integrate: `Se incorporará esta versión revisada a la rama ${target}. La publicación en GitHub es independiente.`,
+    withdraw: (a.confirm_stop ? "Comprueba en el proveedor que la ejecución terminó antes de confirmar. " : "") +
+      "Al confirmar, declaras que la ejecución se ha detenido. La tarea quedará archivada sin integrar. Se conservan la rama, el historial y los dictámenes. Después puedes encargar otra mejora distinta.",
+    confirmStop: "La ejecución local se detuvo, pero falta confirmar la parada externa. Comprueba el estado en el proveedor antes de reanudar para evitar otra llamada.",
+  };
+  S.decision = {kind, room:S.room.id, task:S.room.kit_status?.task?.id, sha:a.sha};
+  document.getElementById("decisionTitle").textContent = title;
+  document.getElementById("decisionLabel").textContent = label;
+  document.getElementById("decisionConfirm").textContent = action;
+  document.getElementById("decisionField").hidden = !label;
+  document.getElementById("decisionText").value = "";
+  const integration = ["integrate","changes","withdraw"].includes(kind);
+  document.getElementById("decisionDetail").innerHTML =
+    `<strong>${esc(S.room.name)}</strong><p>${esc(notes[kind])}</p>` +
+    (integration ? `<div class="work-note">${esc(S.room.kit_status?.task?.title)} · <code>${esc(a.sha)}</code></div>
+      ${a.tests ? `<p>${esc(a.tests)}</p>` : ""}
+      ${a.diff ? `<div class="diff-box">${renderDiffHtml(a.diff)}</div>` : ""}` : "");
+  openModal("modalDecision");
+  if (label) document.getElementById("decisionText").focus();
+}
+
+async function confirmDecision() {
+  const d = S.decision;
+  if (!d || S.workBusy) return;
+  if (d.room !== S.room?.id || d.task !== S.room?.kit_status?.task?.id ||
+      (d.kind === "withdraw" && (!canWithdraw(S.room) || d.sha !== S.room.automation?.sha)) ||
+      (["integrate", "changes"].includes(d.kind) &&
+      (d.sha !== S.room.automation?.sha || !S.room.automation?.can_integrate))) {
+    closeModal("modalDecision");
+    return toast("La sala o la versión ha cambiado. Revisa de nuevo el resultado.", true);
+  }
+  const text = document.getElementById("decisionText").value.trim();
+  if (d.kind === "changes" && !text) return toast("Indica el ajuste que quieres pedir.", true);
+  if (d.kind === "withdraw" && !text) return toast("Indica el motivo de la cancelación.", true);
+  const payload = d.kind === "team" ? {objective:text} :
+    d.kind === "withdraw" ? {sha:d.sha,reason:text,stopped:true} :
+    d.kind === "changes" ? {sha:d.sha,reason:text} :
+    d.kind === "confirmStop" ? {confirmed:true} : {sha:d.sha};
+  const ok = await workAction(d.kind === "confirmStop" ? "resume" : d.kind, payload);
+  if (ok && S.decision === d) closeModal("modalDecision");
+}
+
+function runWorkButton(kind) {
+  const r = S.room;
+  if (!r || S.workBusy) return;
+  const a = r.automation || {};
+  switch (kind) {
+    case "auto": return workAction("auto");
+    case "authorize": case "cancel":
+      if (a.status !== "permission" || !a.path || !a.sha) return;
+      return workAction(kind === "authorize" ? "auto" : "cancel", {
+        sha:a.sha, path:a.path, ...(kind === "authorize" ? {authorize:true} : {})});
+    case "turn": case "retry": case "apply": case "discard": case "replay": case "stop":
+      return workAction(kind);
+    case "resume":
+      if (a.confirm_stop) return openDecision("confirmStop");
+      if (r.blocked && a.can_resume !== false) return workAction("resume");
+      return;
+    case "integrate": case "changes": case "withdraw": case "confirmStop": case "team": return openDecision(kind);
+    case "draft": return openWorkModal(true);
+    case "manual": return openWorkModal(false);
+    case "inspect": return doConsult("inspect");
+    case "refresh": return loadBootstrap(r.id, false).catch(e => toast(e.message, true));
+    case "file": return openRepoFile(r.draft.report.path);
+    case "diff":
+      document.getElementById("viewerTitle").textContent = `Cambios · ${(a.sha || r.job_card?.sha || "").slice(0, 10)}`;
+      document.getElementById("viewerContent").innerHTML = renderDiffHtml(r.job_card?.diff || a.diff || "");
+      return openModal("modalViewer");
+  }
 }
 
 async function resetDebateNow() {
@@ -1764,6 +2092,7 @@ async function openConnectionsModal() {
     document.getElementById("prefMonthlyBudget").value = S.prefs.monthly_budget_usd ?? 100;
     document.getElementById("prefFreePrimary").value = S.prefs.free_primary || "openrouter";
     document.getElementById("prefMaxHops").value = String(S.prefs.max_hops ?? 3);
+    document.getElementById("prefAutoWork").checked = S.prefs.auto_work !== false;
     renderConnectionsList();
   } catch (e) { toast(e.message, true); }
 }
@@ -1848,10 +2177,10 @@ async function pingProviderCard(pid, defModel) {
 }
 
 /* Agent Creation / Per-Agent API Configuration Modal */
-function populateAgentSelectors(selectedProfile = "backend", selectedProvider = "free") {
+function populateAgentSelectors(selectedProfile = "invitado", selectedProvider = "free") {
   const profSel = document.getElementById("agProfile");
-  const avail = S.room && S.room.kit_status && S.room.kit_status.available ? S.room.kit_status.available : ["backend", "frontend", "review"];
-  const allRoles = Array.from(new Set([...avail, ...Object.keys(S.catalog_profiles), "invitado"]));
+  const avail = S.room?.kit_status?.available || [];
+  const allRoles = Array.from(new Set([...avail, ...Object.keys(S.catalog_profiles), selectedProfile, "invitado"]));
   profSel.innerHTML = allRoles.map(r =>
     `<option value="${esc(r)}" ${r === selectedProfile ? "selected" : ""}>${esc(S.catalog_profiles[r] || r)} (${esc(r)})</option>`
   ).join("");
@@ -1897,12 +2226,13 @@ function openNewAgent() {
   const modInp = document.getElementById("agModel");
   modInp.value = "auto";
   modInp.dataset.autoSet = "1";
-  populateAgentSelectors("backend", S.preferred_provider || "free");
+  const vacant = S.room?.kit_status?.available?.find(role => !S.room.members.some(m => m.profile === role));
+  populateAgentSelectors(vacant || "invitado", S.preferred_provider || "free");
 
   // Render 1-click templates
   const grid = document.getElementById("agentTemplatesGrid");
   grid.innerHTML = S.templates.map(t => `
-    <div class="tpl-card" onclick="quickAddTemplate('${esc(t.key)}')">
+    <div class="tpl-card" data-key="${esc(t.key)}" onclick="quickAddTemplate(this.dataset.key)">
       <div class="avatar-circle" style="width:36px;height:36px;font-size:17px;background:${esc(t.color)}">${esc(t.avatar)}</div>
       <div>
         <div style="font-weight:800;font-size:13.5px">@${esc(t.name)} · <span style="color:var(--accent)">${esc(t.profile)}</span></div>
@@ -1931,8 +2261,7 @@ async function quickAddTemplate(tplKey) {
   let name = t.name, n = 2;
   const taken = new Set(S.room.members.map(m => m.name.toLowerCase()));
   while (taken.has(name.toLowerCase())) { name = `${t.name}${n++}`; }
-  const avail = S.room.kit_status && S.room.kit_status.available ? S.room.kit_status.available : [];
-  const profile = avail.includes(t.profile) || t.profile === "review" ? t.profile : (avail[0] || t.profile);
+  const profile = t.profile;
   try {
     const data = await api("/api/agents/save", {
       room_id: S.room.id,
@@ -1948,12 +2277,12 @@ async function quickAddTemplate(tplKey) {
     S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
     closeModal("modalAgent");
     renderSidebar(); renderRoom(true);
-    toast(`@${name} se ha unido con modelo gratuito por defecto`);
+    toast(`@${name} se ha unido al grupo con el perfil ${profile}`);
   } catch (e) { toast(e.message, true); }
 }
 
 function openEditAgent(mid) {
-  const m = S.roster.find(x => x.id === mid) || (S.room && S.room.members.find(x => x.id === mid));
+  const m = S.room ? S.room.members.find(x => x.id === mid) : S.roster.find(x => x.id === mid);
   if (!m) return;
   document.getElementById("agentModalTitle").textContent = `${m.avatar || "✨"} Perfil y API de @${m.name}`;
   document.getElementById("agentTemplatesSection").style.display = "none";
@@ -1978,6 +2307,8 @@ function openEditAgent(mid) {
 function openProjectModal() {
   document.getElementById("projPath").value = "";
   document.getElementById("projName").value = "";
+  document.getElementById("projObjective").value = "";
+  document.getElementById("projStarterTeam").checked = true;
   openModal("modalProject");
 }
 
@@ -1991,8 +2322,8 @@ async function openWorkModal(useDraft = false) {
   document.getElementById("wkCriteria").value = draft ? (draft.criteria || []).join("\n") : "";
   document.getElementById("wkFilesList").innerHTML = S.room.files.map(f => `<option value="${esc(f.path)}"></option>`).join("");
 
-  const pNeeds = S.room.project_needs || ["backend"];
-  const activeNeeds = new Set(S.room.task_needs || [pNeeds[0]]);
+  const pNeeds = S.room.project_needs || [];
+  const activeNeeds = new Set(S.room.task_needs || []);
   document.getElementById("wkNeedsBox").innerHTML = pNeeds.map(n => `
     <label style="display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;background:var(--input-bg);font-size:12.5px;cursor:pointer">
       <input type="checkbox" class="wk-need-cb" value="${esc(n)}" ${activeNeeds.has(n) ? "checked" : ""} onchange="refreshWorkBindings()">
@@ -2101,6 +2432,9 @@ function closeMenus() {
 
 /* Wire DOM Events */
 document.addEventListener("DOMContentLoaded", async () => {
+  const compact = window.matchMedia("(max-width: 1080px)");
+  if (compact.matches) document.getElementById("infoDrawer").classList.add("collapsed");
+  compact.addEventListener("change", e => document.getElementById("infoDrawer").classList.toggle("collapsed", e.matches));
   // Emoji Grid
   document.getElementById("emojiGrid").innerHTML = EMOJIS.map(em =>
     `<button class="emoji-btn" onclick="const i=document.getElementById('msgInput');i.value+='${em}';i.focus();closeMenus()">${em}</button>`
@@ -2135,14 +2469,21 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("btnTeamDebate").onclick = () => doConsult("team");
   document.getElementById("btnConsultCode").onclick = () => doConsult("inspect");
-  document.getElementById("btnStopResume").onclick = async () => {
-    if (!S.room) return;
-    try {
-      const res = await api("/api/stop", { room_id: S.room.id });
-      S.room = res.room; S.rooms = res.rooms;
-      renderSidebar(); renderRoom(true);
-    } catch (e) { toast(e.message, true); }
+  document.getElementById("btnStopResume").onclick = () => runWorkButton(S.room?.blocked ? "resume" : "stop");
+  document.getElementById("decisionConfirm").onclick = confirmDecision;
+  document.getElementById("btnTeamAnalysis").onclick = () => runWorkButton("team");
+  document.getElementById("teamTabs").onclick = e => {
+    const btn = e.target.closest("button[data-team-view]");
+    if (!btn || !S.room) return;
+    S.teamView = btn.dataset.teamView;
+    drawTeam(S.room);
   };
+  for (const id of ["feedInner", "drawerWorkBox"]) {
+    document.getElementById(id).addEventListener("click", e => {
+      const btn = e.target.closest("button[data-work]");
+      if (btn && !btn.disabled) runWorkButton(btn.dataset.work);
+    });
+  }
 
   document.getElementById("btnAddAgent").onclick = openNewAgent;
   document.getElementById("agProvider").onchange = onAgentProviderChange;
@@ -2164,7 +2505,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       const monthly_budget_usd = parseFloat(document.getElementById("prefMonthlyBudget").value || "100");
       const free_primary = document.getElementById("prefFreePrimary").value;
       const max_hops = parseInt(document.getElementById("prefMaxHops").value, 10);
-      const data = await api("/api/prefs", { default_provider, monthly_budget_usd, free_primary, max_hops, auto_handoff: max_hops > 0 });
+      const auto_work = document.getElementById("prefAutoWork").checked;
+      const data = await api("/api/prefs", { default_provider, monthly_budget_usd, free_primary, max_hops, auto_handoff: max_hops > 0, auto_work });
       S.prefs = data.prefs;
       S.preferred_provider = data.preferred_provider;
       if (data.budget) S.budget = data.budget;
@@ -2243,20 +2585,28 @@ document.addEventListener("DOMContentLoaded", async () => {
     } catch (e) { toast(e.message, true); }
   };
 
-  document.getElementById("btnConfirmProject").onclick = async () => {
+  document.getElementById("btnConfirmProject").onclick = async e => {
     const path = document.getElementById("projPath").value.trim();
     if (!path) { toast("Selecciona la carpeta del proyecto", true); return; }
+    const btn = e.currentTarget;
+    if (btn.disabled) return;
+    btn.disabled = true; btn.textContent = "Inspeccionando el proyecto…";
     try {
       const data = await api("/api/projects/link", {
         path,
         project_name: document.getElementById("projName").value.trim(),
+        objective: document.getElementById("projObjective").value.trim(),
         starter_team: document.getElementById("projStarterTeam").checked,
       });
       S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
+      S.teamView = "project";
+      document.getElementById("projectSidebar").classList.remove("show-list");
+      if (!compact.matches) document.getElementById("infoDrawer").classList.remove("collapsed");
       closeModal("modalProject");
       renderSidebar(); renderRoom(true);
       toast("Proyecto vinculado correctamente");
     } catch (e) { toast(e.message, true); }
+    finally { btn.disabled = false; btn.textContent = "Vincular y abrir chat"; }
   };
 
   document.getElementById("btnStartWork").onclick = async () => {

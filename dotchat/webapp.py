@@ -19,7 +19,8 @@ from dotkit.selection import CATALOG
 from .gitops import list_tracked_files, source, git
 from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
-from .store import AGENT_TEMPLATES, StoreDB, check
+from .store import AGENT_TEMPLATES, StoreDB, check, safe
+from . import automation, teams
 
 
 def _find_app_browser():
@@ -209,7 +210,7 @@ class ChatBackend:
                     item["receipt"] = "read" if later_agent else "sent"
             enriched_events.append(item)
 
-        kit_status, conf = None, None
+        kit_status, conf, state_full = None, None, None
         try:
             kit_status, state_full = room.state()
             conf = state_full.get("config")
@@ -246,6 +247,7 @@ class ChatBackend:
             job_card = {
                 "run": job["run"],
                 "state": job["state"],
+                "candidate": bool(job.get("candidate")),
                 "phase": job["phase"],
                 "sha": job.get("sha", ""),
                 "agent": m_owner.get("name", "Agente"),
@@ -289,7 +291,10 @@ class ChatBackend:
         except Exception:
             tracked_files = []
 
+        info, team = automation.presentation(room, kit_status, state_full)
         return {
+            "automation": info,
+            "team": team,
             "id": room.id,
             "name": d["name"],
             "root": room.root,
@@ -326,16 +331,23 @@ class ChatBackend:
             elif self.active_room_id not in self.db.rooms:
                 self.active_room_id = next(iter(self.db.rooms), None)
             active = self.db.rooms.get(self.active_room_id) if self.active_room_id else None
+            attached = {mid for r in self.db.rooms.values() for mid in r.d["members"]}
+            provisional = {item["mid"] for r in self.db.rooms.values() for item in r.d.get("specialists", [])} - attached
+            data = self.serialize_room(active) if active else None
+            names = {k: v["name"] for k, v in CATALOG.items()}
+            if data:
+                names.update({p["profile"]: p["profile"].replace("-", " ").capitalize()
+                              for p in data["team"] if p["profile"] not in names})
             return {
                 "prefs": self.db.get_prefs(),
                 "budget": self.db.get_budget_summary(),
                 "preferred_provider": self.db.preferred_agent_provider(),
                 "connections": self.db.list_connections(check_ollama=False),
                 "templates": AGENT_TEMPLATES,
-                "roster": list(self.db.members.values()),
-                "catalog_profiles": {k: v["name"] for k, v in CATALOG.items()},
+                "roster": [m for mid, m in self.db.members.items() if mid not in provisional],
+                "catalog_profiles": names,
                 "rooms": [self.room_summary(r) for r in self.db.rooms.values()],
-                "active_room": self.serialize_room(active) if active else None,
+                "active_room": data,
             }
 
     def loop(self, browser_proc=None):
@@ -543,6 +555,7 @@ def make_handler(backend, html_renderer):
                             body["path"],
                             project_name=body.get("project_name", ""),
                             attach_starter_team=body.get("starter_team", True),
+                            objective=(body.get("objective") or "").strip()[:1600],
                         )
                         backend.active_room_id = room.id
                         backend.broadcast("room_update", {"room_id": room.id})
@@ -594,8 +607,12 @@ def make_handler(backend, html_renderer):
                             check(room, "Selecciona primero un proyecto")
                             room.attach(body["attach_existing"])
                         elif body.get("mid"):
+                            mid = body["mid"]
+                            if room:
+                                check(mid in room.d["members"], "El agente pertenece a otra sala")
+                                mid = teams.isolate_member(room, mid)
                             backend.db.update_member(
-                                body["mid"],
+                                mid,
                                 name=body["name"],
                                 profile=body["profile"],
                                 provider=body["provider"],
@@ -632,6 +649,19 @@ def make_handler(backend, html_renderer):
 
                     room = backend.db.rooms[body["room_id"]]
 
+                    if p.startswith("/api/work/") and p.rsplit("/", 1)[-1] in {
+                            "retry", "discard", "apply", "auto", "turn", "replay", "integrate", "changes", "cancel", "withdraw"}:
+                        status = room.status()
+                        d = room.d
+                        job = d["job"] or {}
+                        observed_run = job.get("run") if job.get("phase") and job.get("state") in ("ready", "error") else None
+                        check(body.get("expected_state") == status["state_commit"]
+                              and body.get("expected_task") == (status["task"] or {}).get("id")
+                              and body.get("expected_run") == observed_run
+                              and body.get("expected_op") == (d.get("pending") or [None, {}])[1].get("op")
+                              and body.get("expected_message") == (d.get("permission") or d.get("draft") or {}).get("message"),
+                              "Esta tarjeta ya no corresponde al turno actual. Se ha actualizado la sala.")
+
                     if p == "/api/send":
                         text = (body.get("text") or "").strip()
                         check(text, "Escribe un mensaje")
@@ -645,9 +675,10 @@ def make_handler(backend, html_renderer):
                     elif p == "/api/retry":
                         backend.sv.retry(room, int(body["message_id"]))
                     elif p == "/api/stop":
-                        if room.d["blocked"]:
-                            backend.sv.resume(room, confirmed=True)
-                        else:
+                        action = body.get("action") or ("resume" if room.d["blocked"] else "stop")
+                        if action == "resume" and room.d["blocked"]:
+                            backend.sv.resume(room, confirmed=body.get("confirmed") is True)
+                        elif action == "stop" and not room.d["blocked"]:
                             backend.sv.stop(room)
                     elif p == "/api/new-discussion":
                         room.new_discussion()
@@ -658,6 +689,23 @@ def make_handler(backend, html_renderer):
                             int(body["output"]),
                             int(body["total"]),
                         )
+                    elif p == "/api/work/auto":
+                        automation.start(room, authorize=body.get("authorize") is True, sha=body.get("sha"), path=body.get("path"))
+                    elif p == "/api/work/team":
+                        teams.reassess(room, (body.get("objective") or "").strip()[:1600])
+                        room.d["managed_team"] = True
+                        room.save()
+                    elif p == "/api/work/cancel":
+                        automation.cancel_permission(room, body["sha"], body["path"])
+                    elif p == "/api/work/retry":
+                        automation.retry(room)
+                    elif p == "/api/work/integrate":
+                        automation.integrate(room, body["sha"])
+                    elif p == "/api/work/changes":
+                        automation.changes(room, body["sha"], body["reason"])
+                    elif p == "/api/work/withdraw":
+                        check(room.id not in backend.sv.processes, "Hay una ejecución local en curso")
+                        automation.withdraw(room, body["sha"], body["reason"], body.get("stopped"))
                     elif p == "/api/work/plan":
                         _, state = room.state()
                         needs = [x.strip() for x in body.get("needs", []) if x.strip()]
@@ -669,6 +717,7 @@ def make_handler(backend, html_renderer):
                         needs = [x.strip() for x in body["needs"] if x.strip()]
                         room.start(body["title"].strip(), criteria, needs, body["path"].strip(), body["bindings"], draft)
                     elif p == "/api/work/turn":
+                        check(not (room.d.get("work") or {}).get("auto"), "El equipo ya coordina los turnos")
                         st = room.status()
                         t = st["task"]
                         check(t, "No hay ninguna tarea activa")
@@ -677,8 +726,10 @@ def make_handler(backend, html_renderer):
                         else:
                             backend.sv.begin(room, operational=True)
                     elif p == "/api/work/apply":
+                        check(not (room.d.get("work") or {}).get("auto"), "El equipo ya está validando la entrega")
                         room.apply()
                     elif p == "/api/work/discard":
+                        check(not (room.d["job"] or {}).get("candidate"), "Hay una entrega que recuperar")
                         discard(room)
                     elif p == "/api/work/replay":
                         room.replay()

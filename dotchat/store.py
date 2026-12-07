@@ -5,10 +5,12 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import subprocess
 import time
 from uuid import uuid4
 
 from dotkit.cli import dispatch
+from dotkit.engine import check_delivery_tree
 from dotkit.selection import CATALOG
 from dotkit.store import Store
 from .gitops import canonical, git, source, candidate, publish, check_code, MAX_SOURCE_BYTES
@@ -85,6 +87,7 @@ DEFAULT_PREFS = {
     "monthly_budget_usd": 100.0,
     "theme": "pastel",
     "auto_handoff": True,
+    "auto_work": True,
     "max_hops": 3,
 }
 
@@ -156,6 +159,16 @@ class StoreDB:
             m.setdefault("custom_url", "")
             self.members[k] = m
         for room in self.rooms.values():
+            # Earlier sessions could queue a correction message immediately after
+            # the second rejection. Recover the actual pause, never resend work.
+            work = room.d.get("work") or {}
+            if (room.d["blocked"] and work.get("feedback") and not room.d["pending"]
+                    and not room.d["job"] and not work.get("review_stop")):
+                try:
+                    if room.status().get("paused"):
+                        room.rejection_guard()
+                except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                    pass  # An offline repository must not prevent opening other rooms.
             if room.d["job"] and room.d["job"]["state"] == "calling":
                 job = room.d["job"]
                 if job["provider"] == "bridge" and (self.home / (job["run"] + ".response")).is_file():
@@ -173,6 +186,9 @@ class StoreDB:
 
     def set_prefs(self, **updates):
         prefs = self.get_prefs()
+        if any(k in updates and updates[k] != prefs.get(k) for k in ("free_primary", "free_model")):
+            check(not any(self.members[mid]["provider"] == "free" for mid in self.assigned_members()),
+                  "Cambia la conexión gratuita cuando termine la tarea que la usa.")
         if "default_provider" in updates and updates["default_provider"] in ("auto", "openai", "free", "gemini", "groq", "deepseek", "anthropic", "ollama"):
             prefs["default_provider"] = updates["default_provider"]
         if "monthly_budget_usd" in updates:
@@ -185,6 +201,8 @@ class StoreDB:
             prefs["free_model"] = updates["free_model"].strip()[:160] or "openrouter/free"
         if "theme" in updates and updates["theme"] in ("pastel", "telegram", "dark"):
             prefs["theme"] = updates["theme"]
+        if "auto_work" in updates:
+            prefs["auto_work"] = updates["auto_work"] is True
         if "auto_handoff" in updates:
             prefs["auto_handoff"] = bool(updates["auto_handoff"])
         if "max_hops" in updates:
@@ -206,8 +224,18 @@ class StoreDB:
             return dp
         return "free"
 
+    def assigned_members(self):
+        frozen = set()
+        for room in self.rooms.values():
+            w = room.d.get("work") or {}
+            frozen.update(w.get("bindings", {}).values())
+            frozen.update(item["mid"] for item in room.d.get("specialists", [])
+                          if w and item.get("task") == w["id"] and item.get("state") in ("queued", "calling"))
+        return frozen
+
     def apply_provider_to_all(self, provider="openai", model="auto", alias="DEFAULT"):
         connection(provider, alias)
+        check(not self.assigned_members(), "Hay agentes con una tarea activa. Cambia sus conexiones entre tareas.")
         updated = 0
         with self.db:
             for mid, cur in list(self.members.items()):
@@ -220,7 +248,7 @@ class StoreDB:
     def _month_key(self):
         return "spend:" + time.strftime("%Y-%m")
 
-    def record_spend(self, cost_usd=0.0, tokens=0, cached_tokens=0, model=""):
+    def record_spend(self, cost_usd=0.0, tokens=0, cached_tokens=0, model="", *, room=None):
         skey = self._month_key()
         row = self.db.execute("select value from settings where key=?", (skey,)).fetchone()
         cur = json.loads(row[0]) if row else {"usd": 0.0, "calls": 0, "tokens": 0, "cached_tokens": 0, "by_model": {}}
@@ -239,6 +267,8 @@ class StoreDB:
                 "insert into settings values(?,?) on conflict(key) do update set value=excluded.value",
                 (skey, json.dumps(cur)),
             )
+            if room is not None:
+                room._save()
         return cur
 
     def get_budget_summary(self):
@@ -421,122 +451,36 @@ class StoreDB:
         self.rooms[d["id"]] = room
         return room
 
-    def register_or_adopt(self, path, project_name="", attach_starter_team=True):
-        """Link an existing kit repo OR auto-onboard any normal Git repo in 1 click."""
+    def register_or_adopt(self, path, project_name="", attach_starter_team=True, objective=""):
+        from . import teams
         root, common = canonical(path)
         check(not self.home.is_relative_to(Path(root)), "Guarda los datos fuera del repositorio")
-
-        existing = next((item for item in self.rooms.values() if item.d["common"] == common), None)
+        existing = next((r for r in self.rooms.values() if r.d["common"] == common), None)
         if existing:
+            if attach_starter_team and not (existing.d.get("work") or existing.d.get("job") or existing.d.get("pending")
+                                            or existing.d["blocked"] or existing.d.get("draft")):
+                if objective and existing.state()[1]["config"]["brief"]["objective"] != objective:
+                    teams.reassess(existing, objective)
+                elif existing.d.get("managed_team"):
+                    self.ensure_starter_team(existing)
             return existing
-
-        try:
-            dispatch(root, "validate")
-        except ValueError:
-            branch = git(root, "symbolic-ref", "--short", "HEAD") or "main"
+        oid, _ = Store(root).load()
+        if oid is None:
+            branch = git(root, "symbolic-ref", "--short", "HEAD")
             snap = dispatch(root, "inspect", target=branch)
-            langs = set(snap.get("languages") or {})
-            needs = ["backend"]
-            if langs.intersection({"HTML", "CSS", "Sass", "JavaScript", "TypeScript", "JSX", "TSX", "Vue", "Svelte"}):
-                needs.append("frontend")
-            work = {
-                "backend": {
-                    "reason": "Evolución y mantenimiento de la lógica principal del repositorio.",
-                    "deliverable": "Cambios verificados con validación de sintaxis y revisión independiente.",
-                }
-            }
-            if "frontend" in needs:
-                work["frontend"] = {
-                    "reason": "Mejoras visuales, componentes e interacción de interfaz en el proyecto.",
-                    "deliverable": "Interfaz revisada manteniendo coherencia visual y funcional.",
-                }
-            pname = (project_name or Path(root).name or "Proyecto").strip()[:80]
-            evidence = [f"Repositorio Git local en rama {branch} con {snap.get('tracked', 1)} archivos versionados."]
-            if snap.get("languages"):
-                top_langs = ", ".join(f"{k} ({v})" for k, v in list(snap["languages"].items())[:4])
-                evidence.append(f"Lenguajes detectados en inspección inicial: {top_langs}.")
-            req = {
-                "op": "alta-auto-" + uid()[:10],
-                "brief": {
-                    "project": pname,
-                    "target": branch,
-                    "commit": snap["commit"],
-                    "objective": f"Coordinar mejoras incrementales y revisiones de código en {pname} desde Dot Chat.",
-                    "evidence": evidence,
-                    "constraints": ["Mantener compatibilidad del proyecto y validar cada entrega con revisión independiente."],
-                    "tools": snap.get("tools", [])[:6],
-                    "risk": "medium",
-                    "complexity": "medium" if len(needs) > 1 else "low",
-                    "needs": needs,
-                    "task_needs": [needs[0]],
-                    "budget": 10,
-                    "work": work,
-                },
-            }
-            dispatch(root, "adopt", req)
-
+            brief = teams.build_brief(root, project_name, snap, branch, objective=objective)
+            dispatch(root, "adopt", {"op": "alta-auto-" + uid()[:10], "brief": brief})
         room = self.register(root)
-        if attach_starter_team and not room.d["members"]:
+        if attach_starter_team:
             self.ensure_starter_team(room)
         return room
 
     def ensure_starter_team(self, room):
-        try:
-            available = room.status()["available"]
-        except Exception:
-            available = ["backend", "review"]
-        wanted_roles = []
-        for role in ("frontend", "backend", "review", "security", "product"):
-            if role in available and role not in wanted_roles:
-                wanted_roles.append(role)
-        for role in available:
-            if role not in wanted_roles and len(wanted_roles) < 3:
-                wanted_roles.append(role)
-
-        def_prov = self.preferred_agent_provider()
-        for role in wanted_roles[:4]:
-            existing_mid = next(
-                (
-                    mid
-                    for mid, m in self.members.items()
-                    if m["profile"] == role
-                    and m["provider"] != "bridge"
-                    and mid not in room.d["members"]
-                    and all(self.members[x]["name"].casefold() != m["name"].casefold() for x in room.d["members"])
-                ),
-                None,
-            )
-            if not existing_mid:
-                tpl = next((t for t in AGENT_TEMPLATES if t["profile"] == role), None)
-                if tpl:
-                    base_name = tpl["name"]
-                    name = base_name
-                    suffix = 2
-                    while any(self.members[x]["name"].casefold() == name.casefold() for x in room.d["members"]):
-                        name = f"{base_name}{suffix}"
-                        suffix += 1
-                    existing_mid = self.member(
-                        name,
-                        role,
-                        def_prov,
-                        "DEFAULT",
-                        "auto",
-                        tpl["instructions"],
-                        avatar=tpl["avatar"],
-                        color=tpl["color"],
-                    )
-                else:
-                    cat_name = CATALOG.get(role, {}).get("name", role.capitalize())
-                    clean_name = re.sub(r"[^A-Za-z0-9_-]", "", cat_name.split()[0]) or "Agente"
-                    existing_mid = self.member(
-                        clean_name,
-                        role,
-                        def_prov,
-                        "DEFAULT",
-                        "auto",
-                        f"Especialista en {cat_name}. Colabora con el equipo y propón soluciones claras.",
-                    )
-            room.attach(existing_mid)
+        from . import teams
+        assigned = teams.ensure_team(self, room)
+        room.d["managed_team"] = True
+        room.save()
+        return assigned
 
     # --- Agent Roster Management ---
 
@@ -578,6 +522,7 @@ class StoreDB:
 
     def update_member(self, mid, **updates):
         check(mid in self.members, "Agente no encontrado")
+        check(mid not in self.assigned_members(), "El agente está asignado a una tarea. Guarda sus cambios cuando termine.")
         cur = dict(self.members[mid])
         name = updates.get("name", cur["name"]).strip()
         profile = updates.get("profile", cur["profile"]).strip()
@@ -606,9 +551,6 @@ class StoreDB:
                     all(self.members[other]["name"].casefold() != name.casefold() for other in room.d["members"] if other != mid),
                     f"Ya existe otro participante llamado @{name} en {room.d['name']}",
                 )
-                w = room.d.get("work")
-                if w and mid in (w.get("bindings") or {}).values() and profile != cur["profile"]:
-                    raise ValueError("No cambies el perfil de un agente mientras tiene una mejora activa asignada")
         cur.update(
             name=name,
             profile=profile,
@@ -739,7 +681,7 @@ class Room:
 
     def operation(self, command, **data):
         check(not self.d["pending"], "Reconcilia la operación anterior")
-        check(command in ("start", "step", "pause", "resume", "reconcile"), "Operación no permitida")
+        check(command in ("start", "step", "pause", "resume", "reconcile", "changes", "withdraw", "reteam"), "Operación no permitida")
         if command == "step" and data["action"] == "claim":
             check(self.d["tools"] < 64, "Límite de operaciones del adaptador")
         self.d["pending"] = [command, dict(op=uid(), **data)]
@@ -769,7 +711,7 @@ class Room:
                     "Turno ya no vigente. Consulta el estado.",
                 )
                 w["turn"] = payload
-                label = "Turno de " + payload["profile"] + " · " + payload["phase"] + " · " + run
+                label = ("Consulta de " + payload["topic"] if payload.get("advice") else "Turno de " + payload["profile"] + " · " + payload["phase"]) + " · " + run
             else:
                 turn = w["turn"]
                 label = turn["phase"] + " · " + payload.get("decision", payload["action"]) + " · " + run
@@ -782,6 +724,9 @@ class Room:
                 d["job"] = None
         if command == "pause" and w:
             w["turn"] = None
+        if command == "withdraw":
+            d.update(work=None, job=None, blocked=False, queue=[], draft=None, permission=None)
+            label = "Mejora " + payload["task"] + " cancelada y archivada sin integrar. " + payload["reason"]
         if command == "resume":
             d["blocked"] = False
             d.update(job=None, queue=[])
@@ -797,7 +742,7 @@ class Room:
         )
         return result
 
-    def start(self, title, criteria, needs, path, bindings, draft=None):
+    def start(self, title, criteria, needs, path, bindings, draft=None, *, automated=False):
         d = self.d
         check(not d["work"] and not d["job"] and not d["blocked"], "Hay trabajo pendiente")
         s, state = self.state()
@@ -835,14 +780,16 @@ class Room:
                 started=False,
                 ref="refs/heads/chat/" + tid,
                 base=base,
+                report=draft["report"] if draft and draft["report"]["path"] == path else None,
             ),
-            count=0,
-            tokens=0,
-            reserved=0,
-            began=None,
+            count=d["count"] if automated else 0,
+            tokens=d["tokens"] if automated else 0,
+            reserved=d["reserved"] if automated else 0,
+            began=d["began"] if automated else None,
             tools=0,
             queue=[],
             draft=None,
+            permission=None,
         )
         try:
             result = self.operation("start", task=task)
@@ -852,7 +799,10 @@ class Room:
                 self.save()
             raise
         check(result["task"]["base"] == base, "El destino cambió durante el alta. Pausa y revisa.")
-        self.event("Tú", title + "\n" + "\n".join(criteria), human=True)
+        if automated:
+            self.event("Dekaz", title + "\n" + "\n".join(criteria), coordination=True)
+        else:
+            self.event("Tú", title + "\n" + "\n".join(criteria), human=True)
         return result
 
     def current(self):
@@ -871,7 +821,7 @@ class Room:
             check(not s["running"], "Hay otro ejecutor")
         return t
 
-    def claim(self):
+    def claim(self, advisor=None):
         w = self.d["work"]
         t = self.current()
         check(not w["turn"], "Turno ya reclamado")
@@ -883,12 +833,13 @@ class Room:
         self.operation(
             "step",
             action="claim",
-            actor=actor,
+            actor=("member-" + advisor["mid"]) if advisor else actor,
             run=uid(),
             task=t["id"],
             profile=t["owner"],
             phase=t["phase"],
             secret=secrets.token_hex(32),
+            **({"advice": advisor["id"], "topic": advisor["skill"], "sha": t["head"]} if advisor else {}),
         )
         return t
 
@@ -927,20 +878,31 @@ class Room:
         t = self.current()
         check(w["turn"]["run"] == job["run"] and t["head"] == job["sha"], "La versión ha cambiado")
         check(job["human"] == self.last_human(), "Hay una intervención nueva. Descarta y repite el turno.")
-        check(time.time() <= d["began"] + d["limits"]["seconds"], "Tiempo agotado. No se acepta la entrega.")
+        check(job.get("candidate") or time.time() <= d["began"] + d["limits"]["seconds"],
+              "Tiempo agotado. No se acepta la entrega.")
         data = job["answer"]
         if job["phase"] == "execute":
             files = data.get("files")
             if "files" in data:
                 check(isinstance(files, dict) and set(files) == {w["path"]}, "La entrega debe limitarse al archivo autorizado")
             def save(sha, result, diff):
+                _, state = self.state()
+                active = state["active"]
+                check(active and active["id"] == t["id"] and active["head"] == t["head"],
+                      "La tarea cambió antes de guardar la entrega")
+                check_delivery_tree(active, git(self.root, "rev-parse", sha + "^{tree}"), state.get("withdrawn", ()))
                 job["candidate"] = [sha, result, safe(diff, max_len=MAX_SOURCE_BYTES + 24000)]
                 self.save()
 
+            from .evidence import validate_change
+            content = files[w["path"]] if files is not None else data["content"]
+            validate_change(w["path"], source(self.root, t["base"], w["path"]), content, w.get("report"))
             if "candidate" in job:
                 sha, result, diff = job["candidate"]
                 paths = git(self.root, "diff", "--name-only", t["head"], sha)
                 check(paths == w["path"], "La entrega debe limitarse al archivo autorizado")
+                check(git(self.root, "rev-parse", sha + "^") == t["head"], "La entrega guardada parte de otra versión")
+                check(source(self.root, sha, w["path"]) == content, "La propuesta recuperada ha cambiado")
                 self.current()
                 publish(self.root, w["ref"], t["head"], sha, t["base"])
             else:
@@ -968,7 +930,10 @@ class Room:
                 exit_code=0,
                 max_len=MAX_SOURCE_BYTES + 24000,
             )
-            return self.finish("Diff y validación local en evento " + job["run"], sha=sha)
+            finished = self.finish("Diff y validación local en evento " + job["run"], sha=sha)
+            w.pop("halt", None)
+            self.save()
+            return finished
         check(
             data["sha"] == t["head"] and data["decision"] in ("approve", "reject"),
             "El dictamen no tiene el SHA exacto y una decisión válida",
@@ -976,6 +941,12 @@ class Room:
         check(data["decision"] == "reject" or git(self.root, "diff", "--name-only", t["base"], t["head"]) == w["path"],
               "La entrega cambia archivos fuera del alcance revisado")
         result = check_code(w["path"], source(self.root, t["head"], w["path"]))
+        if data["decision"] == "approve" and w.get("report"):
+            from .evidence import validate_change
+            validate_change(w["path"], source(self.root, t["base"], w["path"]),
+                            source(self.root, t["head"], w["path"]), w["report"])
+        if data["decision"] == "reject":
+            w["feedback"] = {"sha": t["head"], "text": data["text"][:3000], "run": job["run"]}
         self.event(
             "Pruebas",
             result,
@@ -990,8 +961,8 @@ class Room:
             sha=t["head"],
             decision=data["decision"],
         )
-        if data["decision"] == "reject":
-            self.rejection_guard()
+        if data["decision"] == "reject" and self.rejection_guard():
+            return self.status()
         return status
 
     def rejection_guard(self):
@@ -1001,14 +972,32 @@ class Room:
             t = state["active"]
             if t and t["id"] == w["id"] and sum(r["decision"] == "reject" for r in t["reviews"]) >= 2:
                 self.d["blocked"] = True
+                w["auto"] = False
                 self.save()
                 if not s["paused"]:
                     self.operation("pause", reason="Dos rechazos independientes. Límite del chat.")
+                if not w.get("review_stop"):
+                    reasons = []
+                    for review in (r for r in t["reviews"] if r["decision"] == "reject"):
+                        row = self.db.execute("SELECT body FROM events WHERE room=? AND key=?",
+                                              (self.id, "msg-" + review["run"])).fetchone()
+                        note = json.loads(row[0]) if row else {}
+                        text = note.get("text", "") if note.get("revision") == review["sha"] else ""
+                        if (w.get("feedback") or {}).get("run") == review["run"]:
+                            text = w["feedback"]["text"]
+                        reason = " ".join(text.split()) or "Consulta el dictamen en el historial."
+                        if len(reason) > 520:
+                            reason = "…" + reason[-520:].partition(" ")[2]
+                        reasons.append(f"Revisión {review['cycle']} · {review['sha'][:10]} — {reason}")
+                    w["review_stop"] = "Dos rechazos. La tarea requiere una decisión humana. No hay otra ejecución en curso."
+                    self.event("Dekaz", w["review_stop"] + "\n" + "\n".join(reasons),
+                               key="review-stop-" + self.id + "-" + t["id"], coordination=True, task=t["id"])
                 return True
         return False
 
     def last_human(self):
         return self.db.execute(
-            "select max(id) from events where room=? and json_extract(body,'$.human')=1",
+            "select max(id) from events where room=? and json_extract(body,'$.human')=1 "
+            "and coalesce(json_extract(body,'$.status_query'),0)=0",
             (self.id,),
         ).fetchone()[0]

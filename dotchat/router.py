@@ -278,12 +278,11 @@ def select_route(
             # Short, conversational, greeting, status check, or coordination
             tier, cap, effort, hist, reason = "nano", 550, "minimal", 6, "Auto · charla ligera"
 
-    # Keep enough headroom for GPT-5 / o-series reasoning tokens when effort >= medium
-    if effort in ("medium", "high") and cap < 1400:
-        cap = 1400
-    max_tokens = min(max(256, cap), max(512, int(limit_output)))
-    if phase in ("execute", "verify"):
-        max_tokens = max(max_tokens, min(int(limit_output), cap))
+    # Reasoning and visible text share the response allowance. Leave room for
+    # the patch on small budgets instead of raising the user's output ceiling.
+    max_tokens = min(cap, int(limit_output))
+    if phase in ("execute", "verify") and effort == "medium" and max_tokens * 2 < cap:
+        effort = "low"
 
     # 2. Resolve concrete model list
     if not is_auto:
