@@ -97,9 +97,9 @@ def pending_retry(room):
         return None
     rows = room.db.execute(
         "select body from events where room=? and id>? and "
-        "(json_extract(body,'$.failed_for')=? or (json_extract(body,'$.reply')=? "
+        "(json_extract(body,'$.completed_for')=? or json_extract(body,'$.failed_for')=? or (json_extract(body,'$.reply')=? "
         "and json_extract(body,'$.member') is not null)) order by id desc limit 1",
-        (room.id, message, message, message),
+        (room.id, message, message, message, message),
     ).fetchone()
     if not rows:
         return message, None
@@ -185,8 +185,11 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
     else:
         reply = history[-1]["id"] if history else None
 
+    single_reply = any(e["id"] == reply and e.get("personal_dot") and e.get("single_reply") for e in history)
     full_chat = [x for x in history if x.get("member") or x.get("personal_dot")
                  or x.get("human") and not x.get("status_query")]
+    if single_reply:
+        full_chat = [x for x in full_chat if x["id"] == reply]
     atts = extract_file_attachments(room, history, reply) if not (consultation or operational or hop or advisor) else []
     src_code, diff_code = "", ""
     if operational:
@@ -252,7 +255,7 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         conversation=context,
         task={k: t[k] for k in ("id", "title", "criteria", "head", "phase")} if t else None,
     )
-    if not consultation and not operational and not advisor:
+    if not consultation and not operational and not advisor and not single_reply:
         prompt["team"] = [
             {
                 "name": room.store.members[k]["name"],
@@ -354,6 +357,8 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
     if advisor:
         job["advisor"] = advisor["id"]
         advisor.update(state="calling", run=run)
+    if single_reply:
+        job["single_reply"] = True
     if consultation:
         job.update(consult=consultation, sha=consultation["sha"], responds_to=prompt["reply"])
     d["count"] += 1
@@ -366,7 +371,7 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
 
 def _queue_agent_handoffs(room, job, text, event_id):
     """If an agent mentions @Teammate in normal chat, automatically hand off the turn within safety bounds."""
-    if job.get("phase") or job.get("consult"):
+    if job.get("phase") or job.get("consult") or job.get("single_reply"):
         return
     prefs = room.store.get_prefs()
     if not prefs.get("auto_handoff", True):
@@ -761,6 +766,8 @@ class Supervisor:
                     from .teams import refresh_if_changed
                     refresh_if_changed(room)
                 turn = consult.team(room, message)
+                if turn is None:
+                    return
                 # Replies and mentions can request evidence, never grant permission for code work.
                 direct = not reply and not mentions
                 if not direct:

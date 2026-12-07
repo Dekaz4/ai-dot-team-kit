@@ -1,4 +1,4 @@
-"""Session-scoped handoff from a project room to the user's personal ChatGPT Dot."""
+"""Connect a project room to the user's personal ChatGPT Dot."""
 
 DOT_HTML = r"""
 <div class="modal-backdrop" id="modalPersonalDot">
@@ -14,6 +14,10 @@ DOT_HTML = r"""
       </div>
       <p id="dotScope">Tu Dot podrá consultar el estado, el equipo y los mensajes recientes de esta sala.
         Podrá comentar, pedir un debate y buscar mejoras con los permisos y el consumo configurados.</p>
+      <div id="dotMode" hidden>
+        <p id="dotLifetime"></p>
+        <button type="button" class="btn-secondary" id="dotPersist" hidden>Mantener activo al cerrar</button>
+      </div>
       <div id="dotGuide" hidden>
         <div class="field">
           <label for="dotPrompt">Copia estas instrucciones y envíaselas a tu Dot en ChatGPT.</label>
@@ -25,8 +29,8 @@ DOT_HTML = r"""
         </div>
       </div>
       <p class="work-note">El Dot necesita acceso a este PC desde la aplicación de ChatGPT.
-        El canal usa archivos locales hasta que lo desconectes o cierres Dot Chat. Otros procesos de tu
-        usuario podrían acceder a ellos. Dot Chat no verifica la identidad del remitente ni envía mensajes
+        Otros procesos de tu usuario podrían acceder a los archivos locales del canal.
+        Dot Chat no verifica la identidad del remitente ni envía mensajes
         automáticamente a ChatGPT.</p>
       <div id="dotNotice" role="status" aria-live="polite"></div>
     </div>
@@ -50,6 +54,8 @@ DOT_CSS = r"""
   border-radius: 50%; background: #10b981; margin-right: 6px; }
 #modalPersonalDot .work-note { white-space: normal; margin: 10px 0 0; }
 #modalPersonalDot #dotDetail:empty { margin: 0; }
+#dotMode { margin: 12px 0; }
+#dotLifetime { margin: 0 0 8px; }
 #dotGuide { padding: 12px 0; border-block: 1px solid var(--border); }
 #dotGuide .field { margin-bottom: 8px; }
 #dotGuide button { flex: 1 1 160px; }
@@ -90,7 +96,7 @@ async function openPersonalDot() {
   }
   function toggle(value) {
     busy = value;
-    for (const id of ["dotRefresh", "dotEnable", "dotDisable", "dotOpen", "dotCopy"])
+    for (const id of ["dotRefresh", "dotEnable", "dotPersist", "dotDisable", "dotOpen", "dotCopy"])
       el(id).disabled = busy;
   }
   async function request(action) {
@@ -107,19 +113,29 @@ async function openPersonalDot() {
       }
       if (typeof result.enabled !== "boolean") throw new Error("Actualiza el estado del canal.");
       enabled = result.enabled;
+      const permanent = enabled && result.persistent === true;
       el("dotState").dataset.active = String(enabled);
-      el("dotState").textContent = enabled ? "Canal activo" : "Canal inactivo";
+      el("dotState").textContent = permanent ? "Canal permanente" : enabled ? "Canal activo" : "Canal inactivo";
       el("dotDetail").textContent = result.detail || "";
-      el("dotGuide").hidden = el("dotDisable").hidden = !enabled;
+      el("dotGuide").hidden = el("dotMode").hidden = el("dotDisable").hidden = !enabled;
+      el("dotPersist").hidden = !(enabled && result.can_persist === true && result.persistent === false);
+      el("dotLifetime").textContent = permanent ?
+        "Con la ventana cerrada, tu Dot puede revisar el proyecto en local y dejar notas. " +
+        "También puede consultar a un especialista en segundo plano. Para debatir en grupo, abre Dot Chat. " +
+        "Mantener el canal activo y hacer una inspección local " +
+        "no consume API. Solo se usa la API al llamar a los agentes. «Desconectar» revoca el acceso al canal." :
+        "Este canal se desactiva al cerrar Dot Chat o al pulsar «Desconectar».";
       el("dotEnable").hidden = enabled;
       prompt.value = enabled ? result.prompt || "" : "";
+      if (action === "persist" && permanent) notice("Canal permanente activado. Copia las instrucciones actualizadas para tu Dot.");
     } catch (err) {
       if (current()) {
         notice(err.message, true);
         if (action !== "open") {
           el("dotState").textContent = "Estado sin confirmar";
           el("dotState").dataset.active = "false";
-          el("dotEnable").hidden = el("dotGuide").hidden = true;
+          el("dotEnable").hidden = el("dotGuide").hidden = el("dotMode").hidden = el("dotPersist").hidden = true;
+          el("dotDetail").textContent = "";
           prompt.value = "";
         }
       }
@@ -142,6 +158,7 @@ async function openPersonalDot() {
   el("dotOpen").onclick = () => enabled && request("open");
   el("dotRefresh").onclick = () => request("status");
   el("dotEnable").onclick = () => request("enable");
+  el("dotPersist").onclick = () => enabled && !el("dotPersist").hidden && request("persist");
   el("dotDisable").onclick = () => request("disable");
   el("dotClose").onclick = close;
   modal.onkeydown = event => {
@@ -158,6 +175,7 @@ async function openPersonalDot() {
   el("dotState").textContent = "Consultando…";
   el("dotState").dataset.active = "false";
   el("dotGuide").hidden = el("dotEnable").hidden = el("dotDisable").hidden = true;
+  el("dotMode").hidden = el("dotPersist").hidden = true;
   el("dotDetail").textContent = prompt.value = "";
   openModal(modal.id);
   el("dotClose").focus();

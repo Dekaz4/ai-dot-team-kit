@@ -7,7 +7,8 @@ import unittest
 from demo import fixture, git
 from dotchat import consult
 from dotchat.runtime import Supervisor, spool
-from dotchat.store import StoreDB
+from dotchat.store import StoreDB, safe
+from dotchat.webapp import ChatBackend
 from dotkit.cli import dispatch
 
 
@@ -99,8 +100,34 @@ class ChatInspection(unittest.TestCase):
         self.assertEqual(self.room.events()[-2]["revision"], self.head)
         self.assertIn("Nuevo debate", self.room.events()[-1]["text"])
 
+    def test_profile_readme_with_a_slug_is_reviewed_without_calls_or_retry(self):
+        git(self.repo, "rm", "-f", "--", "api.py")
+        (self.repo / "README.md").write_text(
+            "# Perfil\n[API](https://example.invalid/rapidapi/api/task-example-documentation)\n",
+            encoding="utf8")
+        (self.repo / "avatar.jpg").write_bytes(b"\xff\xd8\x00\xff\xd9")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "Documentation and image only")
+        head = git(self.repo, "rev-parse", "HEAD")
+
+        message = self.sv.send(self.room, "Busca mejoras")
+        end = self.room.events()[-1]
+        self.assertEqual((end["completed_for"], end["path"], end["revision"]), (message, "README.md", head))
+        self.assertIn("Revisión de documentación", end["text"])
+        self.assertEqual(self.room.d["count"], 0)
+        self.assertIsNone(self.room.d.get("draft"))
+        backend = ChatBackend(self.room.store)
+        state = backend.serialize_room(self.room)
+        self.assertIsNone(state["retry"])
+        self.assertEqual(next(event["receipt"] for event in state["events"] if event["id"] == message), "local")
 
 class ReadOnlyIntent(unittest.TestCase):
+    def test_standalone_key_is_still_filtered_in_text_and_urls(self):
+        marker = "sk-" + "x" * 24
+        for value in (marker, "OPENAI_API_KEY=" + marker, "https://example.invalid/?access=" + marker):
+            with self.assertRaisesRegex(ValueError, "credencial"):
+                safe(value)
+
     def test_review_phrases_do_not_authorize_changes(self):
         for text in (CORRECTION, "@Vega revisa el repo", "¿Podéis revisar todo el código?",
                      "Revisad el proyecto sin hacer cambios", "Haz una revisión del repositorio",

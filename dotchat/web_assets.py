@@ -1601,6 +1601,7 @@ function renderRoom(scrollBottom = false) {
     let checkHtml = "";
     if (isMine) {
       if (e.receipt === "failed") checkHtml = `<span class="checks failed">Error !</span>`;
+      else if (e.receipt === "local") checkHtml = `<span>Revisado localmente</span> <span class="checks read">✓</span>`;
       else if (e.receipt === "read" && e.read_by?.length) checkHtml = `<span>Respondido</span> <span class="checks read">✓✓</span>`;
       else if (e.receipt === "typing") checkHtml = `<span>Escribiendo…</span> <span class="checks read">✓✓</span>`;
       else checkHtml = `<span>Guardado</span> <span class="checks">✓</span>`;

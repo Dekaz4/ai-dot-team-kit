@@ -20,7 +20,7 @@ from .gitops import list_tracked_files, source, git
 from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
 from .store import AGENT_TEMPLATES, StoreDB, check, safe
-from . import automation, github, personal_dot, teams
+from . import automation, dot_link, github, personal_dot, teams
 
 
 def _find_app_browser():
@@ -116,6 +116,14 @@ class ChatBackend:
         self._last_live_sig = {}
         self._status_cache = {}
         self._files_cache = {}
+        for room in db.rooms.values():
+            try:
+                link = dot_link.registered(room)
+                if link:
+                    self.dot_channels[room.id] = personal_dot.Channel(room, link)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
+                # A moved or unavailable project must not prevent the other rooms opening.
+                continue
 
     def github_request(self, action, body):
         # Never hold the chat supervisor's lock while running network requests.
@@ -172,17 +180,35 @@ class ChatBackend:
         with self.lock:
             room = self.db.rooms.get(room_id)
             check(room, "Selecciona primero un proyecto.")
-            check(action in ("enable", "disable", "status"), "Acción de coordinación desconocida.")
+            check(action in ("enable", "disable", "status", "persist"), "Acción de coordinación desconocida.")
             channel = self.dot_channels.get(room_id)
             if action == "enable" and not channel:
-                channel = personal_dot.Channel(room)
+                channel = personal_dot.Channel(room, dot_link.registered(room))
                 self.dot_channels[room_id] = channel
-            if action == "disable" and channel:
-                self.dot_channels.pop(room_id).close()
+            if action == "persist":
+                check(channel, "Activa primero el canal en esta sala.")
+                if not channel.link:
+                    link = dot_link.enable(self.db.home, room_id, room.root, room.status()["target"])
+                    try:
+                        permanent = personal_dot.Channel(room, link)
+                    except Exception:
+                        (dot_link.folder(room_id) / "link.json").unlink(missing_ok=True)
+                        raise
+                    channel.close()
+                    self.dot_channels[room_id] = channel = permanent
+            if action == "disable":
+                dot_link.revoke(room_id)
+                if channel:
+                    self.dot_channels.pop(room_id).close()
                 channel = None
             if action != "status":
                 self.broadcast("room_update", {"room_id": room_id})
-            return channel.info() if channel else {"enabled": False, "prompt": "", "detail": ""}
+            if channel:
+                return channel.info()
+            if (dot_link.folder(room_id) / "link.json").exists():
+                return {"enabled": True, "persistent": True, "prompt": dot_link.instruction(room_id),
+                        "detail": "Dot Chat no ha podido leer el proyecto. El canal sigue habilitado."}
+            return {"enabled": False, "prompt": "", "detail": ""}
 
     def broadcast(self, event_type, payload):
         msg = f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
@@ -243,11 +269,14 @@ class ChatBackend:
         # Compute WhatsApp/Telegram read checkmarks for human messages
         agent_replies = {}
         failed_msgs = set()
+        completed_locally = set()
         for e in evs:
             if e.get("member") and e.get("reply"):
                 agent_replies.setdefault(e["reply"], []).append(e["author"])
             if e.get("failed_for"):
                 failed_msgs.add(e["failed_for"])
+            if e.get("completed_for"):
+                completed_locally.add(e["completed_for"])
 
         live = self.sv.live_state(room)
         enriched_events = []
@@ -273,6 +302,8 @@ class ChatBackend:
                 elif readers:
                     item["receipt"] = "read"
                     item["read_by"] = readers
+                elif e["id"] in completed_locally:
+                    item["receipt"] = "local"
                 elif live.get("active") and live.get("reply") == e["id"]:
                     item["receipt"] = "typing"
                 else:

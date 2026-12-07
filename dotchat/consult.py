@@ -24,6 +24,10 @@ _AREAS = {"mutable-default": "Estado compartido", "timeout": "Procesos", "silent
 _MAX_OPTIONS = 4
 
 
+class NoInspection(ValueError):
+    """The committed tree has no inspectable sample."""
+
+
 def delegation_requested(text):
     """A search can be delegated by preference. Questions and inspections stay read-only."""
     if "?" in text or "¿" in text:
@@ -149,11 +153,18 @@ def team(room, message):
     check(not status["task"], "Ya hay una mejora activa. Consulta el turno en Estado y versiones.")
     config = state["config"]
     sha = git(room.root, "rev-parse", "refs/heads/" + status["target"])
-    candidates = inspect_candidates(room.root, sha, include_docs="docs" in config["brief"]["needs"],
-                                    withdrawn=state.get("withdrawn", ()), history=state.get("history", ()))
+    try:
+        candidates = inspect_candidates(room.root, sha, include_docs="docs" in config["brief"]["needs"], fallback_docs=True,
+                                        withdrawn=state.get("withdrawn", ()), history=state.get("history", ()))
+    except NoInspection as exc:
+        room.event("Inspección local", str(exc), inspection=True, revision=sha, completed_for=message)
+        return None
     report = candidates[0]
     turn = dict(message=message, step=0, state=status["state_commit"], sha=sha, report=report, candidates=candidates)
     # The local result is useful even if a profile, credential or round allowance is missing.
+    if report["rule"] == "sample":
+        _record_inspection(room, turn, sample_only=True)
+        return None
     _record_inspection(room, turn)
     needs = task_needs(room, report)
     plan = plan_for(config, needs)
@@ -357,11 +368,11 @@ def _recent_timeouts(repo, history):
     return recent
 
 
-def inspect_candidates(repo, sha, *, include_docs=False, withdrawn=(), history=()):
+def inspect_candidates(repo, sha, *, include_docs=False, fallback_docs=False, withdrawn=(), history=()):
     excluded_assignments = {assignment(task) for task in withdrawn}
     excluded_findings = _withdrawn_findings(repo, withdrawn)
     recent = _recent_timeouts(repo, history)
-    modules = defaultdict(deque)
+    modules, docs = defaultdict(deque), defaultdict(deque)
     for row in _git(repo, "ls-tree", "-rlz", sha).split(b"\0"):
         if not row.startswith((b"100644 blob ", b"100755 blob ")):
             continue
@@ -370,13 +381,17 @@ def inspect_candidates(repo, sha, *, include_docs=False, withdrawn=(), history=(
         path = raw.decode("utf8", "replace")
         file = PurePosixPath(path)
         suffix = file.suffix.lower()[1:]
-        lang = _LANG.get(suffix) or (include_docs and _DOCS.get(suffix))
+        lang = _LANG.get(suffix) or ((include_docs or fallback_docs) and _DOCS.get(suffix))
         if (not lang or not 0 < int(size) <= 64000 or _SENSITIVE.search(path)
                 or any(part.startswith(".") or part in _SKIP for part in file.parts)
                 or not path.isprintable() or len(path) > 200):
             continue
-        modules[file.parts[:-1][:2]].append((path, lang, oid))
-    check(modules, "No hay código versionado apto para la inspección local. Revisa el alcance del proyecto.")
+        collection = docs if lang in _DOCS.values() and not include_docs else modules
+        collection[file.parts[:-1][:2]].append((path, lang, oid))
+    if not modules:
+        modules = docs
+    if not modules:
+        raise NoInspection("No hay código ni documentación de texto que se puedan revisar en esta versión de Git.")
     # Visit distinct modules before exhausting one large directory.
     pending = deque(modules.values())
     entries, groups, count = [], {}, 0
@@ -420,7 +435,9 @@ def inspect_candidates(repo, sha, *, include_docs=False, withdrawn=(), history=(
                 count += 1
             except (ValueError, RecursionError):
                 continue
-    check(groups, "No se encontró una muestra de código legible y segura para esta consulta.")
+    if not groups:
+        raise NoInspection("La revisión local no encontró archivos de texto utilizables. Se excluyen archivos vacíos, "
+                           "binarios, contenido no legible y archivos que puedan contener credenciales.")
     ranked = [report for _, report in sorted(groups.values(), key=lambda pair: -pair[0])]
     options = [r for r in ranked if r["rule"] != "sample" and not (r["is_test"] and r["rule"] == "docstring")]
     if not options:
@@ -460,11 +477,21 @@ def _shortlist(turn):
     return "\n".join(lines)
 
 
-def _record_inspection(room, turn):
+def _record_inspection(room, turn, *, sample_only=False):
     if turn.get("inspected"):
         return
     report = turn["report"]
     coverage = " · muestra parcial" if report.get("partial") else ""
+    if sample_only:
+        title = "Revisión de documentación" if report["language"] in _DOCS.values() else "Revisión local"
+        count = report["count"]
+        details = f"{count} archivo{'s' if count != 1 else ''} leído{'s' if count != 1 else ''}{coverage}."
+        room.event("Inspección local", f"{title} · {turn['sha'][:10]}\n{details} "
+                   "La inspección automática no encontró una corrección verificable. Puedes indicar qué aspecto quieres revisar.",
+                   key=f"inspect-{turn['message']}-{turn['sha']}", inspection=True, revision=turn["sha"],
+                   path=report["path"], completed_for=turn["message"])
+        turn["inspected"] = True
+        return
     visible = ("goal", "area", "path", "line", "priority", "occurrences", "actionable", "editable")
     options = [{k: r[k] for k in visible if k in r} for r in turn.get("candidates", ())]
     room.event("Inspección local", f"{turn['sha'][:10]} · {report['count']} archivos{coverage}\n" + _shortlist(turn),

@@ -104,7 +104,7 @@ def check(ok, error):
 def safe(value, max_len=24000):
     check(isinstance(value, str) and value.strip() and len(value) <= max_len, "Texto vacío o demasiado largo")
     check(
-        not re.search(r"(?i)(?:sk-[a-z0-9_-]{12,}|-----BEGIN .*PRIVATE KEY|Bearer\s+\S{12,})", value),
+        not re.search(r"(?i)(?:(?<![a-z0-9])sk-[a-z0-9_-]{12,}|-----BEGIN .*PRIVATE KEY|Bearer\s+\S{12,})", value),
         "Posible credencial. Omite los secretos.",
     )
     for name, val in os.environ.items():
