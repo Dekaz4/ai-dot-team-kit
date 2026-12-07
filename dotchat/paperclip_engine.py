@@ -83,7 +83,7 @@ def ensure_local_services(paperclip_url="http://127.0.0.1:3100", hermes_url="htt
             try:
                 lf = open(log_path, "ab")
                 subprocess.Popen(
-                    [str(hermes_exe), "gateway", "run"],
+                    [str(hermes_exe), "gateway", "run", "--replace", "--accept-hooks"],
                     stdin=subprocess.DEVNULL,
                     stdout=lf,
                     stderr=lf,
@@ -328,7 +328,23 @@ def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=
         route = select_route(provider="openai", phase=role_kind, profile=pid)
         model = route["primary_model"]
         policy = profile_policy(pid, role_kind=role_kind)
-        adapter = hermes_gateway_adapter_config(hclient.base_url, model, policy, concurrency=1)
+        adapter_wire = hermes_gateway_adapter_config(
+            hclient.base_url,
+            model,
+            policy,
+            concurrency=1,
+            api_key=hclient.api_key,
+            paperclip_url=pclient.base_url,
+        )
+        # Never persist raw apiKey in room.d; store redacted adapter metadata locally
+        adapter_stored = hermes_gateway_adapter_config(
+            hclient.base_url,
+            model,
+            policy,
+            concurrency=1,
+            api_key="",
+            paperclip_url=pclient.base_url,
+        )
 
         mid = prof.get("mid")
         member = room.store.members.get(mid, {}) if mid else {}
@@ -346,7 +362,7 @@ def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=
             "model": model,
             "policy": policy,
             "concurrency": 1,
-            **adapter,
+            **adapter_wire,
         }
         resp = pclient.sync_agent(company_id, spec)
         agent_id = resp.get("agent_id") or (resp.get("agent") or {}).get("id") or f"agent-{pid}"
@@ -365,7 +381,7 @@ def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=
             "added_at": (prev_entry or {}).get("added_at", now_ts),
             "model": model,
             "policy": policy,
-            "adapter": adapter,
+            "adapter": adapter_stored,
             "status": resp.get("status", "active"),
             "approval_required": bool(resp.get("approval_required")),
             "approval_id": resp.get("approval_id") or "",

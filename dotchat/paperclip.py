@@ -57,27 +57,33 @@ class PaperclipError(ValueError):
         self.data = data or {}
 
 
-def hermes_gateway_adapter_config(hermes_url, model, policy, *, secret_ref="HERMES_API_KEY", concurrency=1):
+def hermes_gateway_adapter_config(hermes_url, model, policy, *, secret_ref="HERMES_API_KEY", concurrency=1,
+                                  api_key="", paperclip_url="http://127.0.0.1:3100"):
     """Build Paperclip's official hermes_gateway adapter config with per-run isolation."""
     clean_hermes = validate_private_hermes_url(hermes_url)
     if not isinstance(policy, dict):
         raise PaperclipError("invalid", "Falta la política de aislamiento del perfil.")
     if int(concurrency) != 1:
         raise PaperclipError("invalid", "La concurrencia del piloto debe mantenerse en 1 por perfil.")
+    cfg = {
+        "apiBaseUrl": clean_hermes,
+        "paperclipApiUrl": validate_service_url(paperclip_url or "http://127.0.0.1:3100", allow_private_http=True),
+        "endpoint": clean_hermes,
+        "authSecretRef": secret_ref,
+        "model": model,
+        "sessionKeyStrategy": "run",
+        "kanbanDisabled": True,
+        "concurrency": 1,
+        "memoryScope": policy.get("memory_scope", "none"),
+        "readOnly": bool(policy.get("read_only", True)),
+        "tools": list(policy.get("tools", ["read_only"])),
+        "allowedPaths": list(policy.get("allowed_paths", [])),
+    }
+    if api_key:
+        cfg["apiKey"] = str(api_key).strip()
     return {
         "adapterType": "hermes_gateway",
-        "adapterConfig": {
-            "endpoint": clean_hermes,
-            "authSecretRef": secret_ref,
-            "model": model,
-            "sessionKeyStrategy": "run",
-            "kanbanDisabled": True,
-            "concurrency": 1,
-            "memoryScope": policy.get("memory_scope", "none"),
-            "readOnly": bool(policy.get("read_only", True)),
-            "tools": list(policy.get("tools", ["read_only"])),
-            "allowedPaths": list(policy.get("allowed_paths", [])),
-        },
+        "adapterConfig": cfg,
     }
 
 
@@ -264,6 +270,19 @@ class PaperclipClient:
                     continue
                 meta = ag.get("metadata") if isinstance(ag.get("metadata"), dict) else {}
                 if meta.get("profile_id") == pid or str(ag.get("name", "")).casefold() == str(spec.get("name", "")).casefold():
+                    # Keep existing agent's adapterConfig up to date (e.g., apiBaseUrl/apiKey/paperclipApiUrl)
+                    new_cfg = dict(spec.get("adapterConfig") or {})
+                    if new_cfg and ag.get("id"):
+                        try:
+                            updated = self._request_json(
+                                "PATCH",
+                                f"/api/agents/{quote(str(ag['id']), safe='')}",
+                                {"adapterType": spec.get("adapterType") or "hermes_gateway", "adapterConfig": new_cfg},
+                            )
+                            if isinstance(updated, dict) and updated.get("id"):
+                                ag = updated
+                        except PaperclipError:
+                            pass
                     return {
                         "agent_id": ag["id"],
                         "agent": ag,
