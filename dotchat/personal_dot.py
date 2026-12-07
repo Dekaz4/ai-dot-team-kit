@@ -97,7 +97,7 @@ class Channel:
                 actions.extend(["debate", "revisar"])
                 if self.link:
                     actions.append("preguntar")
-                if delegated(room):
+                if delegated(room) or room.engine() == "paperclip":
                     actions.extend(["buscar", "encargar"])
         events = room.events(32)
         messages = [dict(id=e["id"], autor=e["author"], texto=_excerpt(e["text"]))
@@ -140,7 +140,7 @@ class Channel:
             raw = stream.read(8193)
         check(len(raw) <= 8192, "Indicación demasiado larga.")
         packet = json.loads(raw.decode("utf-8-sig"))
-        check(isinstance(packet, dict) and set(packet) == {"turno", "accion", "texto"}
+        check(isinstance(packet, dict) and set(packet) in ({"turno", "accion", "texto"}, {"turno", "accion", "texto", "id"})
               and self.turn and packet["turno"] == self.turn and snapshot == self.snapshot
               and self.signature == self._signature(),
               "El turno ha cambiado.")
@@ -166,6 +166,23 @@ class Channel:
         message = room.event("Mi Dot", text, coordination=True, personal_dot=True,
                              single_reply=action == "preguntar",
                              dot_request=action in ("revisar", "buscar", "encargar"))
+        if action == "encargar" and room.engine() == "paperclip":
+            from . import paperclip_engine
+            m_file = re.search(r"#([^\s#]+)", text)
+            check(m_file, "Indica el archivo autorizado con #ruta en el encargo para Paperclip.")
+            target_path = m_file.group(1)
+            goal = re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
+            req_id = str(packet.get("id") or "").strip() or None
+            paperclip_engine.submit_request(
+                room,
+                title=goal[:240],
+                criteria=[goal[:400]],
+                path=target_path,
+                request_id=req_id,
+                source_channel="midot",
+            )
+            self.detail = f"Encargo enviado a Paperclip · {target_path} · mensaje {message}"
+            return
         if action != "mensaje":
             sv.route(room, message, text, None, consultation=action in ("revisar", "buscar"),
                      task_request=action == "encargar")

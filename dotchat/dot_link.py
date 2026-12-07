@@ -310,5 +310,8 @@ def run(action, text="", room_id=None, *, request_id=""):
         check(not text, "Buscar no admite instrucciones adicionales.")
     else:
         text = note_text(text)
-    write(path / "decision.json", dict(turno=state["turno"], accion=action, texto=text), exclusive=True)
+    packet = dict(turno=state["turno"], accion=action, texto=text)
+    if request_id:
+        packet["id"] = str(request_id).strip()[:128]
+    write(path / "decision.json", packet, exclusive=True)
     return {"resultado": "Indicación en cola. Consulta estado antes de repetirla."}

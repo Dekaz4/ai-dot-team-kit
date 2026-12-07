@@ -248,12 +248,18 @@ class HermesClient:
             return self._request_json("POST", "/v1/runs", payload, run_id=run_id, idempotency_key=idem)
         except HermesError as exc:
             if exc.kind == "not_found":
-                # OpenAI-compatible fallback when /v1/runs is not exposed by a minimal gateway.
+                # OpenAI-compatible fallback (native Hermes Agent 0.23.x exposes /v1/chat/completions).
+                effective_model = model
+                try:
+                    avail = self.models()
+                    if avail and effective_model not in avail:
+                        effective_model = avail[0]
+                except HermesError:
+                    pass
                 chat_payload = {
-                    "model": model,
+                    "model": effective_model,
                     "messages": messages,
                     "max_tokens": int(max_tokens),
-                    "metadata": {"run_id": run_id, "policy": policy},
                 }
                 resp = self._request_json("POST", "/v1/chat/completions", chat_payload, run_id=run_id, idempotency_key=idem)
                 choices = resp.get("choices") or []

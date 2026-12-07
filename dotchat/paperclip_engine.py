@@ -1,7 +1,11 @@
 """Paperclip + Hermes workflow engine for Dot Chat (single queue, recovery, teams, evidence & integration)."""
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
+import socket
+import subprocess
 import threading
 import time
 from urllib.parse import urlparse
@@ -49,6 +53,67 @@ def _pc(room):
         for k, v in default_paperclip_state().items():
             pc.setdefault(k, v)
     return pc
+
+
+def _port_open(host, port, timeout=0.4):
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_local_services(paperclip_url="http://127.0.0.1:3100", hermes_url="http://127.0.0.1:8642"):
+    """Silently start local Hermes Gateway and Paperclip in background if configured for localhost and not running."""
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    detached = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    started = []
+
+    h_parsed = urlparse(hermes_url or "http://127.0.0.1:8642")
+    if (h_parsed.hostname or "") in ("127.0.0.1", "localhost") and not _port_open("127.0.0.1", h_parsed.port or 8642):
+        local_app = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        hermes_exe = local_app / "hermes" / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
+        if not hermes_exe.is_file():
+            found = shutil.which("hermes")
+            hermes_exe = Path(found) if found else hermes_exe
+        if hermes_exe.is_file():
+            log_path = local_app / "hermes" / "logs" / "dotchat-auto.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                lf = open(log_path, "ab")
+                subprocess.Popen(
+                    [str(hermes_exe), "gateway", "run"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=lf,
+                    creationflags=no_win | detached,
+                    close_fds=True,
+                )
+                started.append("hermes")
+            except OSError:
+                pass
+
+    p_parsed = urlparse(paperclip_url or "http://127.0.0.1:3100")
+    if (p_parsed.hostname or "") in ("127.0.0.1", "localhost") and not _port_open("127.0.0.1", p_parsed.port or 3100):
+        npx_cmd = shutil.which("npx.cmd") if os.name == "nt" else shutil.which("npx")
+        npx_cmd = npx_cmd or shutil.which("npx")
+        if npx_cmd and (Path.home() / ".paperclip").exists():
+            log_path = Path.home() / ".paperclip" / "dotchat-auto.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                lf = open(log_path, "ab")
+                subprocess.Popen(
+                    [npx_cmd, "--yes", "paperclipai", "run"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=lf,
+                    creationflags=no_win | detached,
+                    close_fds=True,
+                )
+                started.append("paperclip")
+            except OSError:
+                pass
+    return started
 
 
 def make_clients(room, *, paperclip_client=None, hermes_client=None):
@@ -205,7 +270,7 @@ def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=
     pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
     _, state = room.state()
     described = teams.describe_team(room, state)
-    company_id = pc.get("company_id") or "default"
+    company_id = pclient.ensure_company(pc.get("company_id") or "")
 
     proj = pclient.ensure_project(
         company_id,
@@ -487,15 +552,16 @@ def submit_request(room, *, title, criteria, path, request_id=None, source_chann
             )
             return {"duplicate": False, "queued": True, "task": active, "queued_item": queued_item, "request_key": req_key}
 
-        if not pc.get("project_id"):
+        if not pc.get("project_id") or not pc.get("company_id"):
             sync_team(room, paperclip_client=pclient, hermes_client=hclient)
         check(not pc.get("pending_approvals"), "Aprueba primero el alta del equipo en Paperclip antes de iniciar una mejora.")
 
         implementer, reviewer = _resolve_roles(pc, room)
         project_id = pc["project_id"]
+        company_id = pc.get("company_id") or ""
 
         # Query Paperclip before creating to protect against local restarts after send
-        found = pclient.find_issue_by_key(project_id, req_key)
+        found = pclient.find_issue_by_key(project_id, req_key, company_id=company_id)
         if found:
             issue = found
         else:
@@ -508,6 +574,7 @@ def submit_request(room, *, title, criteria, path, request_id=None, source_chann
                 idempotency_key=req_key,
                 assignee_id=implementer["agent_id"],
                 reviewer_id=reviewer["agent_id"],
+                company_id=company_id,
                 metadata={
                     "room_id": room.id,
                     "target": target,
@@ -1207,7 +1274,7 @@ def rebuild_cache(room, *, paperclip_client=None):
     pc = _pc(room)
     pclient, _ = make_clients(room, paperclip_client=paperclip_client)
     check(bool(pc.get("project_id")), "Falta project_id de Paperclip en la sala.")
-    listing = pclient.list_issues(pc["project_id"])
+    listing = pclient.list_issues(pc["project_id"], company_id=pc.get("company_id") or "")
     issues = listing.get("issues") or listing.get("items") or []
     active_found = None
     history = []

@@ -118,6 +118,9 @@ class ChatBackend:
         self._last_live_sig = {}
         self._status_cache = {}
         self._files_cache = {}
+        self._pc_workers = set()
+        self._pc_worker_lock = threading.Lock()
+        self._maybe_autostart_services()
         for room in db.rooms.values():
             try:
                 link = dot_link.registered(room)
@@ -126,6 +129,43 @@ class ChatBackend:
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
                 # A moved or unavailable project must not prevent the other rooms opening.
                 continue
+
+    def _maybe_autostart_services(self):
+        """Silently boot local Paperclip & Hermes inside Dot Chat when configured, with zero extra windows."""
+        try:
+            any_pc = any(r.engine() == "paperclip" for r in self.db.rooms.values())
+            _, purl, _ = self.db.get_api_key("paperclip", "DEFAULT")
+            hkey, hurl, _ = self.db.get_api_key("hermes", "DEFAULT")
+            if any_pc or purl or hkey:
+                threading.Thread(
+                    target=paperclip_engine.ensure_local_services,
+                    args=(purl or "http://127.0.0.1:3100", hurl or "http://127.0.0.1:8642"),
+                    daemon=True,
+                ).start()
+        except Exception:
+            pass
+
+    def _drive_paperclip_async(self, room):
+        with self._pc_worker_lock:
+            if room.id in self._pc_workers:
+                return
+            self._pc_workers.add(room.id)
+
+        def _worker():
+            try:
+                paperclip_engine.run_next_turn(room)
+            except Exception as exc:
+                try:
+                    with self.lock:
+                        room.event("Sistema", f"Paperclip detuvo el turno: {str(exc)[:240]}", engine="paperclip")
+                except Exception:
+                    pass
+            finally:
+                with self._pc_worker_lock:
+                    self._pc_workers.discard(room.id)
+                self.broadcast("room_update", {"room_id": room.id})
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def github_request(self, action, body):
         # Never hold the chat supervisor's lock while running network requests.
@@ -477,6 +517,12 @@ class ChatBackend:
                     channel = self.dot_channels.get(room.id)
                     if channel and channel.poll(self.sv):
                         finished = True
+                    if room.engine() == "paperclip":
+                        pc_task = (room.d.get("paperclip") or {}).get("active_task")
+                        if (pc_task and pc_task.get("state") == "ready"
+                                and pc_task.get("phase") in ("execute", "verify")
+                                and not pc_task.get("active_run")):
+                            self._drive_paperclip_async(room)
                     live = self.sv.live_state(room)
                     sig = json.dumps(live, sort_keys=True, ensure_ascii=False)
                     if finished:
@@ -834,7 +880,22 @@ def make_handler(backend, html_renderer):
                     if p == "/api/send":
                         text = (body.get("text") or "").strip()
                         check(text, "Escribe un mensaje")
-                        backend.sv.send(room, text, body.get("reply"))
+                        import re as _re
+                        m_file = _re.search(r"#([^\s#]+)", text)
+                        if room.engine() == "paperclip" and m_file:
+                            room.human(text, body.get("reply"))
+                            target_path = m_file.group(1)
+                            goal = _re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
+                            paperclip_engine.submit_request(
+                                room,
+                                title=goal[:240],
+                                criteria=[goal[:400]],
+                                path=target_path,
+                                request_id=body.get("request_id"),
+                                source_channel="chat",
+                            )
+                        else:
+                            backend.sv.send(room, text, body.get("reply"))
                     elif p == "/api/consult":
                         mode = body.get("mode", "inspect")
                         if mode == "team":
@@ -911,6 +972,8 @@ def make_handler(backend, html_renderer):
                         room.replay()
                     elif p == "/api/engine":
                         room.set_engine(body["engine"], body.get("config"))
+                        if body["engine"] == "paperclip":
+                            backend._maybe_autostart_services()
                     elif p == "/api/paperclip/health":
                         res = paperclip_engine.check_health(room, required_model=body.get("model"))
                         backend.broadcast("room_update", {"room_id": room.id})
