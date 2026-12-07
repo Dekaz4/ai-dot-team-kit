@@ -30,8 +30,9 @@ def _excerpt(text):
 class Channel:
     """The desktop owner explicitly enables one mailbox. No server token leaves the app."""
 
-    def __init__(self, room, link=None, *, standalone=False, accept_commands=True):
+    def __init__(self, room, link=None, *, standalone=False, accept_commands=True, paperclip_chat=None):
         self.room = room
+        self.paperclip_chat = paperclip_chat
         self.link = link
         self.accept_commands = accept_commands
         self.temporary = standalone or not link
@@ -85,7 +86,7 @@ class Channel:
         paused = bool(status["paused"] or d["blocked"])
         from . import paperclip_engine
         pc_view = paperclip_engine.status_view(room) if room.engine() == "paperclip" else None
-        pc_active = (pc_view or {}).get("active_execution")
+        pc_active = pc_view and (pc_view.get("active_execution") or pc_view.get("chat_run"))
         busy = bool(status["running"] or task or d["job"] or d["queue"] or d["work"] or d["pending"] or pc_active)
         if not paused and self.accept_commands:
             actions.append("mensaje")
@@ -164,6 +165,8 @@ class Channel:
         # Consume first. A crash or failed response must not replay a paid operation.
         self.turn = None
         req_id = str(packet.get("id") or "").strip() or None
+        if action != "mensaje":
+            room.adopt_preferred_engine()
         if room.engine() == "paperclip":
             from . import paperclip_engine
             message = room.dekaz_message(
@@ -188,14 +191,18 @@ class Channel:
                 )
                 self.detail = f"Encargo enviado a Paperclip · {target_path} · mensaje {message}"
                 return
-            if action in ("preguntar", "debate"):
-                paperclip_engine.handle_chat_message(
+            if action in ("preguntar", "debate", "revisar", "buscar"):
+                dispatch_chat = self.paperclip_chat or paperclip_engine.handle_chat_message
+                dispatch_chat(
                     room,
                     text=text,
                     author="Dekaz",
                     origin_channel="dekaz",
                     message_id=message,
                     request_id=req_id,
+                    team_discussion=action in ("debate", "revisar", "buscar"),
+                    allow_auto_execute=action == "buscar",
+                    max_hops=0 if action == "preguntar" else 1,
                 )
                 self.detail = f"Conversación enviada a Hermes · {action} · mensaje {message}"
                 return

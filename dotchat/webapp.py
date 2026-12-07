@@ -126,7 +126,7 @@ class ChatBackend:
             try:
                 link = dot_link.registered(room)
                 if link:
-                    self.dot_channels[room.id] = personal_dot.Channel(room, link)
+                    self.dot_channels[room.id] = personal_dot.Channel(room, link, paperclip_chat=self._drive_paperclip_chat_async)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
                 # A moved or unavailable project must not prevent the other rooms opening.
                 continue
@@ -178,7 +178,8 @@ class ChatBackend:
             return {"active": False}
         return self.sv.live_state(room)
 
-    def _drive_paperclip_chat_async(self, room, *, text, author, origin_channel, message_id, request_id, team_discussion=False):
+    def _drive_paperclip_chat_async(self, room, *, text, author, origin_channel, message_id, request_id,
+                                    team_discussion=False, allow_auto_execute=None, max_hops=1):
         def _worker():
             try:
                 paperclip_engine.handle_chat_message(
@@ -189,6 +190,8 @@ class ChatBackend:
                     message_id=message_id,
                     request_id=request_id,
                     team_discussion=team_discussion,
+                    allow_auto_execute=allow_auto_execute,
+                    max_hops=max_hops,
                     on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
                 )
             except Exception as exc:
@@ -215,6 +218,9 @@ class ChatBackend:
                     paperclip_engine.reconcile(room)
                 elif mode == "close":
                     paperclip_engine.orchestrator_auto_close(room)
+                elif mode == "sync":
+                    if room.engine() == "paperclip" and room.engine_idle_check()[0]:
+                        paperclip_engine.sync_team(room)
                 else:
                     paperclip_engine.run_next_turn(room)
             except Exception as exc:
@@ -288,14 +294,15 @@ class ChatBackend:
             check(action in ("enable", "disable", "status", "persist"), "Acción de coordinación desconocida.")
             channel = self.dot_channels.get(room_id)
             if action == "enable" and not channel:
-                channel = personal_dot.Channel(room, dot_link.registered(room))
+                channel = personal_dot.Channel(
+                    room, dot_link.registered(room), paperclip_chat=self._drive_paperclip_chat_async)
                 self.dot_channels[room_id] = channel
             if action == "persist":
                 check(channel, "Activa primero el canal en esta sala.")
                 if not channel.link:
                     link = dot_link.enable(self.db.home, room_id, room.root, room.status()["target"])
                     try:
-                        permanent = personal_dot.Channel(room, link)
+                        permanent = personal_dot.Channel(room, link, paperclip_chat=self._drive_paperclip_chat_async)
                     except Exception:
                         (dot_link.folder(room_id) / "link.json").unlink(missing_ok=True)
                         raise
@@ -915,6 +922,9 @@ def make_handler(backend, html_renderer):
                             if room:
                                 room.attach(mid)
                         if room:
+                            if room.engine() == "paperclip":
+                                room.d["paperclip"]["team_synced"] = False
+                                room.save()
                             backend.broadcast("room_update", {"room_id": room.id})
                         return self._json(backend.bootstrap(room.id if room else None))
 
@@ -929,6 +939,9 @@ def make_handler(backend, html_renderer):
                     if p == "/api/agents/detach":
                         room = backend.db.rooms[body["room_id"]]
                         room.detach(body["mid"])
+                        if room.engine() == "paperclip":
+                            room.d["paperclip"]["team_synced"] = False
+                            room.save()
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json(backend.bootstrap(room.id))
 
@@ -950,6 +963,8 @@ def make_handler(backend, html_renderer):
                     if p == "/api/send":
                         text = (body.get("text") or "").strip()
                         check(text, "Escribe un mensaje")
+                        if room.adopt_preferred_engine():
+                            backend._maybe_autostart_services()
                         if room.engine() == "paperclip":
                             req_id = body.get("request_id")
                             msg_id = room.human(text, body.get("reply"), request_id=req_id)
@@ -975,6 +990,8 @@ def make_handler(backend, html_renderer):
                             backend.sv.send(room, text, body.get("reply"))
                     elif p == "/api/consult":
                         mode = body.get("mode", "inspect")
+                        if room.adopt_preferred_engine():
+                            backend._maybe_autostart_services()
                         prompt_text = (
                             "@equipo Revisemos juntos el estado actual y propongamos mejoras concretas."
                             if mode == "team"
@@ -992,6 +1009,7 @@ def make_handler(backend, html_renderer):
                                 message_id=msg_id,
                                 request_id=None,
                                 team_discussion=True,
+                                allow_auto_execute=mode == "search",
                             )
                         else:
                             backend.sv.send(room, prompt_text)
@@ -1023,6 +1041,10 @@ def make_handler(backend, html_renderer):
                                 return self._json({"team_budget": {"current": exc.budget, "minimum": exc.minimum}})
                             # Planning points only. Keep the provider, round limits and user keys unchanged.
                             teams.reassess(room, objective, capacity=exc.minimum, configure_agents=True)
+                        if room.engine() == "paperclip":
+                            room.d["paperclip"]["team_synced"] = False
+                            room.save()
+                            backend._drive_paperclip_async(room, mode="sync")
                     elif p == "/api/work/cancel":
                         automation.cancel_permission(room, body["sha"], body["path"])
                     elif p == "/api/work/retry":
@@ -1062,7 +1084,7 @@ def make_handler(backend, html_renderer):
                     elif p == "/api/work/replay":
                         room.replay()
                     elif p == "/api/engine":
-                        room.set_engine(body["engine"], body.get("config"))
+                        room.set_engine(body["engine"], body.get("config"), explicit=True)
                         if body["engine"] == "paperclip":
                             backend._maybe_autostart_services()
                     elif p == "/api/paperclip/health":
@@ -1070,6 +1092,9 @@ def make_handler(backend, html_renderer):
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"health": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/sync":
+                        if room.engine() != "paperclip":
+                            room.set_engine("paperclip", explicit=True)
+                            backend._maybe_autostart_services()
                         res = paperclip_engine.sync_team(room, write_team_md=body.get("write_team_md") is True)
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"sync": res, "room": backend.serialize_room(room)})

@@ -512,7 +512,26 @@ class StoreDB:
 
     # --- Project Registration & 1-Click Auto-Onboarding ---
 
-    def register(self, path):
+    def preferred_workflow_engine(self):
+        """Use the configured workflow for newly linked projects."""
+        if any(room.engine() == "paperclip" for room in self.rooms.values()):
+            return "paperclip"
+        credential, url, _ = self.get_api_key("hermes")
+        return "paperclip" if credential or url else "dotkit"
+
+    def _paperclip_endpoints(self, existing=None):
+        defaults = default_paperclip_state()
+        endpoints = {}
+        for provider, setting in (("paperclip", "base_url"), ("hermes", "hermes_url")):
+            if existing and existing.get(setting) not in (None, "", defaults[setting]):
+                continue
+            _, url, _ = self.get_api_key(provider)
+            if url:
+                endpoints[setting] = url
+        return endpoints
+
+    def register(self, path, *, engine="dotkit"):
+        check(engine in VALID_ENGINES, "Motor de proyecto no válido")
         root, common = canonical(path)
         check(all(item.d["common"] != common for item in self.rooms.values()), "Proyecto ya registrado")
         check(not self.home.is_relative_to(Path(root)), "Guarda los datos fuera del repositorio")
@@ -536,8 +555,8 @@ class StoreDB:
             tools=0,
             queue=[],
             stamp=0,
-            engine="dotkit",
-            paperclip=default_paperclip_state(),
+            engine=engine,
+            paperclip={**default_paperclip_state(), **(self._paperclip_endpoints() if engine == "paperclip" else {})},
         )
         room = Room(self, d)
         room.event("Sistema", "Grupo vinculado a " + state["project"] + " · estado Git local validado")
@@ -552,11 +571,13 @@ class StoreDB:
 
     def create_chat_for_project(self, path, title="", *, engine="paperclip", attach_starter_team=True):
         """Create an additional independent chat room for an existing repository (sharing 1-active-task-per-repo limit)."""
+        engine = engine if engine in VALID_ENGINES else "paperclip"
         root, common = canonical(path)
         check(not self.home.is_relative_to(Path(root)), "Guarda los datos fuera del repositorio")
         oid, _ = Store(root).load()
         if oid is None:
-            return self.register_or_adopt(root, project_name=title, attach_starter_team=attach_starter_team)
+            return self.register_or_adopt(root, project_name=title, attach_starter_team=attach_starter_team,
+                                          engine=engine)
         state = dispatch(root, "validate")
         base_name = (title or "").strip()[:120] or f"{state['project']} · Sala {sum(1 for r in self.rooms.values() if r.d['common'] == common) + 1}"
         d = dict(
@@ -578,8 +599,8 @@ class StoreDB:
             tools=0,
             queue=[],
             stamp=0,
-            engine=engine if engine in VALID_ENGINES else "paperclip",
-            paperclip=default_paperclip_state(),
+            engine=engine,
+            paperclip={**default_paperclip_state(), **(self._paperclip_endpoints() if engine == "paperclip" else {})},
         )
         room = Room(self, d)
         room.event("Sistema", "Sala independiente creada para " + state["project"], technical=True)
@@ -588,7 +609,7 @@ class StoreDB:
             self.ensure_starter_team(room)
         return room
 
-    def register_or_adopt(self, path, project_name="", attach_starter_team=True, objective=""):
+    def register_or_adopt(self, path, project_name="", attach_starter_team=True, objective="", *, engine=None):
         from . import teams
         root, common = canonical(path)
         check(not self.home.is_relative_to(Path(root)), "Guarda los datos fuera del repositorio")
@@ -601,13 +622,15 @@ class StoreDB:
                 elif existing.d.get("managed_team"):
                     self.ensure_starter_team(existing)
             return existing
+        engine = self.preferred_workflow_engine() if engine is None else engine
+        check(engine in VALID_ENGINES, "Motor de proyecto no válido")
         oid, _ = Store(root).load()
         if oid is None:
             branch = git(root, "symbolic-ref", "--short", "HEAD")
             snap = dispatch(root, "inspect", target=branch)
             brief = teams.build_brief(root, project_name, snap, branch, objective=objective)
             dispatch(root, "adopt", {"op": "alta-auto-" + uid()[:10], "brief": brief})
-        room = self.register(root)
+        room = self.register(root, engine=engine)
         if attach_starter_team:
             self.ensure_starter_team(room)
         return room
@@ -726,7 +749,22 @@ class Room:
     def engine(self):
         return self.d.get("engine", "dotkit")
 
-    def engine_idle_check(self):
+    def adopt_preferred_engine(self):
+        """Move untouched, idle legacy rooms to the configured Paperclip workflow."""
+        if (self.engine() != "dotkit" or self.d.get("engine_explicit") or self.d.get("draft")
+                or self.store.preferred_workflow_engine() != "paperclip"):
+            return False
+        if self.db.execute(
+                "select 1 from events where room=? and json_extract(body,'$.engine_switch')='dotkit' limit 1",
+                (self.id,)).fetchone():
+            return False
+        try:
+            self.set_engine("paperclip", self.store._paperclip_endpoints(self.d["paperclip"]), require_repo=True)
+        except ValueError:
+            return False
+        return True
+
+    def engine_idle_check(self, *, require_repo=False):
         """Return (ok, reason) indicating whether this project can safely switch workflow engines."""
         d = self.d
         if d.get("pending"):
@@ -751,16 +789,17 @@ class Room:
             if st.get("task") or st.get("running") or st.get("paused"):
                 return False, "Existe una tarea o pausa abierta en el estado Git de DotKit. Ciérrala antes de cambiar de motor."
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
-            pass
+            if require_repo:
+                return False, "No se pudo comprobar el estado Git de la sala."
         return True, ""
 
-    def set_engine(self, engine, config=None):
+    def set_engine(self, engine, config=None, *, explicit=False, require_repo=False):
         """Switch project workflow engine strictly between tasks, preserving full history."""
         engine = (engine or "").strip().lower()
         check(engine in VALID_ENGINES, f"Motor no válido. Usa uno de: {', '.join(VALID_ENGINES)}")
         prev = self.engine()
         if engine != prev:
-            ok, reason = self.engine_idle_check()
+            ok, reason = self.engine_idle_check(require_repo=require_repo)
             check(ok, reason)
         pc = self.d.setdefault("paperclip", default_paperclip_state())
         if isinstance(config, dict):
@@ -774,6 +813,8 @@ class Room:
                 pc["project_id"] = config["project_id"].strip()[:128]
             pc["session_key_strategy"] = "run"
             pc["kanban_disabled"] = True
+        if explicit:
+            self.d["engine_explicit"] = True
         if engine != prev:
             self.d["engine"] = engine
             label = (

@@ -1966,8 +1966,8 @@ function renderDrawer(r) {
   const pcCardHtml = `
     <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
       <div style="display:flex;justify-content:space-between;align-items:center;font-weight:700;color:var(--ink);font-size:12.5px;margin-bottom:6px">
-        <span>Motor unificado</span>
-        <span class="sender-badge">Paperclip + Hermes</span>
+        <span>Motor de esta sala</span>
+        <span class="sender-badge">${r.engine === "paperclip" ? "Paperclip + Hermes" : "DotKit local"}</span>
       </div>
       <div style="font-size:11.5px;line-height:1.45;margin-bottom:6px">
         <div>Disponibles: <strong>${(pc.available_profiles || []).length}</strong> · En tarea: <strong>${(pc.task_participants || []).length}</strong> · En curso: <strong>${pcExec ? esc(pcExec.phase + " (" + pcExec.owner + ")") : (pc.chat_run ? esc("chat (" + pc.chat_run.agent + ")") : "ninguna")}</strong></div>
@@ -1977,7 +1977,7 @@ function renderDrawer(r) {
         <button class="icon-pill" onclick="createNewProjectChat()">💬 Nuevo chat</button>
         <button class="icon-pill" onclick="createLocalBackup()">💾 Respaldo</button>
         <button class="icon-pill" onclick="paperclipAction('health')">🩺 Salud</button>
-        <button class="icon-pill" onclick="paperclipAction('sync')">🔄 Sincronizar</button>
+        <button class="icon-pill" onclick="paperclipAction('sync')">${r.engine === "paperclip" ? "Sincronizar equipo" : "Activar Paperclip + Hermes"}</button>
         ${(pc.pending_approvals || []).length ? `<button class="icon-pill" onclick="paperclipAction('approve-onboarding')">✅ Aprobar alta</button>` : ""}
         ${pcExec && ["paused", "blocked", "retry_pending"].includes(pcExec.state) ? `<button class="icon-pill" onclick="paperclipAction('resume')">▶ Reanudar</button>` : ""}
         ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>` : ""}

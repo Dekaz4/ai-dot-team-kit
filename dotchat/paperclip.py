@@ -58,7 +58,7 @@ class PaperclipError(ValueError):
 
 
 def hermes_gateway_adapter_config(hermes_url, model, policy, *, secret_ref="HERMES_API_KEY", concurrency=1,
-                                  api_key="", paperclip_url="http://127.0.0.1:3100"):
+                                  api_key="", paperclip_url="http://127.0.0.1:3100", instructions=""):
     """Build Paperclip's official hermes_gateway adapter config with per-run isolation."""
     clean_hermes = validate_private_hermes_url(hermes_url)
     if not isinstance(policy, dict):
@@ -78,7 +78,11 @@ def hermes_gateway_adapter_config(hermes_url, model, policy, *, secret_ref="HERM
         "readOnly": bool(policy.get("read_only", True)),
         "tools": list(policy.get("tools", ["read_only"])),
         "allowedPaths": list(policy.get("allowed_paths", [])),
+        # The gateway adapter forwards the model through payloadTemplate.
+        "payloadTemplate": {"model": model},
     }
+    if instructions:
+        cfg["instructions"] = instructions
     if api_key:
         cfg["apiKey"] = str(api_key).strip()
     return {
@@ -93,6 +97,13 @@ def _opener():
 
 def _is_uuid(value):
     return isinstance(value, str) and bool(_UUID_RE.fullmatch(value.strip()))
+
+
+def _workspace_key(path):
+    value = str(path or "").strip()
+    if re.match(r"^[a-z]:[/\\]|^[/\\]{2}", value, re.I):
+        return value.replace("\\", "/").rstrip("/").casefold()
+    return value.rstrip("/") or value
 
 
 def _native_role(profile_id, role_kind="execute"):
@@ -216,29 +227,32 @@ class PaperclipClient:
 
     def ensure_project(self, company_id, name, repo_root, meta=None):
         cid = self.ensure_company(company_id)
+        norm_root = _workspace_key(repo_root)
+        description_prefix = "Dot Chat repo: "
         # First check existing projects on native Paperclip to stay strictly idempotent
         try:
             listed = self._request_json("GET", f"/api/companies/{quote(cid, safe='')}/projects")
             items = listed.get("items") if isinstance(listed.get("items"), list) else listed.get("projects", [])
-            norm_root = str(repo_root or "").strip().lower()
             for proj in items:
                 if not isinstance(proj, dict):
                     continue
                 workspaces = proj.get("workspaces") or []
                 primary_ws = proj.get("primaryWorkspace") or {}
-                cwds = [str(w.get("cwd", "")).strip().lower() for w in [*workspaces, primary_ws] if isinstance(w, dict)]
-                if norm_root and (norm_root in cwds or norm_root in str(proj.get("description") or "").lower()):
+                cwds = [_workspace_key(w.get("cwd")) for w in [*workspaces, primary_ws] if isinstance(w, dict)]
+                description = str(proj.get("description") or "")
+                described_cwd = description.removeprefix(description_prefix) if description.startswith(description_prefix) else ""
+                if norm_root and (norm_root in cwds or norm_root == _workspace_key(described_cwd)):
                     return proj
-                if proj.get("name") == name:
+                if not norm_root and proj.get("name") == name:
                     return proj
         except PaperclipError as exc:
             if exc.kind != "not_found":
                 raise
 
-        idem_hash = hashlib.sha256(f"{cid}:{repo_root}".encode("utf-8")).hexdigest()[:24]
+        idem_hash = hashlib.sha256(f"{cid}:{norm_root}".encode("utf-8")).hexdigest()[:24]
         payload = {
             "name": name,
-            "description": f"Dot Chat repo: {repo_root}",
+            "description": description_prefix + str(repo_root),
             "status": "in_progress",
             "idempotencyKey": f"dotchat-proj-{idem_hash}",
             "workspace": {
@@ -260,89 +274,95 @@ class PaperclipClient:
 
     def sync_agent(self, company_id, spec):
         cid = self.ensure_company(company_id)
-        pid = spec.get("profile_id") or spec.get("name", "agent")
-        # Try native Paperclip GET /api/companies/{cid}/agents first
+        pid = spec["profile_id"]
+        room_id = spec.get("room_id")
+        if not isinstance(room_id, str) or not room_id:
+            raise PaperclipError("invalid", "Falta la identidad de la sala para sincronizar este agente.")
+        member_id = spec.get("member_id")
+        scoped_role = f"member:{member_id}" if member_id else f"profile:{pid}"
+        identity = hashlib.sha256(f"{room_id}\0{scoped_role}".encode("utf-8")).hexdigest()
+        idem_key = f"agent:{cid}:{identity}"
+        capabilities = "\n".join(filter(None, (
+            spec.get("responsibility"), spec.get("deliverable"),
+            ", ".join(spec.get("skills") or []),
+        ))) or spec.get("reason") or f"Perfil {pid}"
+        metadata = {
+            "profile_id": pid,
+            "role_kind": spec.get("role_kind", "execute"),
+            "source": "dotchat",
+            "dotchat_room_id": room_id,
+            "dotchat_project_id": spec.get("project_id"),
+            "dotchat_member_id": member_id,
+            "dotchat_role_profile_id": spec.get("role_profile_id") or pid,
+            "dotchat_requested_provider": spec.get("provider", "openai"),
+            "dotchat_identity": identity,
+            "dotchat_requested_model": spec.get("requested_model", "auto"),
+        }
+        fields = {
+            "name": spec.get("name") or pid,
+            "role": _native_role(spec.get("role_profile_id") or pid, spec.get("role_kind", "execute")),
+            "title": spec.get("role") or pid,
+            "capabilities": capabilities[:500],
+            "adapterType": spec.get("adapterType") or "hermes_gateway",
+            "adapterConfig": dict(spec.get("adapterConfig") or {}),
+        }
+        collection = f"/api/companies/{quote(cid, safe='')}/agents"
         try:
-            listed = self._request_json("GET", f"/api/companies/{quote(cid, safe='')}/agents")
-            items = listed.get("items") if isinstance(listed.get("items"), list) else listed.get("agents", [])
-            for ag in items:
-                if not isinstance(ag, dict):
-                    continue
-                meta = ag.get("metadata") if isinstance(ag.get("metadata"), dict) else {}
-                if meta.get("profile_id") == pid or str(ag.get("name", "")).casefold() == str(spec.get("name", "")).casefold():
-                    # Keep existing agent's adapterConfig up to date (e.g., apiBaseUrl/apiKey/paperclipApiUrl)
-                    new_cfg = dict(spec.get("adapterConfig") or {})
-                    if new_cfg and ag.get("id"):
-                        try:
-                            updated = self._request_json(
-                                "PATCH",
-                                f"/api/agents/{quote(str(ag['id']), safe='')}",
-                                {"adapterType": spec.get("adapterType") or "hermes_gateway", "adapterConfig": new_cfg},
-                            )
-                            if isinstance(updated, dict) and updated.get("id"):
-                                ag = updated
-                        except PaperclipError:
-                            pass
-                        if ag.get("lifecycleState") not in ("ready", "active", None):
-                            try:
-                                retried = self._request_json("POST", f"/api/agents/{quote(str(ag['id']), safe='')}/lifecycle/retry", {})
-                                if isinstance(retried, dict) and retried.get("id"):
-                                    ag = retried
-                            except PaperclipError:
-                                pass
-                    return {
-                        "agent_id": ag["id"],
-                        "agent": ag,
-                        "status": ag.get("status", "active"),
-                        "approval_required": ag.get("status") == "pending_approval",
-                        "approval_id": ag.get("approvalId") or "",
-                    }
-            # Create native Paperclip agent
-            native_payload = {
-                "name": spec.get("name") or pid,
-                "role": _native_role(pid, spec.get("role_kind", "execute")),
-                "title": spec.get("role") or pid,
-                "capabilities": (spec.get("reason") or spec.get("deliverable") or f"Perfil {pid}")[:500],
-                "adapterType": spec.get("adapterType") or "hermes_gateway",
-                "adapterConfig": dict(spec.get("adapterConfig") or {}),
-                "budgetMonthlyCents": 0,
-                "metadata": {
-                    "profile_id": pid,
-                    "role_kind": spec.get("role_kind", "execute"),
-                    "source": "dotchat",
-                },
-            }
-            created = self._request_json(
-                "POST",
-                f"/api/companies/{quote(cid, safe='')}/agents",
-                native_payload,
-                idempotency_key=f"agent:{cid}:{pid}",
-            )
-            ag_obj = created.get("agent") if isinstance(created.get("agent"), dict) else created
-            if ag_obj.get("id") and ag_obj.get("lifecycleState") not in ("ready", "active", None, "pending_approval"):
-                try:
-                    retried = self._request_json("POST", f"/api/agents/{quote(str(ag_obj['id']), safe='')}/lifecycle/retry", {})
-                    if isinstance(retried, dict) and retried.get("id"):
-                        ag_obj = retried
-                except PaperclipError:
-                    pass
-            return {
-                "agent_id": ag_obj.get("id") or created.get("agent_id") or f"agent-{pid}",
-                "agent": ag_obj,
-                "status": ag_obj.get("status", "active"),
-                "approval_required": bool(created.get("approval_required") or ag_obj.get("status") == "pending_approval"),
-                "approval_id": created.get("approval_id") or (created.get("approval") or {}).get("id") or "",
-            }
+            listed = self._request_json("GET", collection)
         except PaperclipError as exc:
             if exc.kind != "not_found":
                 raise
-        # Fallback to /agents/sync for mock/legacy servers
-        return self._request_json(
-            "POST",
-            f"/api/companies/{quote(cid, safe='')}/agents/sync",
-            spec,
-            idempotency_key=f"agent:{cid}:{pid}",
+            # Lightweight servers can key this endpoint by profile_id instead of the request header.
+            synced = self._request_json(
+                "POST", collection + "/sync",
+                {**spec, "profile_id": "dotchat-" + identity[:32], "metadata": metadata},
+                idempotency_key=idem_key,
+            )
+            if not (synced.get("agent_id") or (synced.get("agent") or {}).get("id")):
+                raise PaperclipError("uncertain", "Paperclip no devolvió la identidad del agente de la sala.")
+            return synced
+
+        items = listed.get("items") if isinstance(listed.get("items"), list) else listed.get("agents", [])
+        for ag in items:
+            if not isinstance(ag, dict):
+                continue
+            meta = ag.get("metadata") if isinstance(ag.get("metadata"), dict) else {}
+            if (meta.get("source") == "dotchat" and meta.get("dotchat_room_id") == room_id
+                    and meta.get("dotchat_identity") == identity and ag.get("id")):
+                agent_path = f"/api/agents/{quote(str(ag['id']), safe='')}"
+                updated = self._request_json("PATCH", agent_path, {**fields, "metadata": {**meta, **metadata}})
+                agent = updated if isinstance(updated, dict) and updated.get("id") else ag
+                return self._synced_agent(agent)
+
+        created = self._request_json(
+            "POST", collection, {**fields, "budgetMonthlyCents": 0, "metadata": metadata}, idempotency_key=idem_key,
         )
+        agent = created.get("agent") if isinstance(created.get("agent"), dict) else created
+        return self._synced_agent(agent, created)
+
+    def _synced_agent(self, agent, response=None):
+        response = response or {}
+        agent_id = agent.get("id") or response.get("agent_id")
+        if not agent_id:
+            raise PaperclipError("uncertain", "Paperclip no devolvió la identidad del agente de la sala.")
+        status = agent.get("status", "active")
+        pending = status == "pending_approval" or bool(response.get("approval_required"))
+        if not pending and agent.get("lifecycleState") not in ("ready", "active", None, "pending_approval"):
+            try:
+                retried = self._request_json("POST", f"/api/agents/{quote(str(agent_id), safe='')}/lifecycle/retry", {})
+                if isinstance(retried, dict) and retried.get("id") == agent_id:
+                    agent = retried
+                    status = agent.get("status", status)
+            except PaperclipError:
+                pass
+        return {
+            "agent_id": agent_id,
+            "agent": agent,
+            "status": status,
+            "approval_required": pending,
+            "approval_id": response.get("approval_id") or (response.get("approval") or {}).get("id")
+            or agent.get("approvalId") or "",
+        }
 
     def approve_onboarding(self, company_id, approval_id, approved_by="local-operator"):
         cid = self.ensure_company(company_id)
