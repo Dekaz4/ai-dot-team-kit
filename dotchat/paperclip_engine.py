@@ -1700,6 +1700,27 @@ _PROCEED_RE = re.compile(
     r"^(?:@?master[\s_-]*ia[,:\s]+)?(?:dale|hazlo|adelante|aplica(?: eso|lo| los cambios)?|implementa(?: eso|lo| los cambios)?|ejecuta(?: eso|lo| lo acordado)?|ponlo en marcha|procede|sigue adelante|adelante con ello)[.!?\s]*$",
     re.I,
 )
+_AUTONOMOUS_ACTION_RE = re.compile(
+    r"(?i)\b(?:busca mejoras|mejora(?:r|lo|s)?|arregla(?:r|lo)?|corrige|corregir|actualiza(?:r|lo)?|optimiza(?:r|lo)?|a[ñn]ade|a[ñn]adir|implementa(?:r|lo)?|aplica(?:r|lo)?|limpia(?:r|lo)?|refactoriza(?:r)?)\b"
+)
+_PURE_QUESTION_RE = re.compile(
+    r"(?i)^\s*¿?(?:c[oó]mo|d[oó]nde|por qu[eé]|cu[aá]l(?:es)?|qu[eé] hace|qu[eé] pasa|expl[ií]came)\b"
+)
+
+
+def assess_proposal_importance(path, title, criteria=None):
+    """Decide before starting whether a planned improvement is 'important/large' and needs MASTER approval first."""
+    reasons = []
+    combined = " ".join([str(path or ""), str(title or ""), " ".join(str(c) for c in (criteria or []))])
+    if _PERMISSION_PATTERNS.search(str(path or "")) or _PERMISSION_PATTERNS.search(combined):
+        reasons.append("Afecta a permisos, autenticación, seguridad o credenciales.")
+    if _DESTRUCTIVE_PATTERNS.search(combined) or re.search(r"(?i)\b(?:borra(?:r)? datos|eliminar tabla|reset --hard|force push|destruir)\b", combined):
+        reasons.append("Puede implicar pérdida de datos u operación destructiva.")
+    if re.search(r"(?i)\b(?:publica(?:r)? en github|git push|sube a github|haz push|despliega|deploy|release p[úu]blico)\b", combined):
+        reasons.append("Implica publicación externa o despliegue.")
+    if re.search(r"(?i)\b(?:varios archivos|todo el repositorio|arquitectura completa|reescribir todo)\b", combined):
+        reasons.append("Implica una ampliación sustancial del alcance.")
+    return bool(reasons), reasons
 
 
 def orchestrator_announce(room, text, *, reply=None, evidence=None, key=None):
@@ -2102,32 +2123,73 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
         chat_ledger[dedup_key] = {"at": int(time.time()), "replies": [r["event_id"] for r in replies]}
         room.save()
 
-    # After a multi-agent team discussion, MASTER IA summarizes the actionable proposal so 'dale'/'hazlo' can execute it immediately
+    # After a multi-agent team discussion, MASTER IA decides autonomously whether to launch immediately or ask MASTER
+    wants_auto_exec = bool(
+        (team_discussion or (_AUTONOMOUS_ACTION_RE.search(text or "") and not _PURE_QUESTION_RE.search(text or "")))
+        and not pc.get("active_task")
+    )
     if is_team_ask and replies and not pc.get("active_task"):
         combined_replies = "\n".join(r["text"] for r in replies)
         detected = _detect_mentioned_file(text + "\n" + combined_replies, repo_files)
         if detected:
             summary_line = replies[0]["text"].splitlines()[0][:200]
+            prop_title = f"Aplicar mejora prioritaria acordada en {detected}: {summary_line}"
+            prop_criteria = [
+                f"Aplicar los cambios prioritarios acordados sobre {detected}",
+                "Mantener intacto el contenido ajeno al encargo y pasar validación independiente",
+            ]
             pc["last_proposal"] = {
                 "path": detected,
-                "title": f"Aplicar mejora prioritaria acordada en {detected}: {summary_line}",
-                "criteria": [
-                    f"Aplicar los cambios prioritarios acordados sobre {detected}",
-                    "Mantener intacto el contenido ajeno al encargo y pasar validación independiente",
-                ],
+                "title": prop_title,
+                "criteria": prop_criteria,
                 "based_on": replies[-1]["event_id"],
                 "at": int(time.time()),
             }
             room.save()
             imp, rev = _resolve_roles(pc, room)
-            orchestrator_announce(
-                room,
-                f"Acuerdo listo sobre `{detected}` entre **@{imp['name']}** y **@{rev['name']}**. "
-                "Di **«dale»** o **«hazlo»** y coordino la edición, revisión independiente e integración local automáticamente.",
-                reply=replies[-1]["event_id"],
-                evidence={"kind": "proposal_ready", "file": detected},
-                key=f"pc-orch-prop-{replies[-1]['event_id']}",
-            )
+            is_important, imp_reasons = assess_proposal_importance(detected, text + " " + prop_title, prop_criteria)
+
+            if wants_auto_exec and not is_important:
+                sub = submit_request(
+                    room,
+                    title=prop_title[:240],
+                    criteria=prop_criteria,
+                    path=detected,
+                    message_id=message_id,
+                    source_channel=origin_channel,
+                    paperclip_client=paperclip_client,
+                    hermes_client=hclient,
+                )
+                if not sub.get("duplicate") and not sub.get("queued"):
+                    task = sub["task"]
+                    pc["last_proposal"] = None
+                    room.save()
+                    orchestrator_announce(
+                        room,
+                        f"He evaluado el acuerdo sobre `{detected}` como **cambio pequeño y seguro**. "
+                        f"Lanzo el encargo automáticamente (`{task['issue_id'][:8]}`, **@{imp['name']}** → **@{rev['name']}**) hasta la integración verificada.",
+                        reply=replies[-1]["event_id"],
+                        evidence={"kind": "auto_launch", "issue_id": task["issue_id"], "file": detected, "revision": task["base_sha"]},
+                        key=f"pc-orch-auto-{task['issue_id']}",
+                    )
+            elif is_important:
+                orchestrator_announce(
+                    room,
+                    f"El cambio propuesto sobre `{detected}` es **importante**: {' '.join(imp_reasons)} "
+                    "Me detengo aquí y espero tu aprobación explícita como **👑 MASTER** (escribe **«dale»** si quieres que lo ejecute).",
+                    reply=replies[-1]["event_id"],
+                    evidence={"kind": "proposal_needs_master", "file": detected},
+                    key=f"pc-orch-imp-{replies[-1]['event_id']}",
+                )
+            else:
+                orchestrator_announce(
+                    room,
+                    f"Acuerdo listo sobre `{detected}` entre **@{imp['name']}** y **@{rev['name']}**. "
+                    "Si quieres que lo aplique de forma autónoma, di **«dale»** o pídeme directamente que mejore el archivo.",
+                    reply=replies[-1]["event_id"],
+                    evidence={"kind": "proposal_ready", "file": detected},
+                    key=f"pc-orch-prop-{replies[-1]['event_id']}",
+                )
             if callable(on_progress):
                 try:
                     on_progress()

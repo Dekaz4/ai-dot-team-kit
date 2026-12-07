@@ -308,26 +308,33 @@ class AutonomousRoomsTests(unittest.TestCase):
         )
         self.assertTrue(ok["integrated"])
 
-    # 6. MASTER IA local orchestrator: proposal after debate -> 'dale' launches Paperclip -> auto-closes small verified change
+    # 6. MASTER IA autonomous orchestrator: auto-launches small improvements without 'dale', stops for MASTER on important ones
     def test_6_master_ia_orchestrator_proposal_dale_and_auto_close(self):
-        m_ask = self.room.human("Que mejorarias?")
+        # Case A: Important proposal (mentions auth/permissions/external push) -> stops and waits for MASTER!
+        m_imp = self.room.human("Actualiza permisos de auth y haz push a GitHub")
         seq = {"n": 0}
-        def debate_hermes(body):
+        def debate_imp(body):
             seq["n"] += 1
-            if seq["n"] == 1:
+            return {"state": "completed", "finish_reason": "stop", "text": "Cambiaría permisos de auth en app.py y haría git push.", "usage": {"total_tokens": 20}}
+
+        self.hermes_srv.next_response = debate_imp
+        paperclip_engine.handle_chat_message(self.room, text="Actualiza permisos de auth y haz push a GitHub", author="MASTER", message_id=m_imp, team_discussion=True)
+        self.assertIsNone(self.room.d["paperclip"]["active_task"])
+        self.assertTrue(any(e["author"] == "MASTER IA" and "importante" in e["text"].lower() for e in self.room.events(20)))
+
+        # Case B: Small safe improvement -> MASTER IA auto-launches WITHOUT waiting for 'dale'!
+        m_small = self.room.human("Busca mejoras en este proyecto")
+        seq2 = {"n": 0}
+        def debate_small(body):
+            seq2["n"] += 1
+            if seq2["n"] == 1:
                 return {"state": "completed", "finish_reason": "stop", "text": "Mejoraría el saludo en app.py añadiendo exclamación.", "usage": {"total_tokens": 20}}
             return {"state": "completed", "finish_reason": "stop", "text": "De acuerdo, cambio limpio y acotado en app.py.", "usage": {"total_tokens": 20}}
 
-        self.hermes_srv.next_response = debate_hermes
-        paperclip_engine.handle_chat_message(self.room, text="Que mejorarias?", author="MASTER", message_id=m_ask, team_discussion=True)
-        self.assertEqual((self.room.d["paperclip"].get("last_proposal") or {}).get("path"), "app.py")
-        self.assertTrue(any(e["author"] == "MASTER IA" for e in self.room.events(20)))
-
-        # MASTER simply writes "dale" (no #file!) -> MASTER IA launches Paperclip task automatically
-        m_dale = self.room.human("dale")
-        orch = paperclip_engine.orchestrate_from_chat(self.room, text="dale", author="MASTER", message_id=m_dale)
-        self.assertIsNotNone(orch)
-        self.assertEqual(orch["action"], "submitted")
+        self.hermes_srv.next_response = debate_small
+        paperclip_engine.handle_chat_message(self.room, text="Busca mejoras en este proyecto", author="MASTER", message_id=m_small, team_discussion=True)
+        # Task was auto-launched immediately without needing 'dale'!
+        self.assertIsNotNone(self.room.d["paperclip"]["active_task"])
         self.assertEqual(self.room.d["paperclip"]["active_task"]["path"], "app.py")
 
         # Execute -> Approve -> MASTER IA auto-closes small verified change!
