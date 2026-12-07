@@ -70,6 +70,7 @@ assert.deepEqual(calls.pop(), ["auto",{authorize:true,sha:a.sha,path:a.path}]);
 a.status="close"; a.can_integrate=true; a.diff="+<script>alert(1)"; a.tests="Comprobación estática";
 assert.match(workPanel(r,true), /Integrar en release/);
 assert.match(workPanel(r,false), /Pedir ajustes/);
+assert.match(workPanel(r,true), /data-work="stop"/);
 runWorkButton("integrate");
 assert.equal(calls.length,0);
 assert.doesNotMatch(document.getElementById("decisionDetail").innerHTML, /<script>/);
@@ -84,13 +85,35 @@ document.getElementById("decisionText").value = "Corregir la prueba";
 await confirmDecision();
 assert.deepEqual(calls.pop(), ["changes",{sha:a.sha,reason:"Corregir la prueba"}]);
 r.blocked=true; a.can_integrate=false; a.can_withdraw=true; a.confirm_stop=true;
-assert.doesNotMatch(workPanel(r,true), /Archivar sin integrar|Integrar en/);
+  assert.match(workPanel(r,true), /Cancelar mejora/);
+  assert.doesNotMatch(workPanel(r,true), /Integrar en/);
 a.confirm_stop=false;
-assert.match(workPanel(r,true), /Archivar sin integrar/);
+assert.match(workPanel(r,true), /Cancelar mejora/);
+assert.match(workPanel(r,true), /data-work="resume"/);
+a.can_resume=false;
+a.detail="Dos rechazos. La tarea requiere una decisión humana.";
+for(const inline of [true,false]) {
+  const html = workPanel(r,inline);
+  assert.match(html, /Dos rechazos/);
+  assert.match(html, /Cancelar mejora/);
+  assert.match(html, /conserva la rama y el historial de revisiones/);
+  assert.doesNotMatch(html, /data-work="resume"|data-work="integrate"/);
+}
+await runWorkButton("resume");
+assert.equal(calls.length, 0);
+runWorkButton("withdraw");
+assert.match(document.getElementById("decisionDetail").innerHTML, /archivada sin integrar/);
+assert.equal(document.getElementById("decisionConfirm").textContent, "Cancelar y archivar");
+document.getElementById("decisionText").value = "Motivo";
+a.sha="c".repeat(40);
+await confirmDecision();
+assert.equal(calls.length,0);
 runWorkButton("withdraw"); await confirmDecision(); assert.equal(calls.length,0);
 document.getElementById("decisionText").value = "Falta un especialista";
 await confirmDecision();
 assert.deepEqual(calls.pop(), ["withdraw",{sha:a.sha,stopped:true,reason:"Falta un especialista"}]);
+r.blocked=false; a.can_withdraw=false; a.detail="";
+assert.match(workPanel(r,true), /data-work="stop"/);
 """)
 
     def test_team_members_assignments_and_live_turns_are_distinct(self):

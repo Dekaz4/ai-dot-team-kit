@@ -7,9 +7,10 @@ from .config import (PHASES, check, digest, ident, plan_for, string, strings,
 from .proof import SHA
 
 
-def check_delivery_tree(t, tree):
+def check_delivery_tree(t, tree, withdrawn=()):
     """Run the same content checks before branch publication and at final receipt."""
-    check(not any(rev["tree"] == tree and rev["decision"] == "reject" for rev in t["reviews"]),
+    check(not any(rev["tree"] == tree and rev["decision"] == "reject"
+                  for task in (t, *withdrawn) for rev in task["reviews"]),
           "El contenido rechazado debe cambiar")
     check(not any(rev["tree"] == tree for rev in t.get("changes", [])),
           "La entrega debe incorporar los ajustes pedidos")
@@ -156,7 +157,7 @@ def finish(s, r, now, proof):
     elif phase == "execute":
         sha = r["sha"]
         tree = proof.delivery(t["head"], sha, t["base"])
-        check_delivery_tree(t, tree)
+        check_delivery_tree(t, tree, s.get("withdrawn", ()))
         t["deliveries"].append(dict(**record, sha=sha, tree=tree))
         t["head"] = sha
         if t["index"] + 1 < len(t["writers"]):
@@ -176,10 +177,7 @@ def finish(s, r, now, proof):
                       fixes=fixes if decision == "reject" else [])
         t["reviews"].append(review)
         if decision == "approve":
-            check(not any(x["decision"] == "reject" and x["tree"] == tree for x in t["reviews"]),
-                  "No se puede aprobar contenido ya rechazado")
-            check(not any(x["tree"] == tree for x in t.get("changes", [])),
-                  "No se puede aprobar el contenido pendiente de ajustes")
+            check_delivery_tree(t, tree, s.get("withdrawn", ()))
             t["approval"] = review
             advance(t, "close")
         elif another_cycle(s, "Rechazo de la revisión"):
@@ -215,19 +213,26 @@ def request_changes(s, r, now, proof):
     advance(t, "execute")
 
 
-def withdraw(s, r, now, proof):
-    """Retire an undeliverable assignment, never a rejected or approved revision."""
+def rejection_limit(t):
+    return bool(t and sum(review["decision"] == "reject" for review in t["reviews"]) >= 2)
+
+
+def can_withdraw(s):
+    """Check state eligibility. The command also confirms stoppage and the Git destination."""
     t = s["active"]
-    check(t and not t["claim"] and s["paused"] and s["paused"]["kind"] == "manual"
-          and r.get("stopped") is True, "Pausa manual y parada confirmada obligatorias para retirar el encargo")
-    check(r.get("task") == t["id"] and r.get("sha") == t["head"] == t["base"] == proof.target(),
-          "Se requiere el encargo original sin integrar ni modificar el destino")
-    check(t["runs"] and t["runs"][-1]["outcome"] == "fail" and t["runs"][-1].get("evidence")
-          and not t["deliveries"] and not t["reviews"] and not t["reviewer"] and not t["approval"]
-          and t["attempts"] < s["config"]["limits"]["max_attempts"]
-          and len(t["runs"]) < s["config"]["limits"]["max_runs"],
-          "Solo se permite retirar un bloqueo acreditado antes de la primera entrega, sin agotar límites")
-    t.update(withdrawal=dict(at=now, reason=string(r["reason"], "reason"), run=t["runs"][-1]["run"]),
+    return bool(t and s["paused"] and not t["claim"]
+                and not any(run["outcome"] == "running" for run in t["runs"]))
+
+
+def withdraw(s, r, now, proof):
+    """Archive a stopped assignment while preserving its limits, deliveries and decisions."""
+    check(can_withdraw(s) and r.get("stopped") is True,
+          "Confirma la parada de una tarea en pausa que se pueda archivar")
+    t = s["active"]
+    check(r.get("task") == t["id"] and r.get("sha") == t["head"] and proof.target() == t["base"],
+          "Comprueba la versión de la tarea y la rama de destino antes de archivar")
+    last_run = t["runs"][-1]["run"] if t["runs"] else None
+    t.update(withdrawal=dict(at=now, reason=string(r["reason"], "reason"), run=last_run),
              config_hash=digest(s["config"]))
     s.setdefault("withdrawn", []).append(t)
     s.update(active=None, paused=None)
@@ -241,6 +246,7 @@ def transition(s, cmd, r, now, proof):
         pause(s, r["reason"])
     elif cmd == "resume":
         check(s["paused"], "El proyecto no está en pausa")
+        check(not rejection_limit(t), "Dos rechazos. Archiva la mejora para liberar el proyecto.")
         check(s["paused"]["kind"] not in ("budget", "cycles"), "Límite duro. Se requiere intervención fuera del piloto.")
         check(r.get("stopped") is True, "Antes de reanudar confirma que la ejecución anterior se detuvo")
         string(r["reason"], "reason")
@@ -263,6 +269,7 @@ def transition(s, cmd, r, now, proof):
             new = proof.target()
             check(new != t["head"] and proof.tree(new) != proof.tree(t["head"]), "La versión ya está revisada")
             check(proof.tree(new) != proof.tree(t["base"]), "La integración revierte la mejora")
+            check_delivery_tree(t, proof.tree(new), s.get("withdrawn", ()))
             proof.git("merge-base", "--is-ancestor", proof.commit(t["head"]), new)
             if another_cycle(s, "Nueva versión integrada"):
                 t["revalidations"].append(dict(previous=t["head"], sha=new, cycle=t["cycle"], at=now))
@@ -333,11 +340,14 @@ def validate(s):
     ids = set()
     for old in s.get("withdrawn", []):
         validate_versions(old)
-        check(old["id"] not in ids and old["claim"] is None and not old["deliveries"]
-              and not old["reviews"] and not old["reviewer"] and not old["approval"] and "closure" not in old
-              and old["base"] == old["head"] and old["runs"] and old["runs"][-1]["outcome"] == "fail"
-              and old["withdrawal"]["run"] == old["runs"][-1]["run"] and old["runs"][-1]["evidence"],
-              "Retirada sin bloqueo verificable o con entrega previa")
+        last_run = old["runs"][-1]["run"] if old["runs"] else None
+        approval = old["approval"]
+        check(old["id"] not in ids and old["claim"] is None and "closure" not in old
+              and not any(run["outcome"] == "running" for run in old["runs"])
+              and old["withdrawal"]["run"] == last_run
+              and (approval is None or approval in old["reviews"] and approval["decision"] == "approve"
+                   and approval["sha"] == old["head"] and approval["actor"] == old["reviewer"]),
+              "Archivo sin parada ni evidencia verificable")
         string(old["withdrawal"]["reason"], "reason")
         ids.add(old["id"])
     for old in s["history"]:

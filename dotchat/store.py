@@ -725,7 +725,8 @@ class Room:
         if command == "pause" and w:
             w["turn"] = None
         if command == "withdraw":
-            d.update(work=None, job=None, blocked=False, queue=[])
+            d.update(work=None, job=None, blocked=False, queue=[], draft=None, permission=None)
+            label = "Mejora " + payload["task"] + " cancelada y archivada sin integrar. " + payload["reason"]
         if command == "resume":
             d["blocked"] = False
             d.update(job=None, queue=[])
@@ -889,7 +890,7 @@ class Room:
                 active = state["active"]
                 check(active and active["id"] == t["id"] and active["head"] == t["head"],
                       "La tarea cambió antes de guardar la entrega")
-                check_delivery_tree(active, git(self.root, "rev-parse", sha + "^{tree}"))
+                check_delivery_tree(active, git(self.root, "rev-parse", sha + "^{tree}"), state.get("withdrawn", ()))
                 job["candidate"] = [sha, result, safe(diff, max_len=MAX_SOURCE_BYTES + 24000)]
                 self.save()
 

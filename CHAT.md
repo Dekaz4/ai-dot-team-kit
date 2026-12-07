@@ -44,7 +44,7 @@ Las comprobaciones de Python, JSON y texto son estáticas. Para un hallazgo de e
 | Límite de intervenciones, tiempo o salida de la ronda | Resuelve primero el trabajo pendiente. Entre turnos, **Nuevo debate** renueva la ronda y retira el borrador pendiente. Conserva el historial, el gasto acumulado y los límites de la tarea. **Ajustar** cambia los topes entre tareas. |
 | Operación del kit sin confirmar | Usa **Recuperar operación** para repetir la misma solicitud con su clave original. Comprueba el estado antes de crear otro intento. |
 | Trabajo detenido | **Pausar** vacía la cola y detiene el proceso local. Si la ejecución externa es incierta, comprueba su parada antes de **Reanudar**. La recuperación no reenvía automáticamente la llamada. |
-| Bloqueo previo a la primera entrega | **Archivar sin integrar** solo está disponible en pausa manual, tras un fallo acreditado, sin turno, entrega, revisor ni límites agotados. Exige confirmar la parada y el motivo. La retirada queda separada de los cierres y no permite saltar un rechazo. |
+| Cancelar una mejora en pausa | Pulsa **Cancelar mejora**, indica el motivo y confirma con **Cancelar y archivar**. Se conservan la rama, el historial y los dictámenes. El proyecto queda libre para otro encargo distinto. Tras dos rechazos, esta es la salida de la tarea. |
 
 Las salas nuevas empiezan con 20 intervenciones, 15 minutos y hasta 1.800 tokens de salida por intervención, con una reserva total de 36.000 por ronda. Las existentes conservan sus ajustes. Pasar de la consulta a la ejecución automática mantiene el consumo y el plazo de esa ronda. El límite de ejecuciones de la tarea es independiente.
 

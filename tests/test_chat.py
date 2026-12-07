@@ -444,6 +444,21 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(sum(e["text"] == notice for e in self.r.events()), 1)
         with self.assertRaises(ValueError):
             self.sv.begin(self.r, self.a)
+        from dotchat import automation
+        from dotchat.webapp import ChatBackend
+        from dotchat.gitops import git as repo_git
+        info = ChatBackend(self.db).serialize_room(self.r)["automation"]
+        self.assertTrue(info["can_withdraw"])
+        self.assertFalse(info["can_resume"])
+        ref = self.r.d["work"]["ref"]
+        result = automation.withdraw(self.r, info["sha"], "Cancelar el encargo", True)
+        self.assertIsNone(result["task"])
+        self.assertEqual(result["withdrawn"], 1)
+        self.assertEqual(repo_git(self.r.root, "rev-parse", ref), info["sha"])
+        self.assertFalse(self.r.d["blocked"])
+        self.r.start("Validar límites", ["Conservar valores positivos"], ["backend"], "api.py",
+                     {"backend": self.a, "review": self.b})
+        self.assertEqual(self.r.status()["task"]["title"], "Validar límites")
 
     def test_stop_and_limits(self):
         self.r.limits(1, 100, 200, 200)

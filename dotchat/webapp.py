@@ -704,11 +704,8 @@ def make_handler(backend, html_renderer):
                     elif p == "/api/work/changes":
                         automation.changes(room, body["sha"], body["reason"])
                     elif p == "/api/work/withdraw":
-                        check(room.d["blocked"] and not room.d["pending"] and room.d["work"]
-                              and body.get("stopped") is True and room.id not in backend.sv.processes,
-                              "Comprueba la parada antes de archivar")
-                        room.operation("withdraw", task=room.d["work"]["id"], sha=body["sha"],
-                                       reason=safe(" ".join(body["reason"].split()), max_len=1000), stopped=True)
+                        check(room.id not in backend.sv.processes, "Hay una ejecución local en curso")
+                        automation.withdraw(room, body["sha"], body["reason"], body.get("stopped"))
                     elif p == "/api/work/plan":
                         _, state = room.state()
                         needs = [x.strip() for x in body.get("needs", []) if x.strip()]

@@ -4,6 +4,7 @@ import re
 import subprocess
 import time
 from dotkit.config import plan_for
+from dotkit.engine import can_withdraw
 from .gitops import git, source
 from .store import check, safe
 from . import consult, teams, evidence
@@ -27,6 +28,8 @@ def progress(room, text):
         detail = "Hay una operación del kit pendiente de recuperar."
     elif d["blocked"] or status.get("paused"):
         detail = w.get("review_stop") or (status.get("paused") or {}).get("reason") or "La sala está en pausa."
+        if w.get("review_stop"):
+            detail += " Usa «Cancelar mejora» para archivarla y liberar el proyecto."
     elif job.get("state") == "error" or w.get("halt"):
         detail = w.get("halt") or job.get("error") or "La intervención quedó incompleta."
     elif job.get("state") == "calling":
@@ -396,6 +399,23 @@ def changes(room, sha, reason):
     announce(room, "He devuelto la entrega al equipo con tus indicaciones. La siguiente versión requerirá una nueva revisión.")
 
 
+def withdrawal_ready(room, state):
+    d = room.d
+    work = d.get("work") or {}
+    job = d.get("job") or {}
+    task = (state or {}).get("active") or {}
+    return bool(state and work and task.get("id") == work["id"] and not d["pending"]
+                and not work.get("turn") and not job.get("candidate")
+                and job.get("state") != "calling" and can_withdraw(state))
+
+
+def withdraw(room, sha, reason, stopped):
+    _, state = room.state()
+    check(stopped is True and withdrawal_ready(room, state), "Comprueba la parada antes de cancelar.")
+    reason = safe(" ".join(reason.split()), max_len=1000)
+    return room.operation("withdraw", task=room.d["work"]["id"], sha=sha, reason=reason, stopped=True)
+
+
 def integrate(room, sha):
     """User-confirmed local fast-forward, never check out a different branch or push."""
     d, w = room.d, room.d["work"]
@@ -465,11 +485,7 @@ def presentation(room, s, state):
                    needs=[dict(skill=x["skill"], reason=x["reason"], status=x["state"], name=x["name"], deliverable=x["delivery"])
                           for x in d.get("specialists", [])[-12:]])
     profiles = teams.describe_team(room, state)["profiles"] if state else []
-    a = (state or {}).get("active") or {}
-    summary["can_withdraw"] = bool(matching and d["blocked"] and (s.get("paused") or {}).get("kind") == "manual"
-                                   and not d["pending"] and not job and not a.get("claim") and not a.get("deliveries")
-                                   and not a.get("reviewer") and a.get("runs") and a["runs"][-1]["outcome"] == "fail"
-                                   and task["attempts"] < s["limits"]["max_attempts"] and task["runs_used"] < s["limits"]["max_runs"])
+    summary["can_withdraw"] = withdrawal_ready(room, state)
     summary["request_id"] = (p or {}).get("message") or (d.get("draft") or {}).get("message")
     summary["receipt"] = (d.get("pending") or [None, {}])[1].get("op")
     team = []
