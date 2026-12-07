@@ -145,6 +145,60 @@ class ChatBackend:
         except Exception:
             pass
 
+    def _live_state(self, room):
+        """Show 'working' strictly when a real Paperclip/Hermes run or supervisor job is active."""
+        if room.engine() == "paperclip":
+            pc = room.d.get("paperclip") or {}
+            chat_run = pc.get("chat_run")
+            if chat_run and chat_run.get("state") == "running":
+                return {
+                    "active": True,
+                    "agent": chat_run.get("agent", "Agente"),
+                    "phase": "chat",
+                    "reply": chat_run.get("reply"),
+                    "provider": "hermes",
+                    "model": "hermes-agent",
+                    "text": "",
+                    "run_id": chat_run.get("run_id", ""),
+                }
+            task = pc.get("active_task")
+            active_run = (task or {}).get("active_run")
+            if task and task.get("state") == "running" and active_run and active_run.get("state") == "running":
+                return {
+                    "active": True,
+                    "agent": active_run.get("actor_name", "Agente"),
+                    "phase": active_run.get("phase", task.get("phase", "")),
+                    "reply": None,
+                    "provider": "hermes",
+                    "model": "hermes-agent",
+                    "text": "",
+                    "run_id": active_run.get("run_id", ""),
+                }
+            return {"active": False}
+        return self.sv.live_state(room)
+
+    def _drive_paperclip_chat_async(self, room, *, text, author, origin_channel, message_id, request_id):
+        def _worker():
+            try:
+                paperclip_engine.handle_chat_message(
+                    room,
+                    text=text,
+                    author=author,
+                    origin_channel=origin_channel,
+                    message_id=message_id,
+                    request_id=request_id,
+                )
+            except Exception as exc:
+                try:
+                    with self.lock:
+                        room.event("Sistema", f"Hermes no pudo responder: {str(exc)[:240]}", technical=True, engine="paperclip")
+                except Exception:
+                    pass
+            finally:
+                self.broadcast("room_update", {"room_id": room.id})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _drive_paperclip_async(self, room, *, mode="step"):
         with self._pc_worker_lock:
             if room.id in self._pc_workers:
@@ -276,7 +330,7 @@ class ChatBackend:
                          or e.get("personal_dot") or e.get("notice")), None)
         if not last_msg and evs:
             last_msg = evs[-1]
-        live = self.sv.live_state(room)
+        live = self._live_state(room)
         members = [self.db.members[m] for m in d["members"] if m in self.db.members]
         task_badge = None
         now = time.time()
@@ -332,7 +386,7 @@ class ChatBackend:
             if e.get("completed_for"):
                 completed_locally.add(e["completed_for"])
 
-        live = self.sv.live_state(room)
+        live = self._live_state(room)
         enriched_events = []
         for e in evs:
             item = dict(e)
@@ -529,7 +583,7 @@ class ChatBackend:
                                 and pc_task.get("phase") in ("execute", "verify")
                                 and not pc_task.get("active_run")):
                             self._drive_paperclip_async(room, mode="step")
-                    live = self.sv.live_state(room)
+                    live = self._live_state(room)
                     sig = json.dumps(live, sort_keys=True, ensure_ascii=False)
                     if finished:
                         self._last_live_sig[room.id] = sig
@@ -888,18 +942,30 @@ def make_handler(backend, html_renderer):
                         check(text, "Escribe un mensaje")
                         import re as _re
                         m_file = _re.search(r"#([^\s#]+)", text)
-                        if room.engine() == "paperclip" and m_file:
-                            room.human(text, body.get("reply"))
-                            target_path = m_file.group(1)
-                            goal = _re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
-                            paperclip_engine.submit_request(
-                                room,
-                                title=goal[:240],
-                                criteria=[goal[:400]],
-                                path=target_path,
-                                request_id=body.get("request_id"),
-                                source_channel="chat",
-                            )
+                        if room.engine() == "paperclip":
+                            req_id = body.get("request_id")
+                            msg_id = room.human(text, body.get("reply"), request_id=req_id)
+                            if m_file:
+                                target_path = m_file.group(1)
+                                goal = _re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
+                                paperclip_engine.submit_request(
+                                    room,
+                                    title=goal[:240],
+                                    criteria=[goal[:400]],
+                                    path=target_path,
+                                    request_id=req_id,
+                                    message_id=msg_id,
+                                    source_channel="master",
+                                )
+                            else:
+                                backend._drive_paperclip_chat_async(
+                                    room,
+                                    text=text,
+                                    author="MASTER",
+                                    origin_channel="master",
+                                    message_id=msg_id,
+                                    request_id=req_id,
+                                )
                         else:
                             backend.sv.send(room, text, body.get("reply"))
                     elif p == "/api/consult":
@@ -1025,6 +1091,23 @@ def make_handler(backend, html_renderer):
                         res = paperclip_engine.cancel_task(room, reason=body.get("reason", "Cancelada desde Dot Chat"))
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/rooms/new-chat":
+                        new_room = backend.db.create_chat_for_project(
+                            room.root,
+                            title=(body.get("title") or "").strip(),
+                            engine="paperclip",
+                        )
+                        backend.active_room_id = new_room.id
+                        backend.broadcast("room_update", {"room_id": new_room.id})
+                        return self._json(backend.bootstrap(new_room.id))
+                    elif p == "/api/paperclip/pin":
+                        res = paperclip_engine.pin_profile(room, body["profile_id"], pinned=body.get("pinned", True))
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"profile": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/approve-large":
+                        res = paperclip_engine.approve_large_change(room, body["sha"], origin_channel="master")
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"approved": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/integrate":
                         res = paperclip_engine.integrate_delivery(
                             room,
@@ -1032,6 +1115,8 @@ def make_handler(backend, html_renderer):
                             test_command=body.get("test_command"),
                             github_pr_checks_pending=body.get("github_pr_checks_pending") is True,
                             perform_local_ff=body.get("perform_local_ff", True),
+                            origin_channel="master",
+                            publish_external=body.get("publish_external") is True,
                         )
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})

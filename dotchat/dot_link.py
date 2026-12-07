@@ -116,8 +116,11 @@ def take_note(room, link):
         note = read(path, 8192)
         check(note["generation"] == link["generation"] and re.fullmatch("[0-9a-f]{32}", note["id"]),
               "Este mensaje corresponde a otro canal.")
-        room.event("Mi Dot", note_text(note["text"]), coordination=True, personal_dot=True,
-                   key="dot-note-" + room.id + "-" + note["id"])
+        if room.engine() == "paperclip":
+            room.dekaz_message(note_text(note["text"]), request_id=note["id"])
+        else:
+            room.event("Mi Dot", note_text(note["text"]), coordination=True, personal_dot=True,
+                       key="dot-note-" + room.id + "-" + note["id"])
     except (KeyError, ValueError, TypeError, RecursionError):
         pass
     path.unlink(missing_ok=True)
@@ -205,13 +208,15 @@ def _coordinate(link, text, *, request_id=""):
             check(m_file, "Indica el archivo autorizado con #ruta en el encargo para Paperclip.")
             target_path = m_file.group(1)
             goal = re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
+            msg_id = room.dekaz_message(text, request_id=request_id or None, dot_request=True)
             submitted = paperclip_engine.submit_request(
                 room,
                 title=goal[:240],
                 criteria=[goal[:400]],
                 path=target_path,
                 request_id=request_id or None,
-                source_channel="midot",
+                message_id=msg_id,
+                source_channel="dekaz",
             )
             return {
                 "resultado": "Encargo deduplicado en Paperclip." if submitted["duplicate"] else (

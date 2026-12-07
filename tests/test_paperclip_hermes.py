@@ -25,6 +25,7 @@ def _init_git_repo(repo: Path):
         p = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True, creationflags=flags)
         return p.stdout.strip()
     run_git("init", "-b", "main")
+    run_git("config", "core.autocrlf", "false")
     run_git("config", "user.name", "Test Operator")
     run_git("config", "user.email", "operator@example.local")
     (repo / "app.py").write_text("def greet(name):\n    return 'hola ' + name\n", encoding="utf-8")

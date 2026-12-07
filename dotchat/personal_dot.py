@@ -163,26 +163,47 @@ class Channel:
                       "Selecciona un único especialista.")
         # Consume first. A crash or failed response must not replay a paid operation.
         self.turn = None
+        req_id = str(packet.get("id") or "").strip() or None
+        if room.engine() == "paperclip":
+            from . import paperclip_engine
+            message = room.dekaz_message(
+                text,
+                request_id=req_id,
+                dot_request=action in ("revisar", "buscar", "encargar"),
+                single_reply=action == "preguntar",
+            )
+            if action == "encargar":
+                m_file = re.search(r"#([^\s#]+)", text)
+                check(m_file, "Indica el archivo autorizado con #ruta en el encargo para Paperclip.")
+                target_path = m_file.group(1)
+                goal = re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
+                paperclip_engine.submit_request(
+                    room,
+                    title=goal[:240],
+                    criteria=[goal[:400]],
+                    path=target_path,
+                    request_id=req_id,
+                    message_id=message,
+                    source_channel="dekaz",
+                )
+                self.detail = f"Encargo enviado a Paperclip · {target_path} · mensaje {message}"
+                return
+            if action in ("preguntar", "debate"):
+                paperclip_engine.handle_chat_message(
+                    room,
+                    text=text,
+                    author="Dekaz",
+                    origin_channel="dekaz",
+                    message_id=message,
+                    request_id=req_id,
+                )
+                self.detail = f"Conversación enviada a Hermes · {action} · mensaje {message}"
+                return
+            self.detail = f"Nota de Dekaz registrada · mensaje {message}"
+            return
         message = room.event("Mi Dot", text, coordination=True, personal_dot=True,
                              single_reply=action == "preguntar",
                              dot_request=action in ("revisar", "buscar", "encargar"))
-        if action == "encargar" and room.engine() == "paperclip":
-            from . import paperclip_engine
-            m_file = re.search(r"#([^\s#]+)", text)
-            check(m_file, "Indica el archivo autorizado con #ruta en el encargo para Paperclip.")
-            target_path = m_file.group(1)
-            goal = re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
-            req_id = str(packet.get("id") or "").strip() or None
-            paperclip_engine.submit_request(
-                room,
-                title=goal[:240],
-                criteria=[goal[:400]],
-                path=target_path,
-                request_id=req_id,
-                source_channel="midot",
-            )
-            self.detail = f"Encargo enviado a Paperclip · {target_path} · mensaje {message}"
-            return
         if action != "mensaje":
             sv.route(room, message, text, None, consultation=action in ("revisar", "buscar"),
                      task_request=action == "encargar")

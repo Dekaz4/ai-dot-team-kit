@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -29,7 +30,7 @@ from .hermes import (
 from .paperclip import PaperclipClient, PaperclipError, hermes_gateway_adapter_config
 from .router import estimate_cost_usd, select_route
 from .store import check, default_paperclip_state, safe, uid
-from . import teams
+from . import memory, teams
 
 _LOCK_GUARD = threading.Lock()
 _REPO_LOCKS = {}
@@ -129,11 +130,26 @@ def make_clients(room, *, paperclip_client=None, hermes_client=None):
     return paperclip_client, hermes_client
 
 
-def normalize_request_key(room, request_id=None, *, title="", path="", base_sha=""):
+def normalize_request_key(room, request_id=None, *, title="", path="", base_sha="", message_id=None):
+    """Same original message/request ID deduplicates to 1 task; distinct messages with same text stay independent."""
     if request_id and str(request_id).strip():
-        return "req-" + hashlib.sha256(f"{room.id}:{str(request_id).strip()}".encode("utf-8")).hexdigest()[:24]
-    raw = f"{room.id}:{title.strip().lower()}:{path.strip()}:{base_sha.strip()}"
-    return "req-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        return "req-" + hashlib.sha256(f"{room.d['common']}:{str(request_id).strip()}".encode("utf-8")).hexdigest()[:24]
+    if message_id is not None:
+        return "req-msg-" + hashlib.sha256(f"{room.id}:{message_id}".encode("utf-8")).hexdigest()[:20]
+    return "req-uniq-" + uid()[:20]
+
+
+def _active_repo_task(room):
+    """Return (owner_room, active_task) if ANY room sharing this repository has an active Paperclip improvement."""
+    common = room.d.get("common")
+    for other in room.store.rooms.values():
+        if other.d.get("common") != common:
+            continue
+        other_pc = other.d.get("paperclip") or {}
+        active = other_pc.get("active_task")
+        if active and active.get("state") not in ("closed", "cancelled", "idle"):
+            return other, active
+    return None, None
 
 
 def emit_evidence_message(room, author, text, *, kind, evidence, key=None, **extra):
@@ -264,8 +280,18 @@ def render_team_markdown(project_name, profiles):
     return "\n".join(lines).strip() + "\n"
 
 
+def pin_profile(room, profile_id, pinned=True):
+    """Pin or unpin a profile so adaptive team sync preserves it across analyses."""
+    pc = _pc(room)
+    amap = pc.setdefault("agent_map", {})
+    check(profile_id in amap, f"Perfil '{profile_id}' no encontrado en el equipo sincronizado.")
+    amap[profile_id]["pinned"] = bool(pinned)
+    room.save()
+    return dict(amap[profile_id])
+
+
 def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=False):
-    """Synchronize Dot Chat's dynamic project team into Paperclip using official hermes_gateway adapters."""
+    """Adaptively reconcile Dot Chat's needed team against Paperclip: add needed, keep pinned, retire surplus between tasks."""
     pc = _pc(room)
     pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
     _, state = room.state()
@@ -282,12 +308,21 @@ def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=
     pc["company_id"] = company_id
     pc["project_id"] = project_id
 
+    _, repo_active = _active_repo_task(room)
+    is_idle = repo_active is None
+
+    old_map = dict(pc.get("agent_map") or {})
+    new_map = {}
     synced_profiles = []
     pending_approvals = []
-    agent_map = dict(pc.get("agent_map") or {})
+    added, retired, unchanged = [], [], []
+    needed_ids = set()
+    now_ts = int(time.time())
 
     for prof in described.get("profiles", []):
         pid = prof["id"]
+        needed_ids.add(pid)
+        prev_entry = old_map.get(pid)
         is_review = pid in ("review", "qa", "security") or prof.get("role_kind") == "verify"
         role_kind = "verify" if is_review else "execute"
         route = select_route(provider="openai", phase=role_kind, profile=pid)
@@ -319,10 +354,15 @@ def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=
             "agent_id": agent_id,
             "profile_id": pid,
             "name": name,
+            "role": spec["role"],
             "role_kind": role_kind,
             "reason": spec["reason"],
+            "responsibility": spec["responsibility"],
             "deliverable": spec["deliverable"],
             "activation": spec["activation"],
+            "duration": "permanente",
+            "pinned": bool((prev_entry or {}).get("pinned", False)),
+            "added_at": (prev_entry or {}).get("added_at", now_ts),
             "model": model,
             "policy": policy,
             "adapter": adapter,
@@ -330,8 +370,22 @@ def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=
             "approval_required": bool(resp.get("approval_required")),
             "approval_id": resp.get("approval_id") or "",
         }
-        agent_map[pid] = entry
+        new_map[pid] = entry
         synced_profiles.append(entry)
+        if prev_entry is None:
+            added.append(pid)
+            pc.setdefault("team_history", []).append({
+                "action": "added",
+                "profile_id": pid,
+                "name": name,
+                "reason": spec["reason"],
+                "responsibility": spec["responsibility"],
+                "deliverable": spec["deliverable"],
+                "duration": "permanente",
+                "at": now_ts,
+            })
+        else:
+            unchanged.append(pid)
         if entry["approval_required"] and entry["approval_id"]:
             pending_approvals.append({
                 "approval_id": entry["approval_id"],
@@ -339,7 +393,91 @@ def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=
                 "name": name,
             })
 
-    pc["agent_map"] = agent_map
+    # Reconcile previously existing profiles not in current needed_ids: preserve pinned, retire surplus between tasks
+    for pid, prev_entry in old_map.items():
+        if pid in needed_ids:
+            continue
+        if prev_entry.get("pinned"):
+            new_map[pid] = dict(prev_entry)
+            synced_profiles.append(new_map[pid])
+            unchanged.append(pid)
+        elif is_idle:
+            retired.append(pid)
+            pc.setdefault("team_history", []).append({
+                "action": "retired",
+                "profile_id": pid,
+                "name": prev_entry.get("name", pid),
+                "reason": "Perfil ya no requerido por el análisis actual del proyecto.",
+                "responsibility": prev_entry.get("responsibility", ""),
+                "deliverable": prev_entry.get("deliverable", ""),
+                "duration": "retirado entre tareas",
+                "at": now_ts,
+            })
+        else:
+            # Active task running -> preserve until between tasks and queue retirement
+            new_map[pid] = dict(prev_entry)
+            synced_profiles.append(new_map[pid])
+            pc.setdefault("pending_team_changes", []).append({"action": "retire", "profile_id": pid, "at": now_ts})
+
+    # Apply any deferred permanent specialist admissions strictly between tasks
+    applied_deferred = []
+    if is_idle and pc.get("pending_permanent_specialists"):
+        for sp in list(pc.get("pending_permanent_specialists") or []):
+            sp_pid = re.sub(r"[^a-z0-9_-]+", "-", sp["skill"].lower()).strip("-") or "specialist"
+            if sp_pid not in new_map:
+                pol = profile_policy(sp_pid, role_kind="specialist")
+                route = select_route(provider="openai", phase="advice", user_text=sp["reason"])
+                adapter = hermes_gateway_adapter_config(hclient.base_url, route["primary_model"], pol, concurrency=1)
+                spec = {
+                    "profile_id": sp_pid,
+                    "name": sp["skill"],
+                    "role": sp["skill"],
+                    "role_kind": "specialist",
+                    "reason": sp["reason"],
+                    "deliverable": sp.get("deliverable", "Diagnóstico técnico"),
+                    "responsibility": f"Soporte en {sp['skill']}",
+                    "model": route["primary_model"],
+                    "policy": pol,
+                    "concurrency": 1,
+                    **adapter,
+                }
+                resp = pclient.sync_agent(company_id, spec)
+                new_map[sp_pid] = {
+                    "agent_id": resp.get("agent_id") or f"agent-{sp_pid}",
+                    "profile_id": sp_pid,
+                    "name": sp["skill"],
+                    "role": sp["skill"],
+                    "role_kind": "specialist",
+                    "reason": sp["reason"],
+                    "responsibility": spec["responsibility"],
+                    "deliverable": spec["deliverable"],
+                    "activation": "Permanente (alta entre tareas)",
+                    "duration": "permanente",
+                    "pinned": True,
+                    "added_at": now_ts,
+                    "model": route["primary_model"],
+                    "policy": pol,
+                    "adapter": adapter,
+                    "status": resp.get("status", "active"),
+                    "approval_required": bool(resp.get("approval_required")),
+                    "approval_id": resp.get("approval_id") or "",
+                }
+                synced_profiles.append(new_map[sp_pid])
+                added.append(sp_pid)
+                applied_deferred.append(sp_pid)
+                pc.setdefault("team_history", []).append({
+                    "action": "added",
+                    "profile_id": sp_pid,
+                    "name": sp["skill"],
+                    "reason": sp["reason"],
+                    "responsibility": spec["responsibility"],
+                    "deliverable": spec["deliverable"],
+                    "duration": "permanente",
+                    "at": now_ts,
+                })
+        pc["pending_permanent_specialists"] = []
+
+    pc["agent_map"] = new_map
     pc["pending_approvals"] = pending_approvals
     pc["team_synced"] = len(pending_approvals) == 0
     team_md = render_team_markdown(room.d["name"], synced_profiles)
@@ -349,24 +487,35 @@ def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=
         target_md.write_text(team_md, encoding="utf-8")
 
     room.save()
+    changed = bool(added or retired)
     if pending_approvals:
         names = ", ".join(item["name"] for item in pending_approvals)
         room.event(
-            "Dekaz",
-            f"Paperclip requiere una aprobación de alta para activar el equipo ({names}). Apruébala en un solo paso para empezar.",
-            coordination=True,
+            "Sistema",
+            f"Paperclip requiere una aprobación de alta para activar el equipo ({names}).",
+            technical=True,
             engine="paperclip",
         )
-    else:
+    elif changed:
+        summary_bits = []
+        if added:
+            summary_bits.append(f"+{len(added)} incorporados ({', '.join(added)})")
+        if retired:
+            summary_bits.append(f"-{len(retired)} retirados ({', '.join(retired)})")
         room.event(
             "Sistema",
-            f"Equipo sincronizado en Paperclip ({len(synced_profiles)} perfiles con adaptador hermes_gateway · sesión por turno).",
+            f"Equipo sincronizado en Paperclip ({len(synced_profiles)} perfiles · {'; '.join(summary_bits)}).",
+            technical=True,
             engine="paperclip",
         )
     return {
         "project_id": project_id,
         "profiles": synced_profiles,
         "pending_approvals": pending_approvals,
+        "added": added,
+        "retired": retired,
+        "unchanged": unchanged,
+        "changed": changed,
         "team_markdown": team_md,
     }
 
@@ -391,15 +540,16 @@ def approve_pending_onboarding(room, *, paperclip_client=None):
     return {"approved": approved, "team_synced": True}
 
 
-def consult_specialist(room, *, skill, reason, question, evidence_text, persistent=False,
+def consult_specialist(room, *, skill, reason, question, evidence_text, deliverable="Diagnóstico técnico acotado",
+                       duration="puntual", persistent=False, reply_to=None,
                        paperclip_client=None, hermes_client=None):
-    """Run an isolated, strictly read-only on-demand specialist and terminate it immediately after answering."""
+    """Run an isolated, strictly read-only on-demand specialist (during task or chat) and retire it immediately."""
     pc = _pc(room)
     active = pc.get("active_task")
-    check(active and active.get("state") not in ("closed", "cancelled"), "No hay una mejora activa para consultar a un especialista.")
     skill = safe(" ".join(str(skill).split()), max_len=80)
     reason = safe(" ".join(str(reason).split()), max_len=360)
     question = safe(" ".join(str(question).split()), max_len=600)
+    deliverable = safe(" ".join(str(deliverable or "Diagnóstico técnico acotado").split()), max_len=240)
     bounded_evidence = safe(str(evidence_text)[:4000], max_len=4200)
 
     pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
@@ -428,8 +578,16 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, persiste
         policy,
         max_tokens=min(900, route["max_tokens"]),
         idempotency_key=run_id,
-        metadata={"kind": "specialist", "skill": skill, "issue_id": active["issue_id"]},
+        metadata={"kind": "specialist", "skill": skill, "issue_id": active["issue_id"] if active else ""},
     )
+    if (resp.get("state") or "").lower() in ("queued", "running", "started"):
+        remote_rid = resp.get("run_id") or run_id
+        for _ in range(30):
+            polled = hclient.get_run(remote_rid)
+            if (polled.get("state") or "").lower() not in ("queued", "running", "started"):
+                resp = polled
+                break
+            time.sleep(0.5)
     text = (resp.get("text") or "").strip()
     check(bool(text), "El especialista terminó sin diagnóstico utilizable.")
     cost = record_run_cost(room, run_id, resp.get("usage"), model=resp.get("model") or route["primary_model"])
@@ -438,34 +596,63 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, persiste
         "run_id": run_id,
         "skill": skill,
         "reason": reason,
+        "responsibility": f"Consulta acotada de {skill}",
+        "deliverable": deliverable,
+        "duration": duration,
         "result": text[:2000],
         "read_only": True,
         "state": "terminated",
         "cost": cost,
         "at": int(time.time()),
     }
-    active.setdefault("specialists", []).append(record)
+    if active:
+        active.setdefault("specialists", []).append(record)
+    pc.setdefault("team_history", []).append({
+        "action": "specialist_consult",
+        "profile_id": skill.lower(),
+        "name": f"Especialista · {skill}",
+        "reason": reason,
+        "responsibility": record["responsibility"],
+        "deliverable": deliverable,
+        "duration": duration,
+        "at": record["at"],
+    })
     if persistent:
         pc.setdefault("pending_permanent_specialists", []).append({
             "skill": skill,
             "reason": reason,
-            "requested_from_issue": active["issue_id"],
+            "deliverable": deliverable,
+            "requested_from_issue": active["issue_id"] if active else room.id,
             "status": "deferred_until_between_tasks",
         })
-    pclient.post_comment(
-        active["issue_id"],
-        author=f"Especialista ({skill})",
-        body=text[:2000],
-        evidence={"kind": "specialist_advice", "run_id": run_id, "skill": skill, "read_only": True},
-        idempotency_key=f"comment:{run_id}",
-    )
+    if active:
+        pclient.post_comment(
+            active["issue_id"],
+            author=f"Especialista ({skill})",
+            body=text[:2000],
+            evidence={"kind": "specialist_advice", "run_id": run_id, "skill": skill, "read_only": True},
+            idempotency_key=f"comment:{run_id}",
+        )
     emit_evidence_message(
         room,
         f"Especialista · {skill}",
         text[:2000],
         kind="specialist_advice",
-        evidence={"run_id": run_id, "skill": skill, "read_only": True, "terminated": True},
+        evidence={
+            "run_id": run_id,
+            "skill": skill,
+            "reason": reason,
+            "deliverable": deliverable,
+            "duration": duration,
+            "read_only": True,
+            "terminated": True,
+        },
         key=f"pc-spec-{run_id}",
+        reply=reply_to,
+        specialist=True,
+        profile=skill,
+        avatar="🧠",
+        color="#14b8a6",
     )
     room.save()
     return record
@@ -503,9 +690,9 @@ def _resolve_roles(pc, room):
     return implementer, reviewer
 
 
-def submit_request(room, *, title, criteria, path, request_id=None, source_channel="chat",
+def submit_request(room, *, title, criteria, path, request_id=None, message_id=None, source_channel="master",
                    symbol="", paperclip_client=None, hermes_client=None):
-    """Atomically reserve the single improvement slot for a repo with strict idempotency."""
+    """Atomically reserve the single improvement slot for a repo (across all rooms) with strict idempotency."""
     check(room.engine() == "paperclip", "Este proyecto usa el motor DotKit. Cámbialo a Paperclip entre tareas.")
     lock = _repo_lock(room.d["common"])
     with lock:
@@ -519,7 +706,7 @@ def submit_request(room, *, title, criteria, path, request_id=None, source_chann
         # Validate file exists on base_sha before admitting work
         safe(source(room.root, base_sha, norm_path), max_len=260000)
 
-        req_key = normalize_request_key(room, request_id, title=title, path=norm_path, base_sha=base_sha)
+        req_key = normalize_request_key(room, request_id, title=title, path=norm_path, base_sha=base_sha, message_id=message_id)
         ledger = pc.setdefault("ledger", {})
         if req_key in ledger:
             existing = ledger[req_key]
@@ -527,9 +714,17 @@ def submit_request(room, *, title, criteria, path, request_id=None, source_chann
             if active and active.get("request_key") == req_key:
                 return {"duplicate": True, "queued": False, "task": active, "request_key": req_key}
             return {"duplicate": True, "queued": existing.get("status") == "queued", "entry": existing, "request_key": req_key}
+        # Cross-room idempotency check for same request_id on sibling rooms of the same repo
+        if request_id:
+            for other in room.store.rooms.values():
+                if other.d.get("common") == room.d.get("common") and other.id != room.id:
+                    other_ledger = (other.d.get("paperclip") or {}).get("ledger") or {}
+                    if req_key in other_ledger:
+                        return {"duplicate": True, "queued": other_ledger[req_key].get("status") == "queued",
+                                "entry": other_ledger[req_key], "request_key": req_key}
 
-        active = pc.get("active_task")
-        if active and active.get("state") not in ("closed", "cancelled", "idle"):
+        owner_room, active = _active_repo_task(room)
+        if active:
             queued_item = {
                 "request_key": req_key,
                 "request_id": request_id or req_key,
@@ -538,15 +733,17 @@ def submit_request(room, *, title, criteria, path, request_id=None, source_chann
                 "path": norm_path,
                 "symbol": symbol or "",
                 "source_channel": source_channel,
+                "room_id": room.id,
                 "at": int(time.time()),
             }
             pc.setdefault("pending_requests", []).append(queued_item)
             ledger[req_key] = {"status": "queued", "request_key": req_key, "at": queued_item["at"]}
             room.save()
+            where = f"en la sala «{owner_room.d['name']}»" if owner_room and owner_room.id != room.id else "en este repositorio"
             room.event(
-                "Dekaz",
-                f"Ya hay una mejora activa en este repositorio ({active['issue_id']}). Dejo en espera «{queued_item['title']}» sin abrir una ejecución paralela.",
-                coordination=True,
+                "Sistema",
+                f"Ya hay una mejora activa {where} ({active['issue_id']}). Dejo en espera «{queued_item['title']}» sin abrir una ejecución paralela.",
+                technical=True,
                 engine="paperclip",
                 key=f"pc-queue-{req_key}",
             )
@@ -630,7 +827,7 @@ def submit_request(room, *, title, criteria, path, request_id=None, source_chann
 
         emit_evidence_message(
             room,
-            "Dekaz",
+            "Sistema",
             f"Encargo {issue_id} abierto en Paperclip para `{norm_path}` (base `{base_sha[:10]}`). "
             f"@{implementer['name']} preparará el cambio y @{reviewer['name']} lo revisará.",
             kind="localization",
@@ -642,7 +839,7 @@ def submit_request(room, *, title, criteria, path, request_id=None, source_chann
                 "source_channel": source_channel,
             },
             key=f"pc-open-{issue_id}",
-            coordination=True,
+            technical=True,
         )
         return {"duplicate": False, "queued": False, "task": task, "request_key": req_key}
 
@@ -778,6 +975,12 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
         },
         idempotency_key=f"cmt:{run_id}",
     )
+    # Persist optional private agent note / shared room decision from structured execution output
+    if isinstance(payload.get("memory_note"), str) and payload["memory_note"].strip():
+        memory.remember_agent(room.store, room.id, task["implementer"]["name"], payload["memory_note"], ref=new_sha[:10])
+    if isinstance(payload.get("room_decision"), str) and payload["room_decision"].strip():
+        memory.remember_room(room.store, room.id, payload["room_decision"], author=task["implementer"]["name"], ref=new_sha[:10])
+
     emit_evidence_message(
         room,
         task["implementer"]["name"],
@@ -795,6 +998,7 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
         diff_card=True,
         branch=task["branch_ref"][11:],
         path=applied["path"],
+        profile=task["implementer"]["profile_id"],
     )
     return {"accepted": True, "delivery": delivery, "task": task}
 
@@ -1012,8 +1216,9 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
         task["state"] = "running"
         room.save()
 
-        # Build bounded prompt for Hermes
+        # Build bounded prompt for Hermes including strictly isolated room & private agent memory
         file_content = source(room.root, task["head_sha"], task["path"])
+        mem_bundle = memory.build_context_bundle(room.store, room.id, actor["name"])
         prompt_payload = {
             "issue_id": task["issue_id"],
             "phase": phase,
@@ -1023,6 +1228,8 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             "base_sha": task["head_sha"],
             "content": file_content,
             "compact_retry": bool(task.get("compact_retry")),
+            "room_memory": mem_bundle["room_memory"],
+            "private_memory": mem_bundle["private_agent_memory"],
         }
         if task.get("last_feedback"):
             prompt_payload["last_feedback"] = task["last_feedback"]
@@ -1356,11 +1563,301 @@ def configure_external_pairing(room, *, public_paperclip_url, channel="chatgpt-d
     return pc["pairing"]
 
 
+# --- Unified Conversational Dispatch via Hermes + Isolated Memory (No legacy Supervisor fallback) ---
+
+def _resolve_chat_targets(room, text):
+    pc = _pc(room)
+    profiles = list((pc.get("agent_map") or {}).values())
+    if not profiles:
+        # Build lightweight profile descriptors from room members if team hasn't synced yet
+        for mid in room.d.get("members") or []:
+            m = room.store.members.get(mid)
+            if m:
+                profiles.append({
+                    "agent_id": mid,
+                    "profile_id": m.get("profile", "developer"),
+                    "name": m["name"],
+                    "role": m.get("profile", "developer"),
+                    "role_kind": "verify" if m.get("profile") in ("review", "qa", "security") else "execute",
+                    "model": m.get("model", "gpt-5-mini"),
+                    "avatar": m.get("avatar", "✨"),
+                    "color": m.get("color", "#8b5cf6"),
+                })
+    if not profiles:
+        profiles = [{
+            "agent_id": "agent-default",
+            "profile_id": "developer",
+            "name": "Vega",
+            "role": "Código",
+            "role_kind": "execute",
+            "model": "gpt-5-mini",
+            "avatar": "✨",
+            "color": "#8b5cf6",
+        }]
+
+    mentions = re.findall(r"(?<![\w@])@([\w-]+)", text or "")
+    matched = []
+    if mentions:
+        for name in mentions:
+            if name.casefold() in ("equipo", "team", "all", "todos"):
+                return profiles[:3]
+            found = next((p for p in profiles if p["name"].casefold() == name.casefold()), None)
+            if found and found not in matched:
+                matched.append(found)
+    if not matched:
+        # Check bare name addressing like "Vega, revisa..." or "Lúa, comprueba..."
+        low = (text or "").casefold()
+        for p in profiles:
+            if re.search(rf"\b{re.escape(p['name'].casefold())}\b", low):
+                matched.append(p)
+    return matched[:2] if matched else [profiles[0]]
+
+
+def _member_visuals(room, agent_name, profile_id):
+    for mid in room.d.get("members") or []:
+        m = room.store.members.get(mid)
+        if m and m["name"].casefold() == str(agent_name).casefold():
+            return mid, m.get("avatar", "✨"), m.get("color", "#8b5cf6"), m.get("profile", profile_id)
+    return None, "✨", "#8b5cf6", profile_id
+
+
+def handle_chat_message(room, *, text, author="MASTER", origin_channel="master", message_id=None,
+                        request_id=None, max_hops=1, paperclip_client=None, hermes_client=None):
+    """Handle any non-file conversation turn through Hermes Gateway with strictly isolated room & agent memory."""
+    pc = _pc(room)
+    chat_ledger = pc.setdefault("chat_ledger", {})
+    if request_id:
+        dedup_key = f"chat-{room.id}-{str(request_id).strip()}"
+        if dedup_key in chat_ledger:
+            return {"duplicate": True, "replies": chat_ledger[dedup_key].get("replies", [])}
+    else:
+        dedup_key = None
+
+    _, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+    targets = _resolve_chat_targets(room, text)
+    recent = [
+        {"id": e["id"], "author": e["author"], "text": e["text"][:500], "reply": e.get("reply")}
+        for e in room.events(14)
+        if not e.get("technical")
+    ]
+
+    replies = []
+    visited = set()
+    queue = [(t, message_id, text, author, 0) for t in targets]
+
+    while queue:
+        agent, reply_to_id, prompt_text, prompt_author, hop = queue.pop(0)
+        akey = agent["name"].casefold()
+        if akey in visited:
+            continue
+        visited.add(akey)
+
+        run_id = f"chat-{room.id[:8]}-{uid()[:8]}"
+        pc["chat_run"] = {
+            "run_id": run_id,
+            "agent": agent["name"],
+            "role": agent.get("role") or agent.get("profile_id", "agente"),
+            "state": "running",
+            "reply": reply_to_id,
+            "started_at": int(time.time()),
+        }
+        room.save()
+
+        try:
+            policy = profile_policy(agent["profile_id"], "verify")  # Chat turns are strictly read-only
+            mem = memory.build_context_bundle(room.store, room.id, agent["name"])
+            route = select_route(provider="openai", phase="chat", profile=agent["profile_id"], user_text=prompt_text)
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        f"Eres {agent['name']} (rol: {agent.get('role') or agent['profile_id']}) en la sala «{room.d['name']}». "
+                        f"Respondes a {prompt_author} (canal: {origin_channel}). "
+                        "Responde en español, claro y breve. Si quieres guardar una nota privada para ti en esta sala "
+                        "o una decisión compartida de sala, o pedir ayuda a un especialista puntual, puedes devolver JSON con "
+                        '{"text":"...", "memory_note":"opcional", "room_decision":"opcional", '
+                        '"ask_specialist":{"skill":"...","reason":"...","question":"...","delivery":"..."}}; '
+                        "si no, responde en texto normal."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps({
+                        "room": room.d["name"],
+                        "origin_channel": origin_channel,
+                        "author": prompt_author,
+                        "message": prompt_text,
+                        "recent_thread": recent,
+                        "room_memory": mem["room_memory"],
+                        "private_agent_memory": mem["private_agent_memory"],
+                    }, ensure_ascii=False),
+                },
+            ]
+            resp = hclient.start_run(
+                run_id,
+                route["primary_model"],
+                messages,
+                policy,
+                max_tokens=min(900, route["max_tokens"]),
+                idempotency_key=run_id,
+                metadata={"kind": "chat", "room_id": room.id, "agent": agent["name"], "origin_channel": origin_channel},
+            )
+            if (resp.get("state") or "").lower() in ("queued", "running", "started"):
+                remote_rid = resp.get("run_id") or run_id
+                for _ in range(40):
+                    polled = hclient.get_run(remote_rid)
+                    if (polled.get("state") or "").lower() not in ("queued", "running", "started"):
+                        resp = polled
+                        break
+                    time.sleep(0.5)
+
+            record_run_cost(room, run_id, resp.get("usage"), model=resp.get("model") or route["primary_model"])
+            raw_text = (resp.get("text") or "").strip()
+            check(bool(raw_text), f"@{agent['name']} terminó sin respuesta.")
+
+            reply_text = raw_text
+            ask_spec = None
+            try:
+                parsed = _extract_json_object(raw_text)
+                if isinstance(parsed.get("text"), str) and parsed["text"].strip():
+                    reply_text = parsed["text"].strip()
+                if isinstance(parsed.get("memory_note"), str) and parsed["memory_note"].strip():
+                    memory.remember_agent(room.store, room.id, agent["name"], parsed["memory_note"], ref=run_id)
+                if isinstance(parsed.get("room_decision"), str) and parsed["room_decision"].strip():
+                    memory.remember_room(room.store, room.id, parsed["room_decision"], author=agent["name"], ref=run_id)
+                if isinstance(parsed.get("ask_specialist"), dict):
+                    ask_spec = parsed["ask_specialist"]
+            except Exception:
+                pass
+
+            mid, avatar, color, role_label = _member_visuals(room, agent["name"], agent.get("role") or agent["profile_id"])
+            ev_id = emit_evidence_message(
+                room,
+                agent["name"],
+                reply_text[:4000],
+                kind="chat_reply",
+                evidence={"run_id": run_id, "origin_channel": origin_channel, "role": role_label},
+                key=f"pc-chat-{run_id}",
+                reply=reply_to_id,
+                member=mid or agent["agent_id"],
+                avatar=avatar,
+                color=color,
+                profile=role_label,
+                provider="hermes",
+                model=resp.get("model") or route["primary_model"],
+            )
+            replies.append({"event_id": ev_id, "agent": agent["name"], "run_id": run_id, "text": reply_text})
+            recent.append({"id": ev_id, "author": agent["name"], "text": reply_text[:500], "reply": reply_to_id})
+
+            # If agent recommended a specialist in chat, invoke read-only specialist citing this message
+            if ask_spec and ask_spec.get("skill") and ask_spec.get("question"):
+                consult_specialist(
+                    room,
+                    skill=ask_spec["skill"],
+                    reason=ask_spec.get("reason") or f"Solicitado por @{agent['name']} en el chat",
+                    question=ask_spec["question"],
+                    evidence_text=ask_spec.get("evidence") or reply_text[:1500],
+                    deliverable=ask_spec.get("delivery") or "Diagnóstico puntual",
+                    duration="puntual",
+                    persistent=ask_spec.get("persistent") is True,
+                    reply_to=ev_id,
+                    paperclip_client=paperclip_client,
+                    hermes_client=hclient,
+                )
+
+            # Bounded agent-to-agent follow-up when this agent @mentions another room agent
+            if hop < max_hops:
+                peer_mentions = re.findall(r"(?<![\w@])@([\w-]+)", reply_text)
+                if peer_mentions:
+                    all_profiles = list((pc.get("agent_map") or {}).values()) or _resolve_chat_targets(room, "@equipo")
+                    for pname in peer_mentions:
+                        peer = next((p for p in all_profiles if p["name"].casefold() == pname.casefold()), None)
+                        if peer and peer["name"].casefold() not in visited:
+                            queue.append((peer, ev_id, reply_text, agent["name"], hop + 1))
+                            break
+        finally:
+            pc["chat_run"] = None
+            room.save()
+
+    if dedup_key:
+        chat_ledger[dedup_key] = {"at": int(time.time()), "replies": [r["event_id"] for r in replies]}
+        room.save()
+    return {"duplicate": False, "replies": replies}
+
+
+# --- Large Change Gate Reserved Strictly to MASTER ---
+
+_DESTRUCTIVE_PATTERNS = re.compile(
+    r"(?i)\b(?:DROP\s+TABLE|TRUNCATE\s+TABLE|DELETE\s+FROM\s+\w+\s*;|shutil\.rmtree|rm\s+-rf|os\.remove|unlink\()"
+)
+_PERMISSION_PATTERNS = re.compile(
+    r"(?i)(?:\b(?:auth|permission|acl|rbac|secret|vault|token|password|credential|private_key|oauth|sudo)\b|\.env\b)"
+)
+
+
+def assess_large_change(room, task, *, diff_text="", publish_external=False):
+    """Determine if a change is 'large' and therefore requires explicit MASTER approval."""
+    reasons = []
+    if publish_external:
+        reasons.append("Publicación externa (push/PR o despliegue fuera del repositorio local).")
+
+    path = str(task.get("path") or "")
+    changed_files = []
+    try:
+        raw_files = git(room.root, "diff", "--name-only", task["base_sha"], task["head_sha"])
+        changed_files = [f for f in raw_files.splitlines() if f.strip()]
+    except Exception:
+        changed_files = [path] if path else []
+
+    if len(changed_files) > 1:
+        reasons.append(f"Ampliación sustancial del alcance ({len(changed_files)} archivos modificados).")
+
+    if not diff_text and task.get("deliveries"):
+        diff_text = task["deliveries"][-1].get("diff", "")
+    added_or_removed = [
+        ln for ln in (diff_text or "").splitlines()
+        if (ln.startswith("+") and not ln.startswith("+++")) or (ln.startswith("-") and not ln.startswith("---"))
+    ]
+    if len(added_or_removed) > 250:
+        reasons.append(f"Ampliación sustancial del cambio ({len(added_or_removed)} líneas modificadas).")
+
+    added_lines = "\n".join(ln[1:] for ln in added_or_removed if ln.startswith("+"))
+    if _DESTRUCTIVE_PATTERNS.search(added_lines):
+        reasons.append("Posible pérdida de datos u operación destructiva detectada en el diff.")
+
+    if _PERMISSION_PATTERNS.search(path) or _PERMISSION_PATTERNS.search(added_lines):
+        reasons.append("Cambio relacionado con permisos, autenticación, seguridad o credenciales.")
+
+    return bool(reasons), reasons
+
+
+def approve_large_change(room, sha, *, origin_channel="master"):
+    """Explicit approval for large changes — strictly reserved to MASTER."""
+    check(origin_channel == "master", "Solo MASTER puede aprobar cambios grandes o de alto impacto.")
+    pc = _pc(room)
+    task = pc.get("active_task")
+    check(task is not None and task.get("head_sha") == sha, "La versión pendiente de aprobación ha cambiado.")
+    task["master_approved_sha"] = sha
+    task["master_approved_at"] = int(time.time())
+    if task.get("state") == "awaiting_master_approval":
+        task["state"] = "approved"
+    room.save()
+    room.event(
+        "Sistema",
+        f"MASTER aprobó explícitamente el cambio grande `{sha[:10]}`.",
+        technical=True,
+        engine="paperclip",
+        key=f"pc-master-appr-{sha}",
+    )
+    return {"approved": True, "sha": sha, "task": task}
+
+
 # --- Fase 5: Verified Integration, GitHub PR Gate Separation & Squash Recheck ---
 
 def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
-                       github_pr_checks_pending=False, perform_local_ff=True):
-    """Integrate approved SHA or verify post-merge/squash state; reopen review on squash divergence."""
+                       github_pr_checks_pending=False, perform_local_ff=True,
+                       origin_channel="master", publish_external=False):
+    """Integrate approved SHA or verify post-merge/squash state; enforce MASTER approval on large changes."""
     lock = _repo_lock(room.d["common"])
     with lock:
         pc = _pc(room)
@@ -1368,6 +1865,29 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
         check(task is not None, "No hay una mejora activa para integrar.")
         check(task.get("approved_sha") == sha and task.get("head_sha") == sha,
               "Solo la aprobación de la última versión entregada habilita la integración.")
+
+        is_large, large_reasons = assess_large_change(room, task, publish_external=publish_external)
+        if is_large and task.get("master_approved_sha") != sha:
+            if origin_channel != "master":
+                task["state"] = "awaiting_master_approval"
+                task["large_change_reasons"] = large_reasons
+                room.save()
+                room.event(
+                    "Sistema",
+                    "Cambio grande reservado a MASTER: " + " ".join(large_reasons),
+                    technical=True,
+                    engine="paperclip",
+                    key=f"pc-need-master-{sha}",
+                )
+                return {
+                    "integrated": False,
+                    "state": "awaiting_master_approval",
+                    "large_change_reasons": large_reasons,
+                    "sha": sha,
+                }
+            # Direct explicit MASTER call in the app counts as MASTER approval
+            task["master_approved_sha"] = sha
+            task["large_change_reasons"] = large_reasons
 
         if github_pr_checks_pending:
             task["state"] = "awaiting_pr_checks"
@@ -1490,8 +2010,10 @@ def status_view(room):
             "run_id": active_run["run_id"] if active_run else "",
             "run_state": active_run["state"] if active_run else "",
             "last_error": task.get("last_error", ""),
+            "large_change_reasons": list(task.get("large_change_reasons") or []),
+            "awaiting_master_approval": task.get("state") == "awaiting_master_approval",
             "rejections": len(task.get("rejections") or []),
-            "can_integrate": bool(task.get("approved_sha") and task["approved_sha"] == task["head_sha"] and task["state"] == "approved"),
+            "can_integrate": bool(task.get("approved_sha") and task["approved_sha"] == task["head_sha"] and task["state"] in ("approved", "awaiting_master_approval")),
         }
     accounted = pc.get("accounted_runs") or {}
     spend = {
@@ -1501,6 +2023,7 @@ def status_view(room):
         "partial_coverage": bool(pc.get("partial_cost_coverage")),
         "internal_cap_disabled": True,
     }
+    chat_run = pc.get("chat_run")
     ok_switch, switch_reason = room.engine_idle_check()
     return {
         "engine": room.engine(),
@@ -1514,6 +2037,9 @@ def status_view(room):
         "available_profiles": available_profiles,
         "task_participants": participants,
         "active_execution": active_execution,
+        "chat_run": chat_run if (chat_run and chat_run.get("state") == "running") else None,
+        "team_history": list(pc.get("team_history") or [])[-20:],
+        "memory": memory.summary_for_room(room.store, room.id),
         "pending_requests": list(pc.get("pending_requests") or []),
         "history_count": len(pc.get("history") or []),
         "spend": spend,

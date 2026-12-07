@@ -386,6 +386,12 @@ button, input, select, textarea { font-family: inherit; }
   background: var(--bubble-out); color: var(--bubble-out-ink);
   border-bottom-right-radius: 6px;
 }
+.msg-row.mine.dekaz-mine .bubble {
+  background: linear-gradient(135deg, #0f766e, #0ea5e9);
+  color: #fff;
+}
+.msg-row.mine .sender-name { color: rgba(255, 255, 255, 0.96) !important; }
+.msg-row.mine .sender-badge { background: rgba(255, 255, 255, 0.2); color: #fff; }
 
 .bubble-header {
   display: flex; align-items: center; gap: 7px; margin-bottom: 4px; flex-wrap: wrap;
@@ -1512,11 +1518,19 @@ function renderRoom(scrollBottom = false) {
       </div>`).join("") +
     `<div class="agent-chip" onclick="openNewAgent()" style="border-style:dashed">＋ Agente</div>`;
 
-  // Render Messages Feed
+  // Render Messages Feed (deduplicated by event id across SSE reconnects)
   const itemsHtml = [];
+  const seenEventIds = new Set();
   for (const e of r.events) {
-    const isMine = Boolean(e.human && !e.personal_dot);
-    const isAgent = Boolean(e.member);
+    if (e.id != null) {
+      if (seenEventIds.has(e.id)) continue;
+      seenEventIds.add(e.id);
+    }
+    const isTechnical = Boolean(e.technical || e.author === "Sistema");
+    const isMaster = Boolean(e.human && !e.personal_dot);
+    const isDekaz = Boolean(e.personal_dot && !isTechnical);
+    const isMine = isMaster || isDekaz;
+    const isAgent = Boolean(e.member || e.specialist || (e.evidence && !isTechnical && !isMine && !e.diff_card));
 
     if (!isMine && !isAgent) {
       if (e.diff_card) {
@@ -1562,34 +1576,24 @@ function renderRoom(scrollBottom = false) {
           </div></div>`);
         continue;
       }
-      if (e.author === "Dekaz" || e.coordination || e.specialist || e.consultation || e.evidence) {
+      if (isTechnical) {
         const ev = e.evidence || null;
-        const evParts = ev ? [
-          ev.kind ? `evidencia: ${ev.kind}` : "",
-          ev.file ? ev.file : "",
-          ev.sha ? ev.sha.slice(0, 10) : (ev.revision ? ev.revision.slice(0, 10) : ""),
-          ev.verified_sha ? `verificado ${ev.verified_sha.slice(0, 10)}` : "",
-          ev.mode ? ev.mode : "",
-        ].filter(Boolean) : [];
-        const evBar = evParts.length ? `<div style="margin-top:6px;font-size:11px;color:var(--muted);background:var(--input-bg);padding:4px 8px;border-radius:8px">${esc(evParts.join(" · "))}</div>` : "";
-        itemsHtml.push(`<div class="msg-row theirs" id="ev-${Number(e.id)}">
-          <div class="msg-avatar" style="background:var(--accent)">${esc(e.avatar || "✦")}</div>
-          <div class="msg-col"><div class="bubble">
-            <div class="bubble-header"><span class="sender-name">${esc(e.author)}</span>
-              <span class="sender-badge">${e.engine === "paperclip" ? "Paperclip · Evidencia" : e.personal_dot ? "Canal de mi Dot" : e.specialist || e.consultation ? "Consulta" : "Coordinación local"}</span>
-            </div><div class="bubble-text">${renderMarkdown(e.text)}</div>${evBar}
-          </div><div class="bubble-foot">${fmtTime(e.at)}</div></div>
-        </div>`);
+        const tag = ev && (ev.sha || ev.revision || ev.verified_sha) ? ` <code>${esc((ev.verified_sha || ev.sha || ev.revision).slice(0, 10))}</code>` : "";
+        itemsHtml.push(`<div class="sys-pill-row" id="ev-${Number(e.id)}"><div class="sys-pill">${esc(e.text.split("\n")[0])}${tag}</div></div>`);
         continue;
       }
-      if (S.showTechLogs || (e.author === "Sistema" && !e.text.startsWith("Se une @"))) {
+      if (e.author === "Dekaz" || e.coordination || e.consultation) {
+        itemsHtml.push(`<div class="sys-pill-row" id="ev-${Number(e.id)}"><div class="sys-pill">⚙️ ${esc(e.text.split("\n")[0])}</div></div>`);
+        continue;
+      }
+      if (S.showTechLogs) {
         itemsHtml.push(`<div class="sys-pill-row"><div class="sys-pill">${esc(e.author)} · ${esc(e.text.split("\n")[0])}</div></div>`);
       }
       continue;
     }
 
-    const rowCls = isMine ? "mine" : "theirs";
-    const avStyle = `background:${esc(e.color || "#8b5cf6")}`;
+    const rowCls = isDekaz ? "mine dekaz-mine" : isMine ? "mine" : "theirs";
+    const avStyle = isDekaz ? "background:linear-gradient(135deg,#0f766e,#0ea5e9)" : isMaster ? "background:linear-gradient(135deg,#4f46e5,#2563eb)" : `background:${esc(e.color || "#8b5cf6")}`;
     const quoteHtml = e.quote ? `
       <div class="quote-block" onclick="scrollToEvent(${e.quote.id})">
         <div class="quote-author">↩ ${esc(e.quote.author)}</div>
@@ -1597,38 +1601,65 @@ function renderRoom(scrollBottom = false) {
       </div>` : "";
 
     let headerHtml = "";
-    if (!isMine) {
-      const stageTxt = e.specialist ? " · Consulta" : e.stage ? ` · ${e.stage}` : "";
+    if (isMine) {
+      const who = isDekaz ? "Dekaz" : "MASTER";
+      const badge = isDekaz ? "Dot personal" : "Propietario";
       headerHtml = `
         <div class="bubble-header">
-          <span class="sender-name" style="color:${esc(e.color || 'var(--accent)')}" data-id="${esc(e.member)}" onclick="openEditAgent(this.dataset.id)">${esc(e.author)}</span>
-          <span class="sender-badge">${esc((S.catalog_profiles[e.profile] || e.profile || "agente") + stageTxt)}</span>
+          <span class="sender-name">${who}</span>
+          <span class="sender-badge">${badge}</span>
+        </div>`;
+    } else {
+      const stageTxt = e.specialist ? " · Especialista puntual" : e.stage ? ` · ${e.stage}` : "";
+      const roleTxt = S.catalog_profiles[e.profile] || e.profile || (e.evidence?.role) || "agente";
+      headerHtml = `
+        <div class="bubble-header">
+          <span class="sender-name" style="color:${esc(e.color || 'var(--accent)')}" data-id="${esc(e.member || '')}" onclick="${e.member ? 'openEditAgent(this.dataset.id)' : ''}">${esc(e.author)}</span>
+          <span class="sender-badge">${esc(roleTxt + stageTxt)}</span>
           <span class="sender-model">${esc(providerShortBadge(e.provider || "", e.model || "", e.route_reason || ""))}</span>
         </div>`;
     }
 
+    const ev = e.evidence || null;
+    const evParts = (!isMine && ev) ? [
+      ev.kind && ev.kind !== "chat_reply" ? ev.kind : "",
+      ev.file || "",
+      ev.sha ? ev.sha.slice(0, 10) : (ev.revision ? ev.revision.slice(0, 10) : ""),
+      ev.run_id ? ev.run_id.slice(0, 16) : "",
+      ev.duration ? `duración: ${ev.duration}` : "",
+      ev.decision || "",
+    ].filter(Boolean) : [];
+    const evBar = evParts.length ? `<div style="margin-top:6px;font-size:11px;color:var(--muted);background:var(--input-bg);padding:4px 8px;border-radius:8px">${esc(evParts.join(" · "))}</div>` : "";
+
     let checkHtml = "";
-    if (isMine) {
+    if (isMaster) {
       if (e.receipt === "failed") checkHtml = `<span class="checks failed">Error !</span>`;
       else if (e.receipt === "local") checkHtml = `<span>Revisado localmente</span> <span class="checks read">✓</span>`;
       else if (e.receipt === "read" && e.read_by?.length) checkHtml = `<span>Respondido</span> <span class="checks read">✓✓</span>`;
-      else if (e.receipt === "typing") checkHtml = `<span>Escribiendo…</span> <span class="checks read">✓✓</span>`;
-      else checkHtml = `<span>Guardado</span> <span class="checks">✓</span>`;
+      else if (e.receipt === "typing") checkHtml = `<span>Trabajando…</span> <span class="checks read">✓✓</span>`;
+      else checkHtml = `<span>Enviado</span> <span class="checks">✓</span>`;
+    } else if (isDekaz) {
+      checkHtml = `<span>Canal Dekaz</span> <span class="checks read">✓</span>`;
     }
+
+    const avatarNode = isMine
+      ? `<div class="msg-avatar" style="${avStyle}" title="${isDekaz ? 'Dekaz (Dot personal)' : 'MASTER'}">${isDekaz ? '✦' : '👑'}</div>`
+      : `<div class="msg-avatar" style="${avStyle}" data-id="${esc(e.member || '')}" onclick="${e.member ? 'openEditAgent(this.dataset.id)' : ''}" title="Configurar a ${esc(e.author)}">${esc(e.avatar || "✨")}</div>`;
 
     itemsHtml.push(`
       <div class="msg-row ${rowCls}" id="ev-${e.id}">
-        ${!isMine ? `<div class="msg-avatar" style="${avStyle}" data-id="${esc(e.member)}" onclick="openEditAgent(this.dataset.id)" title="Configurar a ${esc(e.author)}">${esc(e.avatar || "✨")}</div>` : ""}
+        ${avatarNode}
         <div class="msg-col">
           <div class="bubble">
             ${headerHtml}
             ${quoteHtml}
             <div class="bubble-text">${renderMarkdown(e.text)}</div>
+            ${evBar}
           </div>
           <div class="bubble-foot">
             <span>${fmtTime(e.at)}</span>
             ${checkHtml}
-            <button class="reply-btn-inline" data-author="${esc(e.author)}" data-preview="${esc(e.text.split("\n")[0].slice(0, 60))}" onclick="setReply(${e.id}, this.dataset.author, this.dataset.preview)">↩ Responder</button>
+            <button class="reply-btn-inline" data-author="${esc(isMaster ? 'MASTER' : isDekaz ? 'Dekaz' : e.author)}" data-preview="${esc(e.text.split("\n")[0].slice(0, 60))}" onclick="setReply(${e.id}, this.dataset.author, this.dataset.preview)">↩ Responder</button>
           </div>
         </div>
       </div>`);
@@ -1706,6 +1737,7 @@ function workPanel(r, inline) {
       uncertain: "Conexión incierta · reconcilia antes de repetir",
       review_stop: "Detenido tras 2 rechazos",
       approved: "Aprobado · listo para integrar",
+      awaiting_master_approval: "Cambio grande · requiere aprobación de MASTER",
       awaiting_pr_checks: "Esperando checks de PR en GitHub",
       retry_pending: "Preparando reintento compacto",
     };
@@ -1713,12 +1745,16 @@ function workPanel(r, inline) {
     if (["paused", "blocked", "retry_pending"].includes(ex.state)) {
       btns.push(`<button class="btn-primary" onclick="paperclipAction('resume')">▶ Reanudar</button>`);
     }
-    if (ex.can_integrate) {
+    if (ex.awaiting_master_approval) {
+      btns.push(`<button class="btn-primary" onclick="paperclipAction('approve-large', {sha:'${esc(ex.approved_sha || ex.head_sha)}'})">👑 Aprobar cambio grande (MASTER)</button>`);
+    }
+    if (ex.can_integrate && !ex.awaiting_master_approval) {
       btns.push(`<button class="btn-primary" onclick="paperclipAction('integrate', {sha:'${esc(ex.approved_sha)}'})">🚀 Integrar cambio</button>`);
     }
     btns.push(`<button class="btn-secondary" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>`);
     btns.push(`<button class="btn-secondary" onclick="paperclipAction('cancel')">⛔ Cancelar</button>`);
-    const det = (statusLabels[ex.state] || ex.state) + (ex.last_error ? ` · ${ex.last_error}` : "");
+    const largeInfo = (ex.large_change_reasons || []).length ? ` · ${ex.large_change_reasons.join(" ")}` : "";
+    const det = (statusLabels[ex.state] || ex.state) + largeInfo + (ex.last_error ? ` · ${ex.last_error}` : "");
     return `<div class="work-card ${cls}${inline ? ' inline' : ''}">
       <div class="work-title">Paperclip · ${esc(ex.path)} · ${esc(ex.phase)} (${esc(ex.owner)})</div>
       <div class="work-detail">${esc(ex.title)}</div>
@@ -1918,36 +1954,33 @@ function renderDrawer(r) {
   document.getElementById("btnNewDebateDrawer").disabled = !!(r.pending || r.job_card || r.blocked || r.live?.active || r.kit_status?.running?.length);
 
   const u = r.usage, lim = r.limits, b = S.budget || {};
-  const pc = r.paperclip || {engine: r.engine || "dotkit"};
-  const isPc = (r.engine || pc.engine) === "paperclip";
+  const pc = r.paperclip || {};
   const pcExec = pc.active_execution;
   const pcPartial = !!(b.partial_coverage || pc.spend?.partial_coverage);
+  const mem = pc.memory || {room_notes: 0, agent_notes: {}};
+  const agentMemCount = Object.values(mem.agent_notes || {}).reduce((acc, n) => acc + Number(n || 0), 0);
   const pcCardHtml = `
     <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
       <div style="display:flex;justify-content:space-between;align-items:center;font-weight:700;color:var(--ink);font-size:12.5px;margin-bottom:6px">
-        <span>Motor del proyecto</span>
-        <span class="sender-badge">${isPc ? "Paperclip + Hermes" : "DotKit local"}</span>
+        <span>Motor unificado</span>
+        <span class="sender-badge">Paperclip + Hermes</span>
       </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">
-        <button class="icon-pill" ${!pc.can_switch_engine ? "disabled" : ""} onclick="switchProjectEngine('${isPc ? "dotkit" : "paperclip"}')" title="${esc(pc.switch_block_reason || "Cambiar motor entre tareas")}">
-          ${isPc ? "↩ Volver a DotKit" : "⚡ Activar Paperclip"}
-        </button>
+      <div style="font-size:11.5px;line-height:1.45;margin-bottom:6px">
+        <div>Disponibles: <strong>${(pc.available_profiles || []).length}</strong> · En tarea: <strong>${(pc.task_participants || []).length}</strong> · En curso: <strong>${pcExec ? esc(pcExec.phase + " (" + pcExec.owner + ")") : (pc.chat_run ? esc("chat (" + pc.chat_run.agent + ")") : "ninguna")}</strong></div>
+        <div>Memoria sala: <strong>${Number(mem.room_notes || 0)}</strong> · Memoria agentes: <strong>${agentMemCount}</strong></div>
+      </div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap">
+        <button class="icon-pill" onclick="createNewProjectChat()">💬 Nuevo chat</button>
         <button class="icon-pill" onclick="createLocalBackup()">💾 Respaldo</button>
+        <button class="icon-pill" onclick="paperclipAction('health')">🩺 Salud</button>
+        <button class="icon-pill" onclick="paperclipAction('sync')">🔄 Sincronizar</button>
+        ${(pc.pending_approvals || []).length ? `<button class="icon-pill" onclick="paperclipAction('approve-onboarding')">✅ Aprobar alta</button>` : ""}
+        ${pcExec && ["paused", "blocked", "retry_pending"].includes(pcExec.state) ? `<button class="icon-pill" onclick="paperclipAction('resume')">▶ Reanudar</button>` : ""}
+        ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>` : ""}
+        ${pcExec && pcExec.awaiting_master_approval ? `<button class="icon-pill" onclick="paperclipAction('approve-large', {sha:'${esc(pcExec.approved_sha || pcExec.head_sha)}'})">👑 Aprobar (MASTER)</button>` : ""}
+        ${pcExec && pcExec.can_integrate && !pcExec.awaiting_master_approval ? `<button class="icon-pill" onclick="paperclipAction('integrate', {sha:'${esc(pcExec.approved_sha)}'})">🚀 Integrar</button>` : ""}
+        ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('cancel')">⛔ Cancelar</button>` : ""}
       </div>
-      ${!pc.can_switch_engine && pc.switch_block_reason ? `<div style="font-size:11px;color:var(--muted)">${esc(pc.switch_block_reason)}</div>` : ""}
-      ${isPc ? `
-        <div style="margin-top:6px;font-size:11.5px;line-height:1.45">
-          <div>Disponibles: <strong>${(pc.available_profiles || []).length}</strong> · En tarea: <strong>${(pc.task_participants || []).length}</strong> · En curso: <strong>${pcExec ? esc(pcExec.phase + " (" + pcExec.owner + ")") : "ninguna"}</strong></div>
-          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px">
-            <button class="icon-pill" onclick="paperclipAction('health')">🩺 Salud</button>
-            <button class="icon-pill" onclick="paperclipAction('sync')">🔄 Sincronizar</button>
-            ${(pc.pending_approvals || []).length ? `<button class="icon-pill" onclick="paperclipAction('approve-onboarding')">✅ Aprobar alta</button>` : ""}
-            ${pcExec && ["paused", "blocked", "retry_pending"].includes(pcExec.state) ? `<button class="icon-pill" onclick="paperclipAction('resume')">▶ Reanudar</button>` : ""}
-            ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>` : ""}
-            ${pcExec && pcExec.can_integrate ? `<button class="icon-pill" onclick="paperclipAction('integrate', {sha:'${esc(pcExec.approved_sha)}'})">🚀 Integrar</button>` : ""}
-            ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('cancel')">⛔ Cancelar</button>` : ""}
-          </div>
-        </div>` : ""}
     </div>`;
   document.getElementById("drawerUsage").innerHTML = `
     ${pcCardHtml}
@@ -1971,15 +2004,17 @@ function renderDrawer(r) {
   `;
 }
 
-async function switchProjectEngine(engine) {
+async function createNewProjectChat() {
   if (!S.room) return;
+  const title = prompt("Nombre para el nuevo chat independiente en este proyecto (opcional):", "");
+  if (title === null) return;
   try {
-    const res = await api("/api/engine", { room_id: S.room.id, engine });
-    S.room = res.room;
+    const res = await api("/api/rooms/new-chat", { room_id: S.room.id, title });
     S.rooms = res.rooms;
+    S.room = res.active_room;
     renderSidebar();
-    renderRoom(false);
-    toast(engine === "paperclip" ? "Motor cambiado a Paperclip + Hermes" : "Motor restaurado a DotKit local");
+    renderRoom(true);
+    toast("Nueva sala creada para el proyecto");
   } catch (e) {
     toast(e.message, true);
   }

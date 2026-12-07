@@ -171,17 +171,42 @@ class StoreDB:
             self.lock.close()
             raise ValueError("Ya hay una sesión abierta en este directorio") from None
         self.db = sqlite3.connect(self.home / "chat.sqlite", check_same_thread=False)
-        check(self.db.execute("pragma user_version").fetchone()[0] in (0, 1), "Versión de datos incompatible")
+        schema_ver = self.db.execute("pragma user_version").fetchone()[0]
+        check(schema_ver in (0, 1, 2), "Versión de datos incompatible")
         self.db.executescript(
             """
-        CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, repo TEXT UNIQUE, data TEXT);
+        CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, repo TEXT, data TEXT);
+        CREATE INDEX IF NOT EXISTS rooms_by_repo ON rooms(repo);
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, room TEXT, body TEXT, key TEXT UNIQUE);
         CREATE INDEX IF NOT EXISTS by_room ON events(room,id);
         CREATE TABLE IF NOT EXISTS roster(id TEXT PRIMARY KEY, data TEXT);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-        PRAGMA user_version=1;
+        CREATE TABLE IF NOT EXISTS memories(
+            room TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            data TEXT NOT NULL,
+            updated INTEGER NOT NULL,
+            PRIMARY KEY(room, agent, scope)
+        );
         """
         )
+        # Non-destructive migration from v1 (repo TEXT UNIQUE) -> v2 (multiple rooms per repo)
+        if schema_ver == 1:
+            ddl = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='rooms'").fetchone()
+            if ddl and "UNIQUE" in (ddl[0] or "").upper():
+                with self.db:
+                    self.db.executescript(
+                        """
+                        CREATE TABLE rooms_v2(id TEXT PRIMARY KEY, repo TEXT, data TEXT);
+                        INSERT INTO rooms_v2(id, repo, data) SELECT id, repo, data FROM rooms;
+                        DROP TABLE rooms;
+                        ALTER TABLE rooms_v2 RENAME TO rooms;
+                        CREATE INDEX IF NOT EXISTS rooms_by_repo ON rooms(repo);
+                        """
+                    )
+        with self.db:
+            self.db.execute("PRAGMA user_version=2")
         self.rooms = {k: Room(self, unpack(d)) for k, d in self.db.execute("select id,data from rooms")}
         self.members = {}
         for idx, (k, d) in enumerate(self.db.execute("select id,data from roster")):
@@ -525,6 +550,44 @@ class StoreDB:
         self.rooms[d["id"]] = room
         return room
 
+    def create_chat_for_project(self, path, title="", *, engine="paperclip", attach_starter_team=True):
+        """Create an additional independent chat room for an existing repository (sharing 1-active-task-per-repo limit)."""
+        root, common = canonical(path)
+        check(not self.home.is_relative_to(Path(root)), "Guarda los datos fuera del repositorio")
+        oid, _ = Store(root).load()
+        if oid is None:
+            return self.register_or_adopt(root, project_name=title, attach_starter_team=attach_starter_team)
+        state = dispatch(root, "validate")
+        base_name = (title or "").strip()[:120] or f"{state['project']} · Sala {sum(1 for r in self.rooms.values() if r.d['common'] == common) + 1}"
+        d = dict(
+            id=uid(),
+            root=root,
+            common=common,
+            name=base_name,
+            remote=None,
+            members=[],
+            work=None,
+            job=None,
+            pending=None,
+            blocked=False,
+            count=0,
+            tokens=0,
+            reserved=0,
+            limits=dict(calls=24, seconds=900, output=1800, total=43200),
+            began=None,
+            tools=0,
+            queue=[],
+            stamp=0,
+            engine=engine if engine in VALID_ENGINES else "paperclip",
+            paperclip=default_paperclip_state(),
+        )
+        room = Room(self, d)
+        room.event("Sistema", "Sala independiente creada para " + state["project"], technical=True)
+        self.rooms[d["id"]] = room
+        if attach_starter_team:
+            self.ensure_starter_team(room)
+        return room
+
     def register_or_adopt(self, path, project_name="", attach_starter_team=True, objective=""):
         from . import teams
         root, common = canonical(path)
@@ -737,11 +800,19 @@ class Room:
     def event(self, author, text, *, key=None, max_len=24000, **meta):
         body = dict(author=author, text=safe(text, max_len=max_len), at=int(time.time()), **meta)
         with self.db:
+            if key:
+                existing = self.db.execute("select id from events where key=?", (key,)).fetchone()
+                if existing:
+                    return existing[0]
             cur = self.db.execute(
                 "insert or ignore into events(room,body,key) values(?,?,?)",
                 (self.id, json.dumps(body), key),
             )
             self._save()
+        if key and not cur.rowcount:
+            existing = self.db.execute("select id from events where key=?", (key,)).fetchone()
+            if existing:
+                return existing[0]
         return cur.lastrowid
 
     def events(self, limit=180):
@@ -795,13 +866,41 @@ class Room:
         check(oid == s["state_commit"], "Estado modificado. Vuelve a consultar.")
         return s, data
 
-    def human(self, text, reply=None, *, status_query=False):
+    def human(self, text, reply=None, *, status_query=False, request_id=None):
         if reply:
             check(
                 self.db.execute("select 1 from events where id=? and room=?", (reply, self.id)).fetchone(),
                 "Mensaje fuera del grupo",
             )
-        return self.event("Tú", text, reply=reply, human=True, status_query=status_query)
+        key = f"master-msg-{self.id}-{request_id}" if request_id else None
+        return self.event(
+            "MASTER",
+            text,
+            key=key,
+            reply=reply,
+            human=True,
+            origin_channel="master",
+            status_query=status_query,
+        )
+
+    def dekaz_message(self, text, reply=None, *, request_id=None, dot_request=False, single_reply=False):
+        if reply:
+            check(
+                self.db.execute("select 1 from events where id=? and room=?", (reply, self.id)).fetchone(),
+                "Mensaje fuera del grupo",
+            )
+        key = f"dekaz-msg-{self.id}-{request_id}" if request_id else None
+        return self.event(
+            "Dekaz",
+            text,
+            key=key,
+            reply=reply,
+            personal_dot=True,
+            origin_channel="dekaz",
+            technical=False,
+            dot_request=dot_request,
+            single_reply=single_reply,
+        )
 
     def limits(self, calls, seconds, output, total):
         d = self.d
