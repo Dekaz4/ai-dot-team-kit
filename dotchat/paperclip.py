@@ -283,6 +283,13 @@ class PaperclipClient:
                                 ag = updated
                         except PaperclipError:
                             pass
+                        if ag.get("lifecycleState") not in ("ready", "active", None):
+                            try:
+                                retried = self._request_json("POST", f"/api/agents/{quote(str(ag['id']), safe='')}/lifecycle/retry", {})
+                                if isinstance(retried, dict) and retried.get("id"):
+                                    ag = retried
+                            except PaperclipError:
+                                pass
                     return {
                         "agent_id": ag["id"],
                         "agent": ag,
@@ -312,6 +319,13 @@ class PaperclipClient:
                 idempotency_key=f"agent:{cid}:{pid}",
             )
             ag_obj = created.get("agent") if isinstance(created.get("agent"), dict) else created
+            if ag_obj.get("id") and ag_obj.get("lifecycleState") not in ("ready", "active", None, "pending_approval"):
+                try:
+                    retried = self._request_json("POST", f"/api/agents/{quote(str(ag_obj['id']), safe='')}/lifecycle/retry", {})
+                    if isinstance(retried, dict) and retried.get("id"):
+                        ag_obj = retried
+                except PaperclipError:
+                    pass
             return {
                 "agent_id": ag_obj.get("id") or created.get("agent_id") or f"agent-{pid}",
                 "agent": ag_obj,
