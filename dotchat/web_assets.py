@@ -1693,6 +1693,39 @@ function canWithdraw(r) {
 }
 
 function workPanel(r, inline) {
+  if (r.engine === "paperclip" && r.paperclip?.active_execution) {
+    const ex = r.paperclip.active_execution;
+    const isErr = ["blocked", "review_stop", "uncertain"].includes(ex.state);
+    const isDone = ex.can_integrate;
+    const cls = isDone ? "approved" : isErr ? "error" : "neutral";
+    const statusLabels = {
+      ready: "Listo para avanzar",
+      running: "Ejecutando en Hermes…",
+      blocked: "Detenido · requiere reanudar",
+      paused: "En pausa",
+      uncertain: "Conexión incierta · reconcilia antes de repetir",
+      review_stop: "Detenido tras 2 rechazos",
+      approved: "Aprobado · listo para integrar",
+      awaiting_pr_checks: "Esperando checks de PR en GitHub",
+      retry_pending: "Preparando reintento compacto",
+    };
+    const btns = [];
+    if (["paused", "blocked", "retry_pending"].includes(ex.state)) {
+      btns.push(`<button class="btn-primary" onclick="paperclipAction('resume')">▶ Reanudar</button>`);
+    }
+    if (ex.can_integrate) {
+      btns.push(`<button class="btn-primary" onclick="paperclipAction('integrate', {sha:'${esc(ex.approved_sha)}'})">🚀 Integrar cambio</button>`);
+    }
+    btns.push(`<button class="btn-secondary" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>`);
+    btns.push(`<button class="btn-secondary" onclick="paperclipAction('cancel')">⛔ Cancelar</button>`);
+    const det = (statusLabels[ex.state] || ex.state) + (ex.last_error ? ` · ${ex.last_error}` : "");
+    return `<div class="work-card ${cls}${inline ? ' inline' : ''}">
+      <div class="work-title">Paperclip · ${esc(ex.path)} · ${esc(ex.phase)} (${esc(ex.owner)})</div>
+      <div class="work-detail">${esc(ex.title)}</div>
+      <div class="work-note">${esc(det)}</div>
+      <div class="work-actions">${btns.join("")}</div>
+    </div>`;
+  }
   const a = r.automation || {}, st = r.kit_status || {}, t = st.task;
   const jc = r.job_card, draft = r.draft?.report, live = r.live?.active;
   const path = a.path || r.work?.path || jc?.path || draft?.path;

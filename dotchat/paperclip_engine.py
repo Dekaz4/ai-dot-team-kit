@@ -1489,6 +1489,7 @@ def status_view(room):
             "branch_ref": task["branch_ref"],
             "run_id": active_run["run_id"] if active_run else "",
             "run_state": active_run["state"] if active_run else "",
+            "last_error": task.get("last_error", ""),
             "rejections": len(task.get("rejections") or []),
             "can_integrate": bool(task.get("approved_sha") and task["approved_sha"] == task["head_sha"] and task["state"] == "approved"),
         }
