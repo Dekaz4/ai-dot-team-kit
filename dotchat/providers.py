@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import socket
 import sys
 import time
 import urllib.request
@@ -85,12 +86,35 @@ def cancel_lobe(job):
     return dict(confirmed=False)
 
 
+def diagnosis(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        reason = {
+            401: "La clave no es válida. Comprueba la conexión configurada.",
+            402: "El proveedor indica que la cuenta no tiene saldo para este modelo.",
+            403: "El proveedor ha rechazado el acceso a este modelo.",
+            404: "El modelo o el servicio no está disponible.",
+            429: "Límite del proveedor alcanzado. Espera antes de reintentar.",
+            503: "El modelo no está disponible ahora. Vuelve a intentarlo más tarde.",
+        }.get(exc.code, "El proveedor no ha podido completar la solicitud.")
+        return f"HTTP {exc.code}. {reason}"
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, socket.gaierror):
+        return "No se pudo resolver el servidor. Comprueba la conexión a Internet y el DNS."
+    if isinstance(reason, TimeoutError):
+        return "Se agotó el tiempo de espera del proveedor. Comprueba la conexión."
+    if isinstance(reason, PermissionError):
+        return "El entorno bloqueó la conexión. Abre la aplicación desde el Explorador de Windows."
+    if isinstance(reason, ConnectionRefusedError):
+        return "Conexión rechazada. Comprueba que el servicio esté iniciado."
+    if isinstance(exc, urllib.error.URLError):
+        return "No se pudo conectar al proveedor. Revisa la red y la configuración del servicio."
+    return "El proveedor no devolvió un mensaje válido. Comprueba el modelo y la conexión."
+
+
 if __name__ == "__main__":
     try:
         job = json.load(sys.stdin.buffer)
         result = cancel_lobe(job) if job.get("cancel") else request(job)
-    except urllib.error.HTTPError as e:
-        result = dict(error="El proveedor devolvió HTTP " + str(e.code))
-    except Exception:
-        result = dict(error="Sin respuesta válida. Comprueba red, conexión y modelo.")
+    except Exception as exc:
+        result = dict(error=diagnosis(exc))
     print(json.dumps(result), flush=True)

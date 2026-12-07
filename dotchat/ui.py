@@ -11,7 +11,7 @@ from dotkit.config import plan_for
 from .forms import form
 from .gitops import source
 from .providers import URLS
-from .runtime import Supervisor, discard
+from .runtime import Supervisor, discard, recipient, pending_retry
 from .store import StoreDB, check
 
 NAV, PAPER, INK, MUTED, TEAL = "#112b3b", "#f1f5f7", "#142f42", "#546f80", "#066e65"
@@ -29,9 +29,10 @@ def label(parent, text, bg, fg, size=10, bold=False, **kw):
 
 
 class App:
-    def __init__(self, win, db):
+    def __init__(self, win, db, repo=None):
         self.win, self.db, self.sv = win, db, Supervisor()
-        self.r = next(iter(db.rooms.values()), None)
+        self.r = next((r for r in db.rooms.values() if repo and Path(r.root) == repo.resolve()),
+                      next(iter(db.rooms.values()), None))
         self.reply = self.snap = None
         self.drafts = {}
         win.title("Dot Chat  ·  AI Dot Team Kit")
@@ -103,11 +104,19 @@ class App:
             return
         d = self.r.d
         job = d["job"]
+        who = self.db.members[job["mid"]]["name"] if job else ""
         state = ("Parada por confirmar" if job and job["state"] == "unknown" else "Detenido" if d["blocked"]
-                 else "Esperando al agente" if job and job["state"] == "calling" and job["provider"] == "bridge"
-                 else "Ejecutando" if job and job["state"] == "calling" else "Respuesta pendiente" if job
+                 else f"{who} espera al operador del puente" if job and job["state"] == "calling" and job["provider"] == "bridge"
+                 else f"Esperando respuesta de {who}…" if job and job["state"] == "calling"
+                 else "Error de entrega" if job and job["state"] == "error" else "Respuesta pendiente" if job
                  else "En espera")
         button(self.top, "Reanudar" if d["blocked"] else "Detener", self.stop, "#fff0eb", "#a73e22").pack(side="right")
+        if not job and not d["blocked"] and not d["pending"] and d["members"]:
+            pending = pending_retry(self.r)
+            if pending:
+                r = self.r
+                button(self.top, "Reintentar #" + str(pending[0]),
+                       self.act(lambda: self.sv.retry(r, pending[0])), PAPER, TEAL).pack(side="right", padx=6)
         label(self.top, d["name"], "white", INK, 15, True).pack(fill="x")
         label(self.top, f"{len(d['members'])} agentes   ·   {state}   ·   {time.strftime('%H:%M:%S')}",
               "white", TEAL).pack(fill="x")
@@ -170,6 +179,11 @@ class App:
             i, author = e["id"], e["author"]
             mine, agent = e.get("human"), e.get("member")
             if not (mine or agent):
+                if e.get("notice"):
+                    f.tag_configure("notice", background="#ffede3", foreground="#8b341a",
+                                    font=(FONT, 10, "bold"), spacing1=9, spacing3=9)
+                    f.insert("end", e["text"] + "\n", "notice")
+                    continue
                 f.tag_configure("log", foreground=MUTED, font=(FONT, 9), spacing1=6, spacing3=6)
                 msg = e["text"].split("\n")[0]
                 if e.get("run"):
@@ -223,11 +237,20 @@ class App:
 
     def unreply(self):
         self.reply = None
-        self.replybar.configure(text="Escribe @nombre para dar la palabra   ·   Mayús + Intro para otra línea")
+        mid = recipient(self.r) if self.r else None
+        if mid:
+            m = self.db.members[mid]
+            hint = (f"Responde {m['name']} · {m['provider']}   |   @nombre para elegir otro agente"
+                    if m["provider"] != "bridge" else f"{m['name']} · Puente manual, requiere un operador conectado")
+        else:
+            hint = "Añade un agente al grupo para recibir respuestas"
+        self.replybar.configure(text=hint)
 
     def respond(self, n):
         self.reply = n
-        self.replybar.configure(text=f"Responder a #{n}    ×")
+        mid = recipient(self.r, n)
+        name = self.db.members[mid]["name"] if mid else "sin agente"
+        self.replybar.configure(text=f"Responder a #{n} · {name}    ×")
         self.entry.focus_set()
 
     def mention(self, selection):
@@ -249,13 +272,11 @@ class App:
     def send(self):
         text = self.entry.get("1.0", "end-1c").strip()
         if text and self.r:
-            try:
-                self.sv.send(self.r, text, self.reply)
-            finally:
-                self.entry.delete("1.0", "end")
-                self.entry.edit_reset()
-                self.unreply()
-                self.refresh()
+            self.sv.send(self.r, text, self.reply)
+            self.entry.delete("1.0", "end")
+            self.entry.edit_reset()
+            self.unreply()
+            self.refresh()
 
     def add(self):
         path = filedialog.askdirectory(title="Selecciona la raíz del proyecto del kit")
@@ -375,7 +396,7 @@ def main():
         db = StoreDB(args.data)
         if args.repo and not any(Path(r.root) == args.repo.resolve() for r in db.rooms.values()):
             db.register(args.repo)
-        App(win, db)
+        App(win, db, args.repo)
     except Exception as exc:
         messagebox.showerror("Dot Chat", str(exc)[:220])
         win.destroy()

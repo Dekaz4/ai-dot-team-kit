@@ -7,7 +7,7 @@ Una instalación sirve para varios repositorios. El historial se guarda por grup
 1. En Windows con Python 3.11 y Tk, abre **Chat.pyw**. También puedes usar los comandos siguientes desde la carpeta del kit. No necesitas instalar paquetes.
 2. Elige **Vincular proyecto** y selecciona la raíz de un repositorio con estado local válido. El cliente reconoce la misma base Git aunque selecciones otro worktree. Si el proyecto aún no usa el kit, sigue el alta de [README.md](README.md) con Dekaz. No repitas el alta de un proyecto existente.
 3. En **Añadir agente**, escribe nombre, perfil, proveedor, alias, modelo e instrucciones. El catálogo permite reutilizar miembros. Un clic en la lista inserta una mención. Un doble clic muestra el perfil. No introduzcas claves en estos campos.
-4. Escribe, por ejemplo, **@Iria @Brais proponed una validación y revisad el caso del cero**. La primera respuesta pasa a la segunda ejecución. Un mensaje sin menciones queda como contexto. Usa **Responder** para enlazar una intervención o añadir instrucciones. Solo las menciones humanas inician una ronda. Pulsa el nombre del autor o la fila de Git para consultar metadatos, cambios o pruebas.
+4. Escribe un mensaje normal, por ejemplo **Mejora esto**. El agente indicado sobre el cuadro de texto recibe la consulta. Para dirigirla a otro participante, pulsa **Responder** en su mensaje o escribe su nombre con @. Si escribes **@Iria @Brais proponed una validación y revisad el caso del cero**, cada agente recibe el resultado anterior. Solo las intervenciones humanas inician una ronda. Pulsa el nombre del autor o la fila de Git para consultar metadatos, cambios o pruebas.
 5. Usa **Nueva mejora**. Elige objetivo, criterios, competencias y un archivo permitido. El kit selecciona el plan. Se asigna el único agente compatible con cada perfil o se pide elegir si hay varios. Si falta un perfil, añádelo. Confirma el equipo y los criterios. **Pedir cambio** llama al responsable. **Examinar propuesta** permite leer el diff antes de confirmar. **Pedir revisión** entrega el SHA y el diff al revisor. Repite la corrección si rechaza. Una observación humana posterior bloquea una propuesta obsoleta.
 6. Si se aprueba, revisa la rama mostrada por Git y prepara la integración fuera de la aplicación. Solo si la integración está autorizada, conserva la ascendencia y el árbol del SHA. **Comprobar integración** verifica el destino con el motor. Un squash, un rebase que cambie el SHA o un árbol diferente no cierran la tarea. No se publican ramas ni se crean PR.
 
@@ -19,6 +19,12 @@ python -B -m unittest discover -s tests -v
 ```
 
 El primer comando abre una prueba de Tk. El directorio predeterminado de datos es `~/.dotchat`. Puedes indicar otro con `--data RUTA_PRIVADA`. Mantén una sesión y una ubicación por instalación. Guarda esa carpeta fuera de los repositorios y sin sincronizar. No hace falta crear Dots personales. No hay una conexión automática con la identidad ni la memoria de Dekaz.
+
+### Si no recibes respuesta
+
+Comprueba qué agente y proveedor aparecen sobre el cuadro de texto. En una conversación sin menciones se elige al responsable de un turno vinculado o al primer participante de desarrollo disponible. Si no lo hay, responde el primer miembro del grupo. Solo se envía el mensaje a un participante, salvo que menciones varios. Una mención desconocida bloquea el envío para evitar compartir el mensaje con otra persona por error. Cuando hay un turno de trabajo pendiente, se conserva la aclaración para el siguiente paso seguro.
+
+Si falla la llamada, el chat muestra el motivo. **Reintentar** vuelve a enviar el último mensaje sin respuesta en el mismo grupo y conserva su número. Cada nueva llamada consume presupuesto. Si está detenido, comprueba que el trabajo anterior ha terminado y pulsa **Reanudar**. Si se agotó el tiempo de una conversación sin tarea, pulsa **Nuevo debate**. El modo **bridge** espera al operador externo y no responde automáticamente. Para conversar directamente, selecciona un agente con una conexión de proveedor configurada. La conversación por sí sola no escribe en el repositorio.
 
 ## Proveedores y privacidad
 

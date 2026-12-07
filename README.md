@@ -21,7 +21,7 @@ La demo utiliza un repositorio temporal. Para trabajar con un repositorio propio
 
 ## Chat de escritorio
 
-Abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde esta carpeta para vincular un proyecto local ya incorporado. Pulsa **Añadir agente** y escribe sus menciones en orden, por ejemplo `@Iria @Brais revisad cómo tratar los decimales`. Cada participante recibe el resultado anterior. La instalación requiere Python con Tk y Git. Consulta la [guía de uso, permisos y recuperación](CHAT.md) antes de conectar un proveedor. El motor portátil sigue funcionando por separado.
+Abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde esta carpeta para vincular un proyecto local ya incorporado. Pulsa **Añadir agente** y configura su conexión. Puedes escribir directamente al agente indicado sobre el cuadro de texto. Para dar la palabra a varios, escribe sus menciones en orden, por ejemplo `@Iria @Brais revisad cómo tratar los decimales`. Cada participante recibe el resultado anterior. La instalación requiere Python con Tk y Git. Consulta la [guía de uso, permisos y recuperación](CHAT.md) antes de conectar un proveedor. El motor portátil sigue funcionando por separado.
 
 **Una copia del motor sirve para todos tus repositorios Git.** Cada proyecto conserva su configuración, su mejora activa y sus decisiones en una rama independiente llamada `team-state`. Durante el piloto solo hay una mejora y un turno de escritura simultáneos por proyecto.
 

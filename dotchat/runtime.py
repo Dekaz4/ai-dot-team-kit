@@ -16,16 +16,68 @@ def spool(room, run, kind):
     return room.store.home / (run + "." + kind)
 
 
+def recipient(room, reply=None):
+    """Only route within this room. A conversation never grants a kit turn."""
+    members = room.d["members"]
+    if reply is not None:
+        row = room.db.execute("select body from events where room=? and id=?", (room.id, reply)).fetchone()
+        check(row, "La respuesta pertenece a otro grupo")
+        mid = json.loads(row[0]).get("member")
+        if mid in members:
+            return mid
+    if not members:
+        return None
+    work = room.d["work"]
+    if work:
+        turn = work.get("turn") or {}
+        bound = work["bindings"].get(turn.get("profile"))
+        if bound in members:
+            return bound
+    return next((mid for mid in members
+                 if room.store.members[mid]["profile"] not in ("invitado", "review")), members[0])
+
+
+def delivery_error(room, detail, **meta):
+    room.event("Sistema", detail, notice=True, **meta)
+
+
+def pending_retry(room):
+    """Resolve the last human request by id, never by event adjacency."""
+    message = room.last_human()
+    if not message:
+        return None
+    rows = room.db.execute(
+        "select body from events where room=? and id>? and "
+        "(json_extract(body,'$.failed_for')=? or (json_extract(body,'$.reply')=? "
+        "and json_extract(body,'$.member') is not null)) order by id desc limit 1",
+        (room.id, message, message, message)).fetchone()
+    if not rows:
+        return message, None
+    event = json.loads(rows[0])
+    return (message, event["failed_mid"]) if event.get("failed_mid") else None
+
+
+def drop_round(room, message):
+    # Do not delegate the rest of a failed multi-agent round. New human requests are separate.
+    room.d["queue"] = [entry for entry in room.d["queue"]
+                       if isinstance(entry, dict) and entry["message"] != message]
+
+
 def proposal(room, mid=None, operational=False, reply=None):
     d, w = room.d, room.d["work"]
     check(not d["job"] and not d["blocked"] and not d["pending"], "Resuelve el turno pendiente o la pausa")
     limits = d["limits"]
     check(d["count"] < limits["calls"] and d["reserved"] + limits["output"] <= limits["total"],
-          "Se agotó el presupuesto de esta conversación")
-    check(not d["began"] or time.time() < d["began"] + limits["seconds"], "Tiempo agotado")
+          "Se agotó el presupuesto." + ("" if w else " Pulsa Nuevo debate y vuelve a enviar."))
+    check(not d["began"] or time.time() < d["began"] + limits["seconds"],
+          "Tiempo agotado." + ("" if w else " Pulsa Nuevo debate y vuelve a enviar."))
     s = room.status()
     check(not s["paused"], "Proyecto en pausa")
-    t, phase, instruction = s["task"], None, "Contesta brevemente como tú mismo. No ejecutes herramientas."
+    t, phase, instruction = s["task"], None, (
+        "Responde en español al mensaje del usuario indicado en reply, teniendo en cuenta las intervenciones posteriores. "
+        "Si pide una mejora, sugiere un cambio concreto y cómo comprobarlo. Si falta contexto, pregunta. "
+        "Solo estás conversando. No puedes modificar código, ejecutar herramientas ni iniciar tareas. "
+        "Para realizar un cambio, el usuario debe pulsar Nueva mejora.")
     if w:
         t = room.current()
     if operational:
@@ -45,9 +97,9 @@ def proposal(room, mid=None, operational=False, reply=None):
             history.append(dict(id=reply, **json.loads(row[0])))
     else:
         reply = history[-1]["id"] if history else None
-    context = [dict(id=x["id"], author=x["author"], text=x["text"][:1400]) for x in history
-               if x["author"] not in ("Kit", "Git", "Pruebas")]
-    prompt = dict(agent=m["name"], instructions=m["instructions"], profile=m["profile"], reply=reply,
+    context = [dict(id=x["id"], author=x["author"], text=x["text"][:1400], reply=x.get("reply"))
+               for x in history if x.get("member") or x.get("human")]
+    prompt = dict(project=d["name"], agent=m["name"], instructions=m["instructions"], profile=m["profile"], reply=reply,
                   conversation=context, task={k: t[k] for k in ("id", "title", "criteria", "head", "phase")} if t else None)
     if operational:
         prompt["file"] = w["path"]
@@ -148,26 +200,64 @@ class Supervisor:
         self.processes = {}
 
     def send(self, room, text, reply=None):
-        room.human(text, reply)
+        message = room.human(text, reply)
+        self.route(room, message, text, reply)
+        return message
+
+    def retry(self, room, message):
+        d = room.d
+        check(not d["job"] and not d["blocked"] and not d["pending"], "El grupo tiene una operación pendiente")
+        check(message and room.last_human() == message, "Selecciona el último mensaje del grupo")
+        row = room.db.execute("select body from events where room=? and id=?", (room.id, message)).fetchone()
+        original = json.loads(row[0])
+        pending = pending_retry(room)
+        check(pending, "El mensaje ya recibió una respuesta")
+        self.route(room, message, original["text"], original.get("reply"), retry_mid=pending[1])
+
+    def route(self, room, message, text, reply, retry_mid=None):
         d = room.d
         if d["blocked"]:
-            return
+            return delivery_error(room, "Mensaje guardado. El grupo está detenido. Reanuda antes de enviarlo.")
+        if not d["members"]:
+            return delivery_error(room, "No hay participantes. Pulsa Añadir agente y después Reintentar.")
+        if d["pending"] or (d["job"] and (d["job"]["phase"] or d["job"]["state"] != "calling")):
+            return delivery_error(room, "Intervención guardada. Resuelve el turno pendiente antes de continuar.")
         names = {room.store.members[k]["name"].casefold(): k for k in d["members"]}
-        selected = list(dict.fromkeys(names[n.casefold()] for n in re.findall(r"@([\w-]+)", text)
-                                      if n.casefold() in names))
-        if selected:
-            d["queue"] = selected
-            room.save()
-            if not d["job"]:
-                self.next(room)
+        mentions = re.findall(r"(?<![\w@])@([\w-]+)", text)
+        if any(n.casefold() not in names for n in mentions):
+            return delivery_error(room, "Mención desconocida. Elige un participante de la lista. No se envió el mensaje.")
+        if retry_mid:
+            check(retry_mid in d["members"], "El destinatario ya no está en el grupo")
+            selected = [retry_mid]
+        else:
+            selected = list(dict.fromkeys(names[n.casefold()] for n in mentions)) or [recipient(room, reply)]
+        entries = [dict(mid=mid, message=message) for mid in selected]
+        d["queue"] = d["queue"] + entries if d["job"] else entries
+        room.save()
+        if not d["job"]:
+            self.next(room)
 
     def next(self, room):
         if room.d["queue"] and not room.d["job"] and not room.d["blocked"]:
-            mid = room.d["queue"].pop(0)
-            self.begin(room, mid)
+            entry = room.d["queue"].pop(0)
+            # An older session may still have a list of member IDs.
+            if isinstance(entry, str):
+                mid, message = entry, room.last_human()
+            else:
+                mid, message = entry["mid"], entry["message"]
+            try:
+                self.begin(room, mid, reply=message)
+            except (ValueError, OSError, RuntimeError) as e:
+                drop_round(room, message)
+                job = room.d["job"]
+                if job and not job["phase"] and job["state"] == "error":
+                    room.d["job"] = None
+                detail = str(e) if isinstance(e, ValueError) else "Revisa el proyecto y la instalación de Python."
+                delivery_error(room, f"No se pudo contactar con {room.store.members[mid]['name']}. {detail}",
+                               failed_for=message, failed_mid=mid)
 
-    def begin(self, room, mid=None, operational=False):
-        job = proposal(room, mid, operational)
+    def begin(self, room, mid=None, operational=False, reply=None):
+        job = proposal(room, mid, operational, reply)
         file = spool(room, job["run"], "request")
         try:
             if job["provider"] == "bridge":
@@ -206,8 +296,13 @@ class Supervisor:
             receive(room, result)
         except Exception as e:
             job["state"] = "error"
-            d.update(job=job, queue=[])
-            room.event("Sistema", "Respuesta no aplicable. " + (str(e)[:180] if type(e) is ValueError else "Revisa formato, modelo y conexión."))
+            d["job"] = job if job["phase"] else None
+            drop_round(room, job["reply"])
+            agent = room.store.members[job["mid"]]["name"]
+            detail = str(e)[:240] if type(e) is ValueError else "Revisa formato, modelo y conexión."
+            delivery_error(room, f"{agent} no pudo responder mediante {job['provider']}. " + detail,
+                           run=job["run"], provider=job["provider"],
+                           failed_for=job["reply"] if not job["phase"] else None, failed_mid=job["mid"])
         finally:
             out.unlink(missing_ok=True)
             spool(room, job["run"], "request").unlink(missing_ok=True)
