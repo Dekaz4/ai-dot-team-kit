@@ -1,15 +1,19 @@
-# Dot Chat · piloto local
+# Dot Chat · Mensajería Multiagente para Equipos de Código
 
-Una instalación sirve para varios repositorios. El historial se guarda por grupo en SQLite. Todo lo que cambia el trabajo pasa por la API local de AI Dot Team Kit 1.1.1. Los mensajes por sí solos no aprueban ni integran cambios.
+Una instalación sirve para todos tus repositorios Git. La aplicación abre una **interfaz moderna estilo Telegram / WhatsApp** en ventana nativa de escritorio (sin dependencias externas, servida localmente en `127.0.0.1` con token efímero de sesión y SSE en tiempo real). El historial y la bóveda de APIs cifrada con **Windows DPAPI** se guardan localmente en `~/.dotchat`. Todo cambio formal de código sigue gobernado por el motor de AI Dot Team Kit 1.1.1.
 
 ## Abrir la aplicación
 
-1. En Windows con Python 3.11 y Tk, abre **Chat.pyw**. También puedes usar los comandos siguientes desde la carpeta del kit. No necesitas instalar paquetes.
-2. Elige **Vincular proyecto** y selecciona la raíz de un repositorio con estado local válido. El cliente reconoce la misma base Git aunque selecciones otro worktree. Si el proyecto aún no usa el kit, sigue el alta de [README.md](README.md) con Dekaz. No repitas el alta de un proyecto existente.
-3. En **Añadir agente**, escribe nombre, perfil, proveedor, alias, modelo e instrucciones. El catálogo permite reutilizar miembros. Un clic en la lista inserta una mención. Un doble clic muestra el perfil. No introduzcas claves en estos campos.
-4. Escribe **Mejora esto**, **Sigue mejorando esto** o pulsa **Consultar al equipo**. También puedes dirigir un mensaje a alguien con **Responder** o con @. Si escribes **@Iria @Brais proponed una validación y revisad el caso del cero**, cada agente recibe el resultado anterior. Solo las intervenciones humanas inician una ronda. Pulsa el nombre del autor o la fila de Git para consultar metadatos, cambios o pruebas.
-5. Usa **Nueva mejora**. Elige objetivo, criterios, competencias y un archivo permitido. El kit selecciona el plan. Se asigna el único agente compatible con cada perfil o se pide elegir si hay varios. Si falta un perfil, añádelo. Confirma el equipo y los criterios. **Pedir cambio** llama al responsable. **Examinar propuesta** permite leer el diff antes de confirmar. **Pedir revisión** entrega el SHA y el diff al revisor. Repite la corrección si rechaza. Una observación humana posterior bloquea una propuesta obsoleta.
-6. Si se aprueba, revisa la rama mostrada por Git y prepara la integración fuera de la aplicación. Solo si la integración está autorizada, conserva la ascendencia y el árbol del SHA. **Comprobar integración** verifica el destino con el motor. Un squash, un rebase que cambie el SHA o un árbol diferente no cierran la tarea. No se publican ramas ni se crean PR.
+1. En Windows con Python 3.11+, abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA`.
+2. Pulsa **＋ Vincular proyecto Git** y elige cualquier carpeta de código o repositorio Git. Si el repositorio aún no tenía la rama `team-state`, Dot Chat lo inspecciona e incorpora automáticamente en 1 clic, añadiendo un equipo inicial gratuito (*Sofía ✨*, *Iria 👩‍💻* y *Brais 🔍*).
+3. Pulsa **🔑 APIs** arriba a la izquierda para pegar una clave gratuita (\$0, sin tarjeta) de **OpenRouter**, **Google Gemini (AI Studio)** o **Groq**, o usa **Ollama** en local sin clave. Todos los agentes usan por defecto **Gratuito por defecto (Auto-Fallback)**, y al hacer clic en cualquier agente puedes asignarle su propia API (**DeepSeek**, **OpenAI**, **Anthropic**, **Custom OpenAI URL**, etc.) y probar su conexión en vivo.
+4. Escribe con naturalidad en el chat:
+   - Usa **@nombre** para dirigirte a un agente o **@equipo** para iniciar un debate entre todos los especialistas del grupo.
+   - Si un agente menciona a otro compañero (`@Brais, ¿cómo ves este caso?`), el coordinador cede la palabra automáticamente (con tope configurable de relevos).
+   - Escribe **#ruta/archivo.py** (o usa el botón `＋`) para adjuntar archivos reales del repositorio al contexto de conversación.
+   - Cambia entre los temas **✨ Pastel**, **💙 Telegram** y **🌙 Oscuro** desde el botón superior.
+5. Para cambios controlados en código, pulsa **🚀 Nueva mejora** (o **🔍 Revisar repo** y luego **Preparar mejora**). Admite archivos de código y web (`.py`, `.ts`, `.js`, `.html`, `.css`, `.json`, `.md`, `.sql`, etc.) de hasta 96 KB, tanto con archivo completo como mediante bloques `SEARCH / REPLACE`. Examina el diff coloreado directamente en la tarjeta del chat antes de confirmar.
+6. Una vez aprobada la revisión independiente, integra la rama `chat/CHAT-...` conservando su SHA y pulsa **Verificar integración** en el panel derecho.
 
 ```powershell
 python -m tkinter
@@ -18,7 +22,7 @@ python -B -m dotchat --repo C:\Proyectos\Importador
 python -B -m unittest discover -s tests -v
 ```
 
-El primer comando abre una prueba de Tk. El directorio predeterminado de datos es `~/.dotchat`. Puedes indicar otro con `--data RUTA_PRIVADA`. Mantén una sesión y una ubicación por instalación. Guarda esa carpeta fuera de los repositorios y sin sincronizar. No hace falta crear Dots personales. No hay una conexión automática con la identidad ni la memoria de Dekaz.
+El directorio predeterminado de datos es `~/.dotchat`. Puedes indicar otro con `--data RUTA_PRIVADA`. Mantén una sesión y una ubicación por instalación. Guarda esa carpeta fuera de los repositorios y sin sincronizar. No hace falta crear Dots personales. No hay una conexión automática con la identidad ni la memoria de Dekaz.
 
 ### Consulta al equipo en cualquier proyecto
 

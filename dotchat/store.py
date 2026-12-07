@@ -1,4 +1,4 @@
-"""Private single-user session. One foreground process per store, durable events."""
+"""Private single-user session. One foreground process per store, durable events and DPAPI API vault."""
 import json
 import os
 from pathlib import Path
@@ -9,10 +9,82 @@ import time
 from uuid import uuid4
 
 from dotkit.cli import dispatch
+from dotkit.selection import CATALOG
 from dotkit.store import Store
-from .gitops import canonical, git, source, candidate, publish, check_code
-from .providers import connection
-from .private import pack, unpack
+from .gitops import canonical, git, source, candidate, publish, check_code, MAX_SOURCE_BYTES
+from .providers import PROVIDER_CATALOG, VALID_PROVIDERS, connection, detect_ollama_models, validate_custom_url
+from .private import pack, unpack, protect_text, unprotect_text
+
+AVATAR_PALETTE = [
+    ("✨", "#8b5cf6"),
+    ("👩‍💻", "#ec4899"),
+    ("🔍", "#0ea5e9"),
+    ("🛡️", "#10b981"),
+    ("🎨", "#f59e0b"),
+    ("⚡", "#6366f1"),
+    ("🧠", "#14b8a6"),
+]
+
+AGENT_TEMPLATES = [
+    {
+        "key": "sofia_ux",
+        "name": "Sofia",
+        "avatar": "✨",
+        "color": "#ec4899",
+        "profile": "frontend",
+        "provider": "free",
+        "model": "auto",
+        "instructions": "Diseñadora UX/UI e ingeniera frontend. Cuida los detalles visuales, la fluidez de uso y propón interfaces modernas y limpias.",
+    },
+    {
+        "key": "iria_backend",
+        "name": "Iria",
+        "avatar": "👩‍💻",
+        "color": "#8b5cf6",
+        "profile": "backend",
+        "provider": "free",
+        "model": "auto",
+        "instructions": "Especialista en backend, lógica de negocio y persistencia. Propón cambios mínimos, limpios, seguros y fáciles de probar.",
+    },
+    {
+        "key": "brais_qa",
+        "name": "Brais",
+        "avatar": "🔍",
+        "color": "#0ea5e9",
+        "profile": "review",
+        "provider": "free",
+        "model": "auto",
+        "instructions": "Revisor independiente y QA. Busca casos límite, regresiones y comprueba que cada cambio cumpla todos los criterios.",
+    },
+    {
+        "key": "mateo_arch",
+        "name": "Mateo",
+        "avatar": "🛡️",
+        "color": "#10b981",
+        "profile": "security",
+        "provider": "free",
+        "model": "auto",
+        "instructions": "Arquitecto de software y seguridad. Vela por el aislamiento de secretos, rendimiento, contratos claros y resiliencia.",
+    },
+    {
+        "key": "noa_product",
+        "name": "Noa",
+        "avatar": "🎨",
+        "color": "#f59e0b",
+        "profile": "product",
+        "provider": "free",
+        "model": "auto",
+        "instructions": "Product Manager técnica. Aterriza ideas en requisitos claros, criterios verificables y prioridades de alto impacto.",
+    },
+]
+
+DEFAULT_PREFS = {
+    "free_primary": "openrouter",
+    "free_model": "openrouter/free",
+    "theme": "pastel",
+    "auto_handoff": True,
+    "max_hops": 3,
+}
 
 
 def uid():
@@ -24,14 +96,24 @@ def check(ok, error):
         raise ValueError(error)
 
 
-def safe(value):
-    check(isinstance(value, str) and value.strip() and len(value) <= 24000, "Texto vacío o demasiado largo")
-    check(not re.search(r"(?i)(?:sk-[a-z0-9_-]{12,}|-----BEGIN .*PRIVATE KEY|Bearer\s+\S{12,})", value),
-          "Posible credencial. Omite los secretos.")
+def safe(value, max_len=24000):
+    check(isinstance(value, str) and value.strip() and len(value) <= max_len, "Texto vacío o demasiado largo")
+    check(
+        not re.search(r"(?i)(?:sk-[a-z0-9_-]{12,}|-----BEGIN .*PRIVATE KEY|Bearer\s+\S{12,})", value),
+        "Posible credencial. Omite los secretos.",
+    )
     for name, val in os.environ.items():
         if name.endswith("_API_KEY") and len(val) >= 8:
             check(val not in value, "Se ha detectado una credencial")
     return value
+
+
+def _mask_key(raw):
+    if not raw:
+        return ""
+    if len(raw) <= 8:
+        return "••••••••"
+    return raw[:4] + "••••" + raw[-4:]
 
 
 class StoreDB:
@@ -50,56 +132,438 @@ class StoreDB:
         except OSError:
             self.lock.close()
             raise ValueError("Ya hay una sesión abierta en este directorio") from None
-        self.db = sqlite3.connect(self.home / "chat.sqlite")
+        self.db = sqlite3.connect(self.home / "chat.sqlite", check_same_thread=False)
         check(self.db.execute("pragma user_version").fetchone()[0] in (0, 1), "Versión de datos incompatible")
-        self.db.executescript("""
+        self.db.executescript(
+            """
         CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, repo TEXT UNIQUE, data TEXT);
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, room TEXT, body TEXT, key TEXT UNIQUE);
         CREATE INDEX IF NOT EXISTS by_room ON events(room,id);
         CREATE TABLE IF NOT EXISTS roster(id TEXT PRIMARY KEY, data TEXT);
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
         PRAGMA user_version=1;
-        """)
+        """
+        )
         self.rooms = {k: Room(self, unpack(d)) for k, d in self.db.execute("select id,data from rooms")}
-        self.members = {k: json.loads(d) for k, d in self.db.execute("select id,data from roster")}
+        self.members = {}
+        for idx, (k, d) in enumerate(self.db.execute("select id,data from roster")):
+            m = json.loads(d)
+            av, col = AVATAR_PALETTE[idx % len(AVATAR_PALETTE)]
+            m.setdefault("avatar", av)
+            m.setdefault("color", col)
+            m.setdefault("custom_url", "")
+            self.members[k] = m
         for room in self.rooms.values():
             if room.d["job"] and room.d["job"]["state"] == "calling":
                 job = room.d["job"]
                 if job["provider"] == "bridge" and (self.home / (job["run"] + ".response")).is_file():
-                    # A completed external call can be collected once without dispatching it again.
                     continue
                 room.d["blocked"] = True
                 room.d["job"]["state"] = "unknown"
                 room.event("Sistema", "Llamada interrumpida. Comprueba su terminación antes de recuperar.")
+
+    # --- Settings & Encrypted API Vault ---
+
+    def get_prefs(self):
+        row = self.db.execute("select value from settings where key='prefs'").fetchone()
+        saved = json.loads(row[0]) if row else {}
+        return {**DEFAULT_PREFS, **saved}
+
+    def set_prefs(self, **updates):
+        prefs = self.get_prefs()
+        if "free_primary" in updates and updates["free_primary"] in ("openrouter", "gemini", "groq", "ollama"):
+            prefs["free_primary"] = updates["free_primary"]
+        if "free_model" in updates and isinstance(updates["free_model"], str):
+            prefs["free_model"] = updates["free_model"].strip()[:160] or "openrouter/free"
+        if "theme" in updates and updates["theme"] in ("pastel", "telegram", "dark"):
+            prefs["theme"] = updates["theme"]
+        if "auto_handoff" in updates:
+            prefs["auto_handoff"] = bool(updates["auto_handoff"])
+        if "max_hops" in updates:
+            hops = int(updates["max_hops"])
+            check(0 <= hops <= 8, "El límite de relevos entre agentes debe estar entre 0 y 8")
+            prefs["max_hops"] = hops
+        with self.db:
+            self.db.execute(
+                "insert into settings values('prefs',?) on conflict(key) do update set value=excluded.value",
+                (json.dumps(prefs),),
+            )
+        return prefs
+
+    def set_api_key(self, provider, api_key="", alias="DEFAULT", custom_url=""):
+        connection(provider, alias)
+        if custom_url:
+            custom_url = validate_custom_url(custom_url)
+        skey = f"cred:{provider}:{alias}"
+        api_key = (api_key or "").strip()
+        if not api_key and not custom_url:
+            with self.db:
+                self.db.execute("delete from settings where key=?", (skey,))
+            return
+        existing_key, existing_url, src = self.get_api_key(provider, alias)
+        final_key = api_key if api_key else (existing_key if src == "vault" else "")
+        payload = {
+            "secret": protect_text(final_key) if final_key else "",
+            "custom_url": custom_url or (existing_url if not custom_url else ""),
+            "updated": int(time.time()),
+        }
+        with self.db:
+            self.db.execute(
+                "insert into settings values(?,?) on conflict(key) do update set value=excluded.value",
+                (skey, json.dumps(payload)),
+            )
+
+    def clear_api_key(self, provider, alias="DEFAULT"):
+        connection(provider, alias)
+        with self.db:
+            self.db.execute("delete from settings where key=?", (f"cred:{provider}:{alias}",))
+
+    def get_api_key(self, provider, alias="DEFAULT"):
+        if provider in ("free", "bridge", "ollama"):
+            return "", "", ""
+        skey = f"cred:{provider}:{alias}"
+        row = self.db.execute("select value from settings where key=?", (skey,)).fetchone()
+        custom_url = ""
+        if row:
+            try:
+                data = json.loads(row[0])
+                custom_url = data.get("custom_url", "")
+                dec = unprotect_text(data.get("secret", ""))
+                if dec:
+                    return dec, custom_url, "vault"
+            except Exception:
+                pass
+        env_name = connection(provider, alias)
+        env_val = os.getenv(env_name, "").strip()
+        if env_val:
+            return env_val, custom_url, "env"
+        return "", custom_url, ""
+
+    def has_credential(self, provider, alias="DEFAULT", custom_url=""):
+        if provider in ("bridge", "ollama", "free"):
+            return True
+        if provider == "custom":
+            _, saved_url, _ = self.get_api_key("custom", alias)
+            return bool(custom_url or saved_url)
+        key, _, _ = self.get_api_key(provider, alias)
+        return bool(key)
+
+    def build_provider_env(self, job):
+        """Inject DPAPI-decrypted API keys exclusively into child process memory."""
+        extra = {}
+        prefs = self.get_prefs()
+        extra["DOTCHAT_FREE_PRIMARY"] = prefs.get("free_primary", "openrouter")
+        provider = job["provider"]
+        alias = job.get("alias", "DEFAULT")
+        if provider == "free":
+            for free_prov in ("openrouter", "gemini", "groq"):
+                k, _, _ = self.get_api_key(free_prov, "DEFAULT")
+                if k:
+                    extra[connection(free_prov, "DEFAULT")] = k
+        elif provider not in ("ollama", "bridge"):
+            k, saved_url, _ = self.get_api_key(provider, alias)
+            if k:
+                extra[connection(provider, alias)] = k
+            url = job.get("custom_url") or saved_url
+            if url:
+                extra["DOTCHAT_CUSTOM_URL"] = url
+        return extra
+
+    def list_connections(self, check_ollama=False):
+        ollama_models = detect_ollama_models(0.8) if check_ollama else []
+        items = []
+        for pid, meta in PROVIDER_CATALOG.items():
+            if pid in ("lobehub",):
+                continue
+            key, custom_url, source_kind = self.get_api_key(pid, "DEFAULT")
+            if pid == "ollama":
+                configured = bool(ollama_models) if check_ollama else True
+                masked = f"{len(ollama_models)} modelos locales" if ollama_models else "Local 127.0.0.1:11434"
+            elif pid == "free":
+                any_free = any(self.get_api_key(p, "DEFAULT")[0] for p in ("openrouter", "gemini", "groq")) or bool(ollama_models)
+                configured = any_free
+                masked = "Auto-Fallback activo" if any_free else "Pendiente de clave gratuita u Ollama"
+            elif pid == "bridge":
+                configured = True
+                masked = "Manual local"
+            else:
+                configured = bool(key) or (pid == "custom" and bool(custom_url))
+                masked = _mask_key(key)
+            models = list(meta.get("models", []))
+            if pid == "ollama" and ollama_models:
+                models = ollama_models + [m for m in models if m not in ollama_models]
+            items.append(
+                {
+                    "id": pid,
+                    "label": meta["label"],
+                    "free": meta["free"],
+                    "needs_key": meta["needs_key"],
+                    "custom_url_supported": bool(meta.get("custom_url")),
+                    "custom_url": custom_url,
+                    "default_model": meta["default_model"],
+                    "models": models,
+                    "help_url": meta.get("help_url", ""),
+                    "note": meta.get("note", ""),
+                    "configured": configured,
+                    "masked": masked,
+                    "source": source_kind,
+                }
+            )
+        return items
+
+    # --- Project Registration & 1-Click Auto-Onboarding ---
 
     def register(self, path):
         root, common = canonical(path)
         check(all(item.d["common"] != common for item in self.rooms.values()), "Proyecto ya registrado")
         check(not self.home.is_relative_to(Path(root)), "Guarda los datos fuera del repositorio")
         state = dispatch(root, "validate")
-        d = dict(id=uid(), root=root, common=common, name=state["project"], remote=None, members=[],
-                 work=None, job=None, pending=None, blocked=False, count=0, tokens=0, reserved=0,
-                 limits=dict(calls=12, seconds=600, output=1500, total=18000), began=None,
-                 tools=0, queue=[], stamp=0)
+        d = dict(
+            id=uid(),
+            root=root,
+            common=common,
+            name=state["project"],
+            remote=None,
+            members=[],
+            work=None,
+            job=None,
+            pending=None,
+            blocked=False,
+            count=0,
+            tokens=0,
+            reserved=0,
+            limits=dict(calls=20, seconds=900, output=1800, total=36000),
+            began=None,
+            tools=0,
+            queue=[],
+            stamp=0,
+        )
         room = Room(self, d)
         room.event("Sistema", "Grupo vinculado a " + state["project"] + " · estado Git local validado")
         if state["last_closure"]:
-            room.event("Kit", "Último cambio integrado en " + state["target"] + " · "
-                       + state["last_closure"]["integrated"], revision=state["last_closure"]["integrated"])
+            room.event(
+                "Kit",
+                "Último cambio integrado en " + state["target"] + " · " + state["last_closure"]["integrated"],
+                revision=state["last_closure"]["integrated"],
+            )
         self.rooms[d["id"]] = room
         return room
 
-    def member(self, name, profile, provider, alias, model, instructions):
+    def register_or_adopt(self, path, project_name="", attach_starter_team=True):
+        """Link an existing kit repo OR auto-onboard any normal Git repo in 1 click."""
+        p = Path(path).resolve(strict=True)
+        try:
+            root, common = canonical(p)
+        except ValueError:
+            # Initialize Git automatically if user picked a plain code folder with files
+            git(p, "init", "-b", "main")
+            git(p, "add", ".")
+            try:
+                git(p, "commit", "-m", "Commit inicial para Dot Chat")
+            except ValueError:
+                (p / "README.md").write_text(f"# {p.name}\n\nProyecto vinculado con Dot Chat.\n", encoding="utf-8")
+                git(p, "add", "README.md")
+                git(p, "commit", "-m", "Commit inicial para Dot Chat")
+            root, common = canonical(p)
+
+        existing = next((item for item in self.rooms.values() if item.d["common"] == common), None)
+        if existing:
+            return existing
+
+        try:
+            dispatch(root, "validate")
+        except ValueError:
+            branch = git(root, "symbolic-ref", "--short", "HEAD") or "main"
+            snap = dispatch(root, "inspect", target=branch)
+            langs = set(snap.get("languages") or {})
+            needs = ["backend"]
+            if langs.intersection({"HTML", "CSS", "Sass", "JavaScript", "TypeScript", "JSX", "TSX", "Vue", "Svelte"}):
+                needs.append("frontend")
+            work = {
+                "backend": {
+                    "reason": "Evolución y mantenimiento de la lógica principal del repositorio.",
+                    "deliverable": "Cambios verificados con validación de sintaxis y revisión independiente.",
+                }
+            }
+            if "frontend" in needs:
+                work["frontend"] = {
+                    "reason": "Mejoras visuales, componentes e interacción de interfaz en el proyecto.",
+                    "deliverable": "Interfaz revisada manteniendo coherencia visual y funcional.",
+                }
+            pname = (project_name or Path(root).name or "Proyecto").strip()[:80]
+            evidence = [f"Repositorio Git local en rama {branch} con {snap.get('tracked', 1)} archivos versionados."]
+            if snap.get("languages"):
+                top_langs = ", ".join(f"{k} ({v})" for k, v in list(snap["languages"].items())[:4])
+                evidence.append(f"Lenguajes detectados en inspección inicial: {top_langs}.")
+            req = {
+                "op": "alta-auto-" + uid()[:10],
+                "brief": {
+                    "project": pname,
+                    "target": branch,
+                    "commit": snap["commit"],
+                    "objective": f"Coordinar mejoras incrementales y revisiones de código en {pname} desde Dot Chat.",
+                    "evidence": evidence,
+                    "constraints": ["Mantener compatibilidad del proyecto y validar cada entrega con revisión independiente."],
+                    "tools": snap.get("tools", [])[:6],
+                    "risk": "medium",
+                    "complexity": "medium" if len(needs) > 1 else "low",
+                    "needs": needs,
+                    "task_needs": [needs[0]],
+                    "budget": 10,
+                    "work": work,
+                },
+            }
+            dispatch(root, "adopt", req)
+
+        room = self.register(root)
+        if attach_starter_team and not room.d["members"]:
+            self.ensure_starter_team(room)
+        return room
+
+    def ensure_starter_team(self, room):
+        try:
+            available = room.status()["available"]
+        except Exception:
+            available = ["backend", "review"]
+        wanted_roles = []
+        for role in ("frontend", "backend", "review", "security", "product"):
+            if role in available and role not in wanted_roles:
+                wanted_roles.append(role)
+        for role in available:
+            if role not in wanted_roles and len(wanted_roles) < 3:
+                wanted_roles.append(role)
+
+        for role in wanted_roles[:4]:
+            existing_mid = next(
+                (
+                    mid
+                    for mid, m in self.members.items()
+                    if m["profile"] == role
+                    and m["provider"] != "bridge"
+                    and mid not in room.d["members"]
+                    and all(self.members[x]["name"].casefold() != m["name"].casefold() for x in room.d["members"])
+                ),
+                None,
+            )
+            if not existing_mid:
+                tpl = next((t for t in AGENT_TEMPLATES if t["profile"] == role), None)
+                if tpl:
+                    base_name = tpl["name"]
+                    name = base_name
+                    suffix = 2
+                    while any(self.members[x]["name"].casefold() == name.casefold() for x in room.d["members"]):
+                        name = f"{base_name}{suffix}"
+                        suffix += 1
+                    existing_mid = self.member(
+                        name,
+                        role,
+                        "free",
+                        "DEFAULT",
+                        "auto",
+                        tpl["instructions"],
+                        avatar=tpl["avatar"],
+                        color=tpl["color"],
+                    )
+                else:
+                    cat_name = CATALOG.get(role, {}).get("name", role.capitalize())
+                    clean_name = re.sub(r"[^A-Za-z0-9_-]", "", cat_name.split()[0]) or "Agente"
+                    existing_mid = self.member(
+                        clean_name,
+                        role,
+                        "free",
+                        "DEFAULT",
+                        "auto",
+                        f"Especialista en {cat_name}. Colabora con el equipo y propón soluciones claras.",
+                    )
+            room.attach(existing_mid)
+
+    # --- Agent Roster Management ---
+
+    def member(self, name, profile, provider="free", alias="DEFAULT", model="auto", instructions="", *, avatar="", color="", custom_url=""):
+        alias = (alias or "DEFAULT").strip().upper()
+        provider = (provider or "free").strip().lower()
         connection(provider, alias)
-        check(re.fullmatch(r"[\w-]{1,32}", name) and len(model) <= 160 and len(instructions) <= 2000
-              and len(profile) <= 75, "Nombre, modelo o instrucciones no válidos")
+        model = (model or PROVIDER_CATALOG.get(provider, {}).get("default_model") or "auto").strip()
+        instructions = (instructions or f"Especialista con perfil {profile}. Colabora de forma clara y rigurosa.").strip()
+        check(
+            re.fullmatch(r"[\w-]{1,32}", name)
+            and len(model) <= 160
+            and len(instructions) <= 2000
+            and len(profile) <= 75,
+            "Nombre, modelo o instrucciones no válidos",
+        )
         for field in (name, profile, model, instructions):
             safe(field)
-        data = dict(id=uid(), name=name, profile=profile, provider=provider, alias=alias,
-                    model=model, instructions=instructions, version=1)
+        if custom_url:
+            custom_url = validate_custom_url(custom_url)
+        av_default, col_default = AVATAR_PALETTE[len(self.members) % len(AVATAR_PALETTE)]
+        data = dict(
+            id=uid(),
+            name=name,
+            profile=profile,
+            provider=provider,
+            alias=alias,
+            model=model,
+            instructions=instructions,
+            avatar=(avatar or av_default).strip()[:8],
+            color=(color or col_default).strip()[:16],
+            custom_url=custom_url,
+            version=1,
+        )
         with self.db:
             self.db.execute("insert into roster values(?,?)", (data["id"], json.dumps(data)))
         self.members[data["id"]] = data
         return data["id"]
+
+    def update_member(self, mid, **updates):
+        check(mid in self.members, "Agente no encontrado")
+        cur = dict(self.members[mid])
+        name = updates.get("name", cur["name"]).strip()
+        profile = updates.get("profile", cur["profile"]).strip()
+        provider = updates.get("provider", cur["provider"]).strip().lower()
+        alias = updates.get("alias", cur.get("alias", "DEFAULT")).strip().upper() or "DEFAULT"
+        model = updates.get("model", cur["model"]).strip() or PROVIDER_CATALOG.get(provider, {}).get("default_model") or "auto"
+        instructions = updates.get("instructions", cur["instructions"]).strip()
+        avatar = updates.get("avatar", cur.get("avatar", "✨")).strip()[:8] or "✨"
+        color = updates.get("color", cur.get("color", "#8b5cf6")).strip()[:16] or "#8b5cf6"
+        custom_url = updates.get("custom_url", cur.get("custom_url", "")).strip()
+        if custom_url:
+            custom_url = validate_custom_url(custom_url)
+        connection(provider, alias)
+        check(
+            re.fullmatch(r"[\w-]{1,32}", name)
+            and len(model) <= 160
+            and len(instructions) <= 2000
+            and len(profile) <= 75,
+            "Nombre, modelo o instrucciones no válidos",
+        )
+        for field in (name, profile, model, instructions):
+            safe(field)
+        for room in self.rooms.values():
+            if mid in room.d["members"]:
+                check(
+                    all(self.members[other]["name"].casefold() != name.casefold() for other in room.d["members"] if other != mid),
+                    f"Ya existe otro participante llamado @{name} en {room.d['name']}",
+                )
+                w = room.d.get("work")
+                if w and mid in (w.get("bindings") or {}).values() and profile != cur["profile"]:
+                    raise ValueError("No cambies el perfil de un agente mientras tiene una mejora activa asignada")
+        cur.update(
+            name=name,
+            profile=profile,
+            provider=provider,
+            alias=alias,
+            model=model,
+            instructions=instructions,
+            avatar=avatar,
+            color=color,
+            custom_url=custom_url,
+            version=cur.get("version", 1) + 1,
+        )
+        with self.db:
+            self.db.execute("update roster set data=? where id=?", (json.dumps(cur), mid))
+        self.members[mid] = cur
+        return cur
 
     def close(self):
         self.db.close()
@@ -113,32 +577,52 @@ class Room:
 
     def _save(self):
         self.d["stamp"] = int(time.time())
-        self.db.execute("insert into rooms values(?,?,?) on conflict(id) do update set data=excluded.data",
-                        (self.id, self.d["common"], pack(self.d)))
+        self.db.execute(
+            "insert into rooms values(?,?,?) on conflict(id) do update set data=excluded.data",
+            (self.id, self.d["common"], pack(self.d)),
+        )
 
     def save(self):
         with self.db:
             self._save()
 
-    def event(self, author, text, *, key=None, **meta):
-        body = dict(author=author, text=safe(text), at=int(time.time()), **meta)
+    def event(self, author, text, *, key=None, max_len=24000, **meta):
+        body = dict(author=author, text=safe(text, max_len=max_len), at=int(time.time()), **meta)
         with self.db:
-            cur = self.db.execute("insert or ignore into events(room,body,key) values(?,?,?)",
-                                  (self.id, json.dumps(body), key))
+            cur = self.db.execute(
+                "insert or ignore into events(room,body,key) values(?,?,?)",
+                (self.id, json.dumps(body), key),
+            )
             self._save()
         return cur.lastrowid
 
-    def events(self, limit=150):
-        rows = self.db.execute("select id,body from events where room=? order by id desc limit ?",
-                               (self.id, limit)).fetchall()
+    def events(self, limit=180):
+        rows = self.db.execute(
+            "select id,body from events where room=? order by id desc limit ?",
+            (self.id, limit),
+        ).fetchall()
         return [dict(id=i, **json.loads(body)) for i, body in reversed(rows)]
 
     def attach(self, mid):
         name = self.store.members[mid]["name"].casefold()
-        check(all(self.store.members[m]["name"].casefold() != name for m in self.d["members"]),
-              "Nombre repetido en el grupo")
+        check(
+            all(self.store.members[m]["name"].casefold() != name for m in self.d["members"]),
+            "Nombre repetido en el grupo",
+        )
         self.d["members"].append(mid)
-        self.event("Sistema", "Se une @" + self.store.members[mid]["name"] + " · solo conversación")
+        m = self.store.members[mid]
+        self.event("Sistema", f"Se une @{m['name']} ({m['profile']}) al chat")
+
+    def detach(self, mid):
+        check(mid in self.d["members"], "El agente no está en este grupo")
+        w = self.d.get("work")
+        check(not w or mid not in (w.get("bindings") or {}).values(), "El agente participa en la mejora activa")
+        job = self.d.get("job")
+        check(not job or job.get("mid") != mid, "Espera a que termine la respuesta actual del agente")
+        name = self.store.members[mid]["name"]
+        self.d["members"].remove(mid)
+        self.d["queue"] = [e for e in self.d["queue"] if (e if isinstance(e, str) else e.get("mid")) != mid]
+        self.event("Sistema", f"@{name} salió del grupo")
 
     def status(self):
         check(canonical(self.root) == (self.root, self.d["common"]), "La ruta registrada ha cambiado")
@@ -152,22 +636,28 @@ class Room:
 
     def human(self, text, reply=None):
         if reply:
-            check(self.db.execute("select 1 from events where id=? and room=?", (reply, self.id)).fetchone(),
-                  "Mensaje fuera del grupo")
+            check(
+                self.db.execute("select 1 from events where id=? and room=?", (reply, self.id)).fetchone(),
+                "Mensaje fuera del grupo",
+            )
         return self.event("Tú", text, reply=reply, human=True)
 
     def limits(self, calls, seconds, output, total):
         check(not self.d["work"] and not self.d["job"], "Ajusta los límites entre tareas")
-        check(1 <= calls <= 60 and 10 <= seconds <= 7200 and 64 <= output <= 4096
-              and output <= total <= 100000, "Límites fuera del intervalo")
+        check(
+            1 <= calls <= 120 and 10 <= seconds <= 7200 and 64 <= output <= 8192 and output <= total <= 250000,
+            "Límites fuera del intervalo",
+        )
         self.d["limits"] = dict(calls=calls, seconds=seconds, output=output, total=total)
         self.save()
 
     def new_discussion(self):
-        check(not self.d["work"] and not self.d["job"] and not self.d["blocked"]
-              and not self.status()["task"], "Hay una tarea o una ejecución en curso")
+        check(
+            not self.d["work"] and not self.d["job"] and not self.d["blocked"] and not self.status()["task"],
+            "Hay una tarea o una ejecución en curso",
+        )
         self.d.update(count=0, tokens=0, reserved=0, began=None, tools=0, queue=[], draft=None)
-        self.event("Sistema", "Nuevo debate iniciado por el usuario. Se conserva el historial.")
+        self.event("Sistema", "Nuevo debate iniciado. Se conserva el historial.")
 
     def operation(self, command, **data):
         check(not self.d["pending"], "Reconcilia la operación anterior")
@@ -196,8 +686,10 @@ class Room:
             label = "Mejora " + w["id"] + " · " + w["path"]
         if command == "step":
             if payload["action"] == "claim":
-                check(result["running"] and result["running"][0]["run"] == run,
-                      "Turno ya no vigente. Consulta el estado.")
+                check(
+                    result["running"] and result["running"][0]["run"] == run,
+                    "Turno ya no vigente. Consulta el estado.",
+                )
                 w["turn"] = payload
                 label = "Turno de " + payload["profile"] + " · " + payload["phase"] + " · " + run
             else:
@@ -216,8 +708,15 @@ class Room:
             d["blocked"] = False
             d.update(job=None, queue=[])
         d["pending"] = None
-        self.event("Kit", label.strip(), key=payload["op"], tool=command, run=run,
-                   revision=result["state_commit"], exit_code=0)
+        self.event(
+            "Kit",
+            label.strip(),
+            key=payload["op"],
+            tool=command,
+            run=run,
+            revision=result["state_commit"],
+            exit_code=0,
+        )
         return result
 
     def start(self, title, criteria, needs, path, bindings, draft=None):
@@ -228,22 +727,45 @@ class Room:
         from dotkit.config import plan_for
         plan = plan_for(state["config"], needs)
         roles = set(plan["execute"] + [plan["verify"]])
-        check(roles == set(bindings) and len(set(bindings.values())) == len(roles),
-              "Asigna un miembro diferente a cada perfil requerido")
+        check(
+            roles == set(bindings) and len(set(bindings.values())) == len(roles),
+            "Asigna un miembro diferente a cada perfil requerido",
+        )
         for role, mid in bindings.items():
-            check(mid in d["members"] and self.store.members[mid]["profile"] == role,
-                  "Se necesita el perfil " + role)
+            check(
+                mid in d["members"] and self.store.members[mid]["profile"] == role,
+                "Se necesita el perfil " + role,
+            )
         base = git(self.root, "rev-parse", "refs/heads/" + s["target"])
         if draft:
-            check(d.get("draft") == draft and draft["state"] == s["state_commit"]
-                  and draft["sha"] == base and self.last_human() == draft["message"],
-                  "La propuesta ha caducado. Pide una nueva revisión.")
-        safe(source(self.root, base, path))
+            check(
+                d.get("draft") == draft
+                and draft["state"] == s["state_commit"]
+                and draft["sha"] == base
+                and self.last_human() == draft["message"],
+                "La propuesta ha caducado. Pide una nueva revisión.",
+            )
+        safe(source(self.root, base, path), max_len=MAX_SOURCE_BYTES + 4000)
         tid = "CHAT-" + uid()[:10]
         task = dict(id=tid, title=safe(title), criteria=[safe(x) for x in criteria], needs=needs)
-        d.update(work=dict(id=tid, path=path, bindings=bindings, turn=None, started=False,
-                           ref="refs/heads/chat/" + tid, base=base),
-                 count=0, tokens=0, reserved=0, began=None, tools=0, queue=[], draft=None)
+        d.update(
+            work=dict(
+                id=tid,
+                path=path,
+                bindings=bindings,
+                turn=None,
+                started=False,
+                ref="refs/heads/chat/" + tid,
+                base=base,
+            ),
+            count=0,
+            tokens=0,
+            reserved=0,
+            began=None,
+            tools=0,
+            queue=[],
+            draft=None,
+        )
         try:
             result = self.operation("start", task=task)
         except ValueError:
@@ -261,8 +783,10 @@ class Room:
         t = s["task"]
         check(w and t and t["id"] == w["id"] and t["base"] == w["base"], "La tarea no pertenece a este chat")
         check(not d["blocked"] and not s["paused"] and not s["expired"], "Trabajo detenido o caducado")
-        check(sum(r["decision"] == "reject" for r in state["active"]["reviews"]) < 2,
-              "Dos rechazos. Se requiere intervención.")
+        check(
+            sum(r["decision"] == "reject" for r in state["active"]["reviews"]) < 2,
+            "Dos rechazos. Se requiere intervención.",
+        )
         if w["turn"]:
             check(s["running"] and s["running"][0]["run"] == w["turn"]["run"], "Turno perdido")
         else:
@@ -273,18 +797,36 @@ class Room:
         w = self.d["work"]
         t = self.current()
         check(not w["turn"], "Turno ya reclamado")
-        actor = ("member-" + w["bindings"][t["owner"]] if t["phase"] in ("execute", "verify")
-                 else "desktop-coordinator")
-        self.operation("step", action="claim", actor=actor, run=uid(), task=t["id"],
-                       profile=t["owner"], phase=t["phase"], secret=secrets.token_hex(32))
+        actor = (
+            "member-" + w["bindings"][t["owner"]]
+            if t["phase"] in ("execute", "verify")
+            else "desktop-coordinator"
+        )
+        self.operation(
+            "step",
+            action="claim",
+            actor=actor,
+            run=uid(),
+            task=t["id"],
+            profile=t["owner"],
+            phase=t["phase"],
+            secret=secrets.token_hex(32),
+        )
         return t
 
     def finish(self, evidence, action="finish", **fields):
         w = self.d["work"]
         turn = w["turn"]
         self.current()
-        return self.operation("step", action=action, task=w["id"], run=turn["run"],
-                              token=turn["secret"], evidence=evidence, **fields)
+        return self.operation(
+            "step",
+            action=action,
+            task=w["id"],
+            run=turn["run"],
+            token=turn["secret"],
+            evidence=evidence,
+            **fields,
+        )
 
     def coordinate(self):
         check(not self.d["job"], "Finaliza la intervención antes de continuar")
@@ -295,8 +837,11 @@ class Room:
             Proof(self.root, None, self.status()["target"]).integrated(t["head"])
         if not self.d["work"]["turn"]:
             self.claim()
-        return self.finish("Alcance y criterios confirmados desde el grupo." if t["phase"] == "define"
-                           else "Integración verificada por Git desde el grupo.")
+        return self.finish(
+            "Alcance y criterios confirmados desde el grupo."
+            if t["phase"] == "define"
+            else "Integración verificada por Git desde el grupo."
+        )
 
     def apply(self):
         d, w, job = self.d, self.d["work"], self.d["job"]
@@ -308,25 +853,66 @@ class Room:
         data = job["answer"]
         if job["phase"] == "execute":
             def save(sha, result, diff):
-                job["candidate"] = [sha, result, safe(diff)]
+                job["candidate"] = [sha, result, safe(diff, max_len=MAX_SOURCE_BYTES + 24000)]
                 self.save()
+
             if "candidate" in job:
                 sha, result, diff = job["candidate"]
                 self.current()
                 publish(self.root, w["ref"], t["head"], sha, t["base"])
             else:
-                sha, result, diff = candidate(self.root, t, w["path"], safe(data["content"]),
-                                              w["ref"], self.current, save)
-            self.event("Git", w["ref"][11:] + " · " + sha + "\n" + result + "\n" + diff,
-                       key="diff-" + job["run"], tool="commit-tree / diff", run=job["run"],
-                       revision=sha, exit_code=0)
+                extra_files = None
+                if isinstance(data.get("files"), dict):
+                    extra_files = {
+                        fp: safe(fc, max_len=MAX_SOURCE_BYTES + 4000)
+                        for fp, fc in data["files"].items()
+                    }
+                    code_main = ""
+                else:
+                    code_main = safe(data["content"], max_len=MAX_SOURCE_BYTES + 4000)
+                sha, result, diff = candidate(
+                    self.root,
+                    t,
+                    w["path"],
+                    code_main,
+                    w["ref"],
+                    self.current,
+                    save,
+                    extra_files=extra_files,
+                )
+            self.event(
+                "Git",
+                w["ref"][11:] + " · " + sha + "\n" + result + "\n" + diff,
+                key="diff-" + job["run"],
+                tool="commit-tree / diff",
+                run=job["run"],
+                revision=sha,
+                diff_card=True,
+                branch=w["ref"][11:],
+                path=w["path"],
+                exit_code=0,
+                max_len=MAX_SOURCE_BYTES + 24000,
+            )
             return self.finish("Diff y validación local en evento " + job["run"], sha=sha)
-        check(data["sha"] == t["head"] and data["decision"] in ("approve", "reject"),
-              "El dictamen no tiene el SHA exacto y una decisión válida")
+        check(
+            data["sha"] == t["head"] and data["decision"] in ("approve", "reject"),
+            "El dictamen no tiene el SHA exacto y una decisión válida",
+        )
         result = check_code(w["path"], source(self.root, t["head"], w["path"]))
-        self.event("Pruebas", result, key="check-" + job["run"], tool="check_code",
-                   run=job["run"], revision=t["head"], exit_code=0)
-        status = self.finish("Dictamen y pruebas en evento " + job["run"], sha=t["head"], decision=data["decision"])
+        self.event(
+            "Pruebas",
+            result,
+            key="check-" + job["run"],
+            tool="check_code",
+            run=job["run"],
+            revision=t["head"],
+            exit_code=0,
+        )
+        status = self.finish(
+            "Dictamen y pruebas en evento " + job["run"],
+            sha=t["head"],
+            decision=data["decision"],
+        )
         if data["decision"] == "reject":
             self.rejection_guard()
         return status
@@ -345,5 +931,7 @@ class Room:
         return False
 
     def last_human(self):
-        return self.db.execute("select max(id) from events where room=? and json_extract(body,'$.human')=1",
-                               (self.id,)).fetchone()[0]
+        return self.db.execute(
+            "select max(id) from events where room=? and json_extract(body,'$.human')=1",
+            (self.id,),
+        ).fetchone()[0]

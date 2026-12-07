@@ -26,6 +26,7 @@ class Proof:
             ["git", "--no-replace-objects", "-C", str(self.repo), *args],
             env=env,
             capture_output=True, timeout=90,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode:
             raise ValueError("Git no pudo comprobar " + args[0] + ". Revisa el historial, la rama y el acceso.")

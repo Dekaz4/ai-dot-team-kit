@@ -327,8 +327,13 @@ class ChatTest(unittest.TestCase):
         git(repo, "commit", "-qm", "Web")
         report = inspect(repo, git(repo, "rev-parse", "HEAD"))
         self.assertEqual(("app.ts", 1, "TypeScript"), (report["path"], report["count"], report["language"]))
-        self.assertFalse(report["editable"])
+        self.assertTrue(report["editable"])
         git(repo, "rm", "app.ts")
+        (repo / "scene.gd").write_text("extends Node # TODO\n")
+        git(repo, "add", "scene.gd")
+        git(repo, "commit", "-qm", "Godot")
+        self.assertFalse(inspect(repo, git(repo, "rev-parse", "HEAD"))["editable"])
+        git(repo, "rm", "scene.gd")
         git(repo, "commit", "-qm", "Solo datos excluidos")
         with self.assertRaisesRegex(ValueError, "No hay código"):
             inspect(repo, git(repo, "rev-parse", "HEAD"))
@@ -448,3 +453,128 @@ class ChatTest(unittest.TestCase):
             self.sv.begin(self.r, self.b)
         self.sv.resume(self.r, True)
         self.assertEqual(self.r.d["count"], 1)
+
+    def test_agent_to_agent_handoff_team_mention_and_file_attachment(self):
+        self.db.set_prefs(auto_handoff=True, max_hops=2)
+        msg_id = self.sv.send(self.r, "Revisad #api.py por favor")
+        job1 = self.r.d["job"]
+        parsed1 = json.loads(job1["prompt"])
+        self.assertEqual(parsed1["attachments"][0]["path"], "api.py")
+        self.assertIn("quantity", parsed1["attachments"][0]["content"])
+        self.assertEqual(len(parsed1["team"]), 2)
+        # Alpha mentions @Beta autonomously -> automatic handoff queued
+        self.receipt("Veo que falta validar negativos. @Beta ¿qué opinas de lanzar ValueError?")
+        self.sv.tick(self.r)
+        job2 = self.r.d["job"]
+        self.assertIsNotNone(job2)
+        self.assertEqual(job2["mid"], self.b)
+        self.assertEqual(job2["hop"], 1)
+        # Beta mentions @Alpha back (hop 2 allowed)
+        self.receipt("De acuerdo @Alpha, añade también una prueba con cero.")
+        self.sv.tick(self.r)
+        job3 = self.r.d["job"]
+        self.assertEqual((job3["mid"], job3["hop"]), (self.a, 2))
+        # Hop 2 reaches max_hops=2 -> further @Beta mention must NOT loop infinitely
+        self.receipt("Perfecto @Beta, listo para preparar mejora.")
+        self.sv.tick(self.r)
+        self.assertIsNone(self.r.d["job"])
+        self.assertEqual(self.r.d["queue"], [])
+        # @equipo triggers all members in order
+        self.sv.send(self.r, "@equipo resumen final")
+        self.assertEqual(self.r.d["job"]["mid"], self.a)
+        self.assertEqual([x["mid"] for x in self.r.d["queue"]], [self.b])
+        self.receipt("Resumen Alpha")
+        self.sv.tick(self.r)
+        self.receipt("Resumen Beta")
+        self.sv.tick(self.r)
+        self.assertIsNone(self.r.d["job"])
+
+    def test_dpapi_vault_per_agent_api_override_and_free_fallback(self):
+        from dotchat.providers import build_messages, resolve_free_candidates
+
+        self.db.set_api_key("openrouter", "or-test-secret-123456")
+        self.db.set_api_key("deepseek", "ds-paid-secret-987654")
+        key, _, src = self.db.get_api_key("openrouter")
+        self.assertEqual((key, src), ("or-test-secret-123456", "vault"))
+        conns = {c["id"]: c for c in self.db.list_connections()}
+        self.assertTrue(conns["openrouter"]["configured"])
+        self.assertTrue(conns["free"]["configured"])
+        self.assertNotIn("or-test-secret-123456", json.dumps(conns))
+
+        # Per-agent API update (e.g. switch Beta to DeepSeek while new agents default to free)
+        c_mid = self.db.member("Sofia", "frontend")
+        self.assertEqual(self.db.members[c_mid]["provider"], "free")
+        self.db.update_member(self.b, provider="deepseek", model="deepseek-chat", avatar="🔍")
+        self.assertEqual(self.db.members[self.b]["provider"], "deepseek")
+
+        env = self.db.build_provider_env({"provider": "free", "alias": "DEFAULT"})
+        self.assertEqual(env["OPENROUTER_API_KEY"], "or-test-secret-123456")
+        with patch.dict(os.environ, env, clear=False):
+            cands = resolve_free_candidates("auto")
+            self.assertEqual(cands[0][0], "openrouter")
+            self.assertEqual(cands[0][3], "openrouter/free")
+
+        # Multi-turn message formatting check
+        sys_m, turns = build_messages({
+            "prompt": json.dumps({
+                "project": "Demo",
+                "agent": "Sofia",
+                "profile": "frontend",
+                "instructions": "Cuida la UI",
+                "team": [{"name": "Sofia", "profile": "frontend"}, {"name": "Brais", "profile": "review"}],
+                "conversation": [
+                    {"id": 1, "author": "Tú", "text": "Hola equipo"},
+                    {"id": 2, "author": "Sofia", "text": "¡Hola!"},
+                    {"id": 3, "author": "Brais", "text": "Revisemos el diseño"},
+                ],
+            })
+        })
+        self.assertIn("@Brais", sys_m[0]["content"])
+        self.assertEqual([t["role"] for t in turns], ["user", "assistant", "user"])
+
+    def test_auto_onboard_plain_folder_fenced_json_and_webapp_api(self):
+        from http.server import ThreadingHTTPServer
+        import threading
+        import urllib.request
+        from dotchat.webapp import ChatBackend, make_handler
+        from dotchat.web_assets import render_html
+
+        plain = self.home / "plain_project"
+        plain.mkdir()
+        (plain / "index.html").write_text("<h1>Hola</h1>\n", encoding="utf-8")
+        (plain / "app.py").write_text("def greet():\n    return 'hola'\n", encoding="utf-8")
+
+        room = self.db.register_or_adopt(plain, project_name="App Pastel", attach_starter_team=True)
+        self.assertEqual(room.d["name"], "App Pastel")
+        self.assertGreaterEqual(len(room.d["members"]), 2)
+        self.assertTrue(all(self.db.members[m]["provider"] == "free" for m in room.d["members"]))
+
+        # Fenced JSON + search/replace edits support in operational execute turn
+        self.start()
+        self.sv.begin(self.r, operational=True)
+        fenced = '```json\n{"text":"Usando bloque search/replace","edits":[{"search":"return n","replace":"if n < 0: raise ValueError\\n    return n"}]}\n```'
+        self.receipt(fenced)
+        self.sv.tick(self.r)
+        self.assertEqual(self.r.d["job"]["state"], "ready")
+        self.assertIn("ValueError", self.r.d["job"]["answer"]["content"])
+        self.r.apply()
+        self.assertEqual(self.r.status()["task"]["phase"], "verify")
+
+        # HTTP WebApp endpoint smoke check with token auth
+        backend = ChatBackend(self.db, auto_shutdown=False)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(backend, render_html))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        port = srv.server_address[1]
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/bootstrap", timeout=5)
+        self.assertEqual(ctx.exception.code, 403)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/bootstrap",
+            headers={"X-DotChat-Token": backend.token},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            boot = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(boot["prefs"]["theme"], "pastel")
+        self.assertGreaterEqual(len(boot["rooms"]), 2)

@@ -46,7 +46,8 @@ def load_local(repo, remote=None):
                GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
     try:
         result = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", ref + ":.team/state.json"],
-                                capture_output=True, env=env, timeout=30)
+                                capture_output=True, env=env, timeout=30,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except FileNotFoundError:
         raise ValueError("No se encuentra Git") from None
     except (OSError, subprocess.TimeoutExpired):

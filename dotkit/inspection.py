@@ -58,6 +58,7 @@ def _git(repo, *args, data=None, optional=False):
             ["git", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", *args],
             cwd=repo, input=data or b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=30, env=env, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError("No se ha podido inspeccionar el repositorio local con Git.") from exc

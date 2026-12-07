@@ -11,6 +11,8 @@ __pycache__/
 *.request
 *.response
 *.cancel
+*.stream
+*.tmp
 session.lock
 
 # Credentials and private project state

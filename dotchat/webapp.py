@@ -1,0 +1,708 @@
+"""Zero-dependency local HTTP+SSE backend and native chromeless desktop window launcher."""
+import difflib
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, urlparse
+import webbrowser
+
+from dotkit.config import plan_for
+from dotkit.selection import CATALOG
+from .gitops import list_tracked_files, source, git
+from .providers import test_provider_ping
+from .runtime import Supervisor, discard, pending_retry, recipient
+from .store import AGENT_TEMPLATES, StoreDB, check
+
+
+def _find_app_browser():
+    candidates = [
+        shutil.which("msedge"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        shutil.which("chrome"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for path in candidates:
+        if path and Path(path).is_file():
+            return str(path)
+    return None
+
+
+def launch_desktop_window(url, profile_dir):
+    exe = _find_app_browser()
+    if exe:
+        profile_dir = Path(profile_dir)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        args = [
+            exe,
+            f"--app={url}",
+            f"--user-data-dir={profile_dir}",
+            "--window-size=1280,860",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+        ]
+        try:
+            return subprocess.Popen(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
+            pass
+    webbrowser.open(url)
+    return None
+
+
+def pick_directory_native():
+    exe = Path(sys.executable)
+    py = str(exe.with_name("python.exe")) if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file() else str(exe)
+    script = (
+        "import sys, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "try:\n"
+        "    root.attributes('-topmost', True)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "p = filedialog.askdirectory(title='Selecciona la carpeta del proyecto Git')\n"
+        "sys.stdout.buffer.write((p or '').encode('utf-8'))\n"
+        "root.destroy()\n"
+    )
+    p = subprocess.run(
+        [py, "-I", "-B", "-c", script],
+        capture_output=True,
+        timeout=180,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return p.stdout.decode("utf-8", "replace").strip()
+
+
+class ChatBackend:
+    def __init__(self, db, initial_repo=None, auto_shutdown=True):
+        self.db = db
+        self.sv = Supervisor()
+        self.lock = threading.RLock()
+        self.token = secrets.token_urlsafe(24)
+        self.auto_shutdown = auto_shutdown
+        self.active_room_id = None
+        if initial_repo:
+            resolved = Path(initial_repo).resolve()
+            match = next((r.id for r in db.rooms.values() if Path(r.root) == resolved), None)
+            self.active_room_id = match
+        if not self.active_room_id and db.rooms:
+            self.active_room_id = next(iter(db.rooms))
+        self.sse_clients = []
+        self.sse_lock = threading.Lock()
+        self.client_seen = False
+        self.last_heartbeat = time.time()
+        self.running = True
+        self.server = None
+        self._last_live_sig = {}
+        self._status_cache = {}
+        self._files_cache = {}
+
+    def broadcast(self, event_type, payload):
+        msg = f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        dead = []
+        with self.sse_lock:
+            for q in self.sse_clients:
+                try:
+                    q.append(msg)
+                except Exception:
+                    dead.append(q)
+            for q in dead:
+                if q in self.sse_clients:
+                    self.sse_clients.remove(q)
+
+    def room_summary(self, room):
+        d = room.d
+        evs = room.events(15)
+        last_msg = next((e for e in reversed(evs) if e.get("human") or e.get("member") or e.get("notice")), None)
+        if not last_msg and evs:
+            last_msg = evs[-1]
+        live = self.sv.live_state(room)
+        members = [self.db.members[m] for m in d["members"] if m in self.db.members]
+        task_badge = None
+        now = time.time()
+        cached = self._status_cache.get(room.id)
+        if cached and cached[0] == d.get("stamp") and now - cached[1] < 4.0:
+            task_badge = cached[2]
+        else:
+            try:
+                st = room.status()
+                if st.get("task"):
+                    task_badge = f"{st['task']['id']} · {st['task']['phase']}"
+                elif st.get("paused"):
+                    task_badge = "En pausa"
+            except Exception:
+                task_badge = "Revisar Git"
+            self._status_cache[room.id] = (d.get("stamp"), now, task_badge)
+        return {
+            "id": room.id,
+            "name": d["name"],
+            "root": room.root,
+            "blocked": d["blocked"],
+            "member_count": len(members),
+            "avatars": [{"name": m["name"], "avatar": m.get("avatar", "✨"), "color": m.get("color", "#8b5cf6")} for m in members[:4]],
+            "last_author": last_msg["author"] if last_msg else "",
+            "last_text": (last_msg["text"].splitlines()[0][:75] if last_msg else "Sin mensajes aún"),
+            "last_at": last_msg["at"] if last_msg else d.get("stamp", 0),
+            "task_badge": task_badge,
+            "live": live,
+        }
+
+    def serialize_room(self, room):
+        d = room.d
+        evs = room.events(180)
+        event_by_id = {e["id"]: e for e in evs}
+
+        # Compute WhatsApp/Telegram read checkmarks for human messages
+        agent_replies = {}
+        failed_msgs = set()
+        for e in evs:
+            if e.get("member") and e.get("reply"):
+                agent_replies.setdefault(e["reply"], []).append(e["author"])
+            if e.get("failed_for"):
+                failed_msgs.add(e["failed_for"])
+
+        live = self.sv.live_state(room)
+        enriched_events = []
+        for e in evs:
+            item = dict(e)
+            ref_id = e.get("responds_to") or e.get("reply")
+            if ref_id and ref_id in event_by_id:
+                ref_ev = event_by_id[ref_id]
+                item["quote"] = {
+                    "id": ref_id,
+                    "author": ref_ev["author"],
+                    "text": ref_ev["text"].splitlines()[0][:110],
+                }
+            if e.get("member") and e["member"] in self.db.members:
+                m = self.db.members[e["member"]]
+                item["avatar"] = m.get("avatar", "✨")
+                item["color"] = m.get("color", "#8b5cf6")
+                item["profile"] = m.get("profile", "")
+            if e.get("human"):
+                readers = agent_replies.get(e["id"], [])
+                if e["id"] in failed_msgs and not readers:
+                    item["receipt"] = "failed"
+                elif readers:
+                    item["receipt"] = "read"
+                    item["read_by"] = readers
+                elif live.get("active") and live.get("reply") == e["id"]:
+                    item["receipt"] = "typing"
+                else:
+                    # If any later agent message exists in the room, mark read
+                    later_agent = any(x["id"] > e["id"] and x.get("member") for x in evs)
+                    item["receipt"] = "read" if later_agent else "sent"
+            enriched_events.append(item)
+
+        kit_status, conf = None, None
+        try:
+            kit_status, state_full = room.state()
+            conf = state_full.get("config")
+        except Exception as exc:
+            kit_status = {"error": str(exc), "task": None, "paused": False, "available": ["backend", "frontend", "review"]}
+
+        job = d.get("job")
+        job_card = None
+        if job and job.get("state") in ("ready", "error") and job.get("phase"):
+            diff_txt = ""
+            if job["state"] == "ready" and job["phase"] == "execute" and d.get("work"):
+                w = d["work"]
+                try:
+                    if isinstance(job["answer"].get("files"), dict):
+                        parts = []
+                        for fp, fc in job["answer"]["files"].items():
+                            old = source(room.root, job["sha"], fp)
+                            parts.extend(difflib.unified_diff(old.splitlines(), fc.splitlines(), "a/" + fp, "b/" + fp, lineterm=""))
+                        diff_txt = "\n".join(parts)
+                    else:
+                        old = source(room.root, job["sha"], w["path"])
+                        diff_txt = "\n".join(
+                            difflib.unified_diff(
+                                old.splitlines(),
+                                job["answer"]["content"].splitlines(),
+                                "a/" + w["path"],
+                                "b/" + w["path"],
+                                lineterm="",
+                            )
+                        )
+                except Exception:
+                    diff_txt = ""
+            m_owner = self.db.members.get(job["mid"], {})
+            job_card = {
+                "run": job["run"],
+                "state": job["state"],
+                "phase": job["phase"],
+                "sha": job.get("sha", ""),
+                "agent": m_owner.get("name", "Agente"),
+                "avatar": m_owner.get("avatar", "✨"),
+                "path": (d.get("work") or {}).get("path", ""),
+                "text": (job.get("answer") or {}).get("text", ""),
+                "decision": (job.get("answer") or {}).get("decision", ""),
+                "diff": diff_txt,
+            }
+
+        draft = d.get("draft")
+        valid_draft = None
+        if (
+            draft
+            and not kit_status.get("task")
+            and draft.get("message") == room.last_human()
+            and draft.get("state") == kit_status.get("state_commit")
+        ):
+            valid_draft = draft
+
+        default_mid = recipient(room) if d["members"] else None
+        default_agent = self.db.members.get(default_mid) if default_mid else None
+        retry_info = None
+        if not job and not d["blocked"] and not d["pending"] and d["members"]:
+            pr = pending_retry(room)
+            if pr:
+                retry_info = {
+                    "message_id": pr[0],
+                    "mid": pr[1],
+                    "agent_name": self.db.members[pr[1]]["name"] if pr[1] in self.db.members else "",
+                }
+
+        try:
+            head_ref = "refs/heads/" + kit_status["target"] if kit_status.get("target") else "HEAD"
+            fc = self._files_cache.get(room.id)
+            if fc and fc[0] == kit_status.get("state_commit") and time.time() - fc[1] < 6.0:
+                tracked_files = fc[2]
+            else:
+                tracked_files = list_tracked_files(room.root, head_ref, limit=220)
+                self._files_cache[room.id] = (kit_status.get("state_commit"), time.time(), tracked_files)
+        except Exception:
+            tracked_files = []
+
+        return {
+            "id": room.id,
+            "name": d["name"],
+            "root": room.root,
+            "blocked": d["blocked"],
+            "pending": bool(d["pending"]),
+            "limits": d["limits"],
+            "usage": {
+                "count": d["count"],
+                "tokens": d["tokens"],
+                "reserved": d["reserved"],
+                "tools": d["tools"],
+            },
+            "members": [self.db.members[m] for m in d["members"] if m in self.db.members],
+            "default_recipient": {"id": default_mid, "name": default_agent["name"], "provider": default_agent["provider"]}
+            if default_agent
+            else None,
+            "events": enriched_events,
+            "kit_status": kit_status,
+            "task_needs": conf["brief"]["task_needs"] if conf else ["backend"],
+            "project_needs": conf["brief"]["needs"] if conf else ["backend"],
+            "work": d.get("work"),
+            "draft": valid_draft,
+            "job_card": job_card,
+            "retry": retry_info,
+            "live": live,
+            "files": tracked_files,
+        }
+
+    def bootstrap(self, room_id=None):
+        with self.lock:
+            if room_id and room_id in self.db.rooms:
+                self.active_room_id = room_id
+            elif self.active_room_id not in self.db.rooms:
+                self.active_room_id = next(iter(self.db.rooms), None)
+            active = self.db.rooms.get(self.active_room_id) if self.active_room_id else None
+            return {
+                "prefs": self.db.get_prefs(),
+                "connections": self.db.list_connections(check_ollama=False),
+                "templates": AGENT_TEMPLATES,
+                "roster": list(self.db.members.values()),
+                "catalog_profiles": {k: v["name"] for k, v in CATALOG.items()},
+                "rooms": [self.room_summary(r) for r in self.db.rooms.values()],
+                "active_room": self.serialize_room(active) if active else None,
+            }
+
+    def loop(self, browser_proc=None):
+        boot_time = time.time()
+        while self.running:
+            time.sleep(0.14)
+            with self.lock:
+                for room in list(self.db.rooms.values()):
+                    finished = self.sv.tick(room)
+                    live = self.sv.live_state(room)
+                    sig = json.dumps(live, sort_keys=True, ensure_ascii=False)
+                    if finished:
+                        self._last_live_sig[room.id] = sig
+                        self.broadcast("room_update", {"room_id": room.id})
+                    elif sig != self._last_live_sig.get(room.id):
+                        self._last_live_sig[room.id] = sig
+                        self.broadcast("live_typing", {"room_id": room.id, "live": live})
+
+            if self.auto_shutdown:
+                if browser_proc is not None and browser_proc.poll() is not None:
+                    # Give 3s grace in case browser handed off to existing daemon, check SSE/heartbeat
+                    with self.sse_lock:
+                        has_sse = len(self.sse_clients) > 0
+                    if not has_sse and (self.client_seen or time.time() - boot_time > 8) and time.time() - self.last_heartbeat > 4.5:
+                        self.shutdown()
+                        break
+                elif self.client_seen:
+                    with self.sse_lock:
+                        has_sse = len(self.sse_clients) > 0
+                    if not has_sse and time.time() - self.last_heartbeat > 8.0:
+                        self.shutdown()
+                        break
+
+    def shutdown(self):
+        if not self.running:
+            return
+        self.running = False
+        with self.lock:
+            for room in self.db.rooms.values():
+                if room.d.get("job") and room.d["job"].get("state") == "calling":
+                    try:
+                        self.sv.stop(room)
+                    except Exception:
+                        pass
+            try:
+                self.db.close()
+            except Exception:
+                pass
+        if self.server:
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+
+def make_handler(backend, html_renderer):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _check_auth(self, parsed):
+            host = (self.headers.get("Host") or "").split(":")[0]
+            if host not in ("127.0.0.1", "localhost"):
+                return False
+            hdr = self.headers.get("X-DotChat-Token", "")
+            q = parse_qs(parsed.query).get("token", [""])[0]
+            return secrets.compare_digest(hdr or q, backend.token)
+
+        def _json(self, data, status=HTTPStatus.OK):
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _body(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            check(0 <= length <= 524288, "Carga HTTP fuera de límite")
+            return json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/":
+                q_tok = parse_qs(parsed.query).get("token", [""])[0]
+                if not secrets.compare_digest(q_tok, backend.token):
+                    self.send_error(HTTPStatus.FORBIDDEN, "Sesion local protegida")
+                    return
+                backend.client_seen = True
+                backend.last_heartbeat = time.time()
+                page = html_renderer(backend.token).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(page)
+                return
+
+            if not self._check_auth(parsed):
+                self._json({"error": "No autorizado"}, HTTPStatus.FORBIDDEN)
+                return
+
+            backend.client_seen = True
+            backend.last_heartbeat = time.time()
+            qs = parse_qs(parsed.query)
+
+            if parsed.path == "/api/stream":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                queue = []
+                with backend.sse_lock:
+                    backend.sse_clients.append(queue)
+                try:
+                    self.wfile.write(b"event: ready\ndata: {}\n\n")
+                    self.wfile.flush()
+                    last_ping = time.time()
+                    while backend.running:
+                        backend.last_heartbeat = time.time()
+                        batch = []
+                        with backend.sse_lock:
+                            if queue:
+                                batch = queue[:]
+                                queue.clear()
+                        if batch:
+                            for chunk in batch:
+                                self.wfile.write(chunk)
+                            self.wfile.flush()
+                        elif time.time() - last_ping > 12:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            last_ping = time.time()
+                        time.sleep(0.12)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    with backend.sse_lock:
+                        if queue in backend.sse_clients:
+                            backend.sse_clients.remove(queue)
+                    backend.last_heartbeat = time.time()
+                return
+
+            try:
+                if parsed.path == "/api/bootstrap":
+                    rid = qs.get("room_id", [None])[0]
+                    return self._json(backend.bootstrap(rid))
+                if parsed.path == "/api/connections":
+                    with backend.lock:
+                        return self._json(
+                            {
+                                "connections": backend.db.list_connections(check_ollama=True),
+                                "prefs": backend.db.get_prefs(),
+                            }
+                        )
+                if parsed.path == "/api/file":
+                    rid = qs.get("room_id", [""])[0]
+                    fpath = qs.get("path", [""])[0]
+                    with backend.lock:
+                        room = backend.db.rooms[rid]
+                        st = room.status()
+                        head = git(room.root, "rev-parse", "refs/heads/" + st["target"])
+                        content = source(room.root, head, fpath)
+                        return self._json({"path": fpath, "content": content, "sha": head[:10]})
+                self._json({"error": "Ruta no encontrada"}, HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._json({"error": str(exc)[:300]}, HTTPStatus.BAD_REQUEST)
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            if not self._check_auth(parsed):
+                self._json({"error": "No autorizado"}, HTTPStatus.FORBIDDEN)
+                return
+            backend.client_seen = True
+            backend.last_heartbeat = time.time()
+            try:
+                body = self._body()
+                if parsed.path == "/api/heartbeat":
+                    return self._json({"ok": True})
+
+                if parsed.path == "/api/pick-folder":
+                    chosen = pick_directory_native()
+                    return self._json({"path": chosen})
+
+                if parsed.path == "/api/connections/test":
+                    prov = body.get("provider", "free")
+                    alias = (body.get("alias") or "DEFAULT").strip().upper()
+                    typed_key = (body.get("api_key") or "").strip()
+                    custom_url = (body.get("custom_url") or "").strip()
+                    model = (body.get("model") or "").strip()
+                    with backend.lock:
+                        if not typed_key and prov not in ("free", "ollama", "bridge"):
+                            typed_key, saved_url, _ = backend.db.get_api_key(prov, alias)
+                            custom_url = custom_url or saved_url
+                        elif prov == "free" and not typed_key:
+                            # Test with all stored free keys temporarily injected
+                            saved_env = backend.db.build_provider_env({"provider": "free", "alias": "DEFAULT"})
+                        else:
+                            saved_env = {}
+                    old = os.environ.copy()
+                    try:
+                        if prov == "free" and not typed_key:
+                            os.environ.update(saved_env)
+                        res = test_provider_ping(prov, typed_key, model, custom_url)
+                    finally:
+                        os.environ.clear()
+                        os.environ.update(old)
+                    return self._json(res)
+
+                with backend.lock:
+                    p = parsed.path
+                    if p == "/api/projects/link":
+                        room = backend.db.register_or_adopt(
+                            body["path"],
+                            project_name=body.get("project_name", ""),
+                            attach_starter_team=body.get("starter_team", True),
+                        )
+                        backend.active_room_id = room.id
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json(backend.bootstrap(room.id))
+
+                    if p == "/api/prefs":
+                        prefs = backend.db.set_prefs(**body)
+                        return self._json({"prefs": prefs, "connections": backend.db.list_connections(check_ollama=False)})
+
+                    if p == "/api/connections":
+                        prov = body["provider"]
+                        alias = (body.get("alias") or "DEFAULT").strip().upper()
+                        if body.get("clear"):
+                            backend.db.clear_api_key(prov, alias)
+                        else:
+                            backend.db.set_api_key(
+                                prov,
+                                api_key=body.get("api_key", ""),
+                                alias=alias,
+                                custom_url=body.get("custom_url", ""),
+                            )
+                        return self._json(
+                            {
+                                "connections": backend.db.list_connections(check_ollama=True),
+                                "prefs": backend.db.get_prefs(),
+                            }
+                        )
+
+                    if p == "/api/agents/save":
+                        rid = body.get("room_id")
+                        room = backend.db.rooms.get(rid) if rid else None
+                        if body.get("attach_existing"):
+                            check(room, "Selecciona primero un proyecto")
+                            room.attach(body["attach_existing"])
+                        elif body.get("mid"):
+                            backend.db.update_member(
+                                body["mid"],
+                                name=body["name"],
+                                profile=body["profile"],
+                                provider=body["provider"],
+                                alias=body.get("alias", "DEFAULT"),
+                                model=body.get("model", "auto"),
+                                instructions=body.get("instructions", ""),
+                                avatar=body.get("avatar", "✨"),
+                                color=body.get("color", "#8b5cf6"),
+                                custom_url=body.get("custom_url", ""),
+                            )
+                        else:
+                            mid = backend.db.member(
+                                body["name"],
+                                body["profile"],
+                                body.get("provider", "free"),
+                                body.get("alias", "DEFAULT"),
+                                body.get("model", "auto"),
+                                body.get("instructions", ""),
+                                avatar=body.get("avatar", ""),
+                                color=body.get("color", ""),
+                                custom_url=body.get("custom_url", ""),
+                            )
+                            if room:
+                                room.attach(mid)
+                        if room:
+                            backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json(backend.bootstrap(room.id if room else None))
+
+                    if p == "/api/agents/detach":
+                        room = backend.db.rooms[body["room_id"]]
+                        room.detach(body["mid"])
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json(backend.bootstrap(room.id))
+
+                    room = backend.db.rooms[body["room_id"]]
+
+                    if p == "/api/send":
+                        text = (body.get("text") or "").strip()
+                        check(text, "Escribe un mensaje")
+                        backend.sv.send(room, text, body.get("reply"))
+                    elif p == "/api/consult":
+                        mode = body.get("mode", "inspect")
+                        if mode == "team":
+                            backend.sv.send(room, "@equipo Revisemos juntos el estado actual y propongamos mejoras concretas.")
+                        else:
+                            backend.sv.send(room, "Revisa el código y propón una mejora")
+                    elif p == "/api/retry":
+                        backend.sv.retry(room, int(body["message_id"]))
+                    elif p == "/api/stop":
+                        if room.d["blocked"]:
+                            backend.sv.resume(room, confirmed=True)
+                        else:
+                            backend.sv.stop(room)
+                    elif p == "/api/new-discussion":
+                        room.new_discussion()
+                    elif p == "/api/limits":
+                        room.limits(
+                            int(body["calls"]),
+                            int(body["seconds"]),
+                            int(body["output"]),
+                            int(body["total"]),
+                        )
+                    elif p == "/api/work/plan":
+                        _, state = room.state()
+                        needs = [x.strip() for x in body.get("needs", []) if x.strip()]
+                        plan = plan_for(state["config"], needs)
+                        return self._json({"plan": plan, "roles": [*plan["execute"], plan["verify"]]})
+                    elif p == "/api/work/start":
+                        draft = room.d.get("draft") if body.get("use_draft") else None
+                        criteria = [x.strip() for x in body["criteria"] if x.strip()]
+                        needs = [x.strip() for x in body["needs"] if x.strip()]
+                        room.start(body["title"].strip(), criteria, needs, body["path"].strip(), body["bindings"], draft)
+                    elif p == "/api/work/turn":
+                        st = room.status()
+                        t = st["task"]
+                        check(t, "No hay ninguna tarea activa")
+                        if t["phase"] in ("define", "close"):
+                            room.coordinate()
+                        else:
+                            backend.sv.begin(room, operational=True)
+                    elif p == "/api/work/apply":
+                        room.apply()
+                    elif p == "/api/work/discard":
+                        discard(room)
+                    elif p == "/api/work/replay":
+                        room.replay()
+                    else:
+                        return self._json({"error": "Acción desconocida"}, HTTPStatus.NOT_FOUND)
+
+                    backend.broadcast("room_update", {"room_id": room.id})
+                    return self._json({"room": backend.serialize_room(room), "rooms": [backend.room_summary(r) for r in backend.db.rooms.values()]})
+            except Exception as exc:
+                self._json({"error": str(exc)[:320]}, HTTPStatus.BAD_REQUEST)
+
+    return Handler
+
+
+def serve_desktop(db, initial_repo=None, open_window=True, auto_shutdown=True, port=0):
+    from .web_assets import render_html
+
+    backend = ChatBackend(db, initial_repo=initial_repo, auto_shutdown=auto_shutdown)
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(backend, render_html))
+    backend.server = server
+    actual_port = server.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/?token={backend.token}"
+
+    browser_proc = None
+    if open_window:
+        browser_proc = launch_desktop_window(url, db.home / "app-window")
+
+    watcher = threading.Thread(target=backend.loop, args=(browser_proc,), daemon=True)
+    watcher.start()
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        backend.shutdown()
+        server.server_close()
+    return url

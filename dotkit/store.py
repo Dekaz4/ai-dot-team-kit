@@ -55,6 +55,7 @@ class Store:
             return subprocess.run(
                 ["git", "-C", str(self.repo), *args], input=data, capture_output=True,
                 env=env, timeout=90, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, subprocess.TimeoutExpired) as err:
             raise StoreError("Git no respondió. Comprueba el estado antes de continuar.") from err
