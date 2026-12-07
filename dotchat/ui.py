@@ -107,6 +107,8 @@ class App:
         who = self.db.members[job["mid"]]["name"] if job else ""
         state = ("Parada por confirmar" if job and job["state"] == "unknown" else "Detenido" if d["blocked"]
                  else f"{who} espera al operador del puente" if job and job["state"] == "calling" and job["provider"] == "bridge"
+                 else who + (" consulta al equipo…", " revisa el código…", " prepara la propuesta…")[job["consult"]["step"]]
+                 if job and job.get("consult") and job["state"] == "calling"
                  else f"Esperando respuesta de {who}…" if job and job["state"] == "calling"
                  else "Error de entrega" if job and job["state"] == "error" else "Respuesta pendiente" if job
                  else "En espera")
@@ -156,6 +158,11 @@ class App:
                 button(right, "Descartar turno", self.act(lambda: discard(self.r)), PAPER).pack(fill="x")
             elif not job:
                 if not t:
+                    draft = d.get("draft")
+                    if draft and draft["message"] == self.r.last_human() and draft["state"] == status["state_commit"]:
+                        button(right, "Preparar mejora", lambda: self.new_work(draft), TEAL, "white").pack(fill="x", pady=3)
+                    elif d["members"]:
+                        button(right, "Consultar al equipo", self.consult, PAPER, TEAL).pack(fill="x", pady=3)
                     button(right, "Nueva mejora", self.new_work, TEAL, "white").pack(fill="x", pady=4)
                 elif d["work"] and t["id"] == d["work"]["id"]:
                     text = dict(define="Confirmar criterios", execute="Pedir cambio", verify="Pedir revisión",
@@ -179,6 +186,11 @@ class App:
             i, author = e["id"], e["author"]
             mine, agent = e.get("human"), e.get("member")
             if not (mine or agent):
+                if e.get("inspection"):
+                    f.tag_configure("inspection", background="#e1f2f0", foreground=TEAL,
+                                    font=(FONT, 10), spacing1=6, spacing3=6, lmargin1=9, lmargin2=9)
+                    f.insert("end", author+" · "+e["text"]+"\n", "inspection")
+                    continue
                 if e.get("notice"):
                     f.tag_configure("notice", background="#ffede3", foreground="#8b341a",
                                     font=(FONT, 10, "bold"), spacing1=9, spacing3=9)
@@ -202,7 +214,9 @@ class App:
                             rmargin=12, spacing1=6, spacing2=3, spacing3=7)
             f.tag_configure(link, justify=align, foreground=MUTED, font=(FONT, 9), spacing1=4, spacing3=8)
             stamp = time.strftime("%H:%M", time.localtime(e["at"]))
-            f.insert("end", "●  "+author+"    "+stamp+("    ↪ #"+str(e["reply"]) if e.get("reply") else "")+"\n", name)
+            target = e.get("responds_to") or e.get("reply")
+            stage = " · " + e["stage"] if e.get("stage") else ""
+            f.insert("end", "●  "+author+stage+"    "+stamp+("    ↪ #"+str(target) if target else "")+"\n", name)
             f.insert("end", e["text"]+"\n", body)
             f.insert("end", (e.get("model","") + "   #" + str(i) + "  ·  Responder\n").strip(" ") , link)
             f.tag_bind(link, "<Button-1>", lambda _, n=i: self.respond(n))
@@ -313,12 +327,17 @@ class App:
         if data:
             self.act(lambda: self.r.limits(*map(int, data)))()
 
-    def new_work(self):
+    def consult(self):
+        self.act(lambda: self.sv.send(self.r, "Revisa el código y propón una mejora"))()
+
+    def new_work(self, draft=None):
         _, state = self.r.state()
         conf = state["config"]
-        data = form(self.win, "Nueva mejora", [("Objetivo", ""), ("Criterios separados con |", ""),
+        report = draft["report"] if draft else {}
+        data = form(self.win, "Nueva mejora", [("Objetivo", report.get("title", "")),
+                    ("Criterios separados con |", " | ".join(report.get("criteria", []))),
                     ("Competencias separadas con coma", ", ".join(conf["brief"]["task_needs"])),
-                    ("Archivo versionado, relativo al proyecto", "")],
+                    ("Archivo versionado, relativo al proyecto", report.get("path", ""))],
                     "El agente de ejecución y el revisor recibirán este archivo. Elige contenido sin secretos.")
         if not data:
             return
@@ -329,7 +348,10 @@ class App:
         for role in [*plan["execute"], plan["verify"]]:
             valid = {self.db.members[m]["name"]:m for m in self.r.d["members"] if self.db.members[m]["profile"] == role}
             check(valid, "Añade primero un agente con perfil " + role)
-            if len(valid) == 1:
+            prior = [mid for mid in (draft["lead"], draft["reviewer"]) if mid in valid.values()] if draft else []
+            if prior:
+                binds[role] = prior[0]
+            elif len(valid) == 1:
                 binds[role] = next(iter(valid.values()))
             else:
                 result = form(self.win, "Responsable", [(role, list(valid))])
@@ -338,7 +360,7 @@ class App:
                 binds[role] = valid[result[0]]
         team = "\n".join(f"{k}  ·  {self.db.members[v]['name']}" for k,v in binds.items())
         if messagebox.askokcancel("Autorizar equipo", team+"\n\nArchivo compartido con estos agentes\n"+path):
-            self.act(lambda: self.r.start(title, [x.strip() for x in criteria.split("|")], needs, path, binds))()
+            self.act(lambda: self.r.start(title, [x.strip() for x in criteria.split("|")], needs, path, binds, draft))()
 
     def turn(self):
         t = self.snap["task"]

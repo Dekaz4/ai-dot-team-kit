@@ -95,12 +95,12 @@ class ChatTest(unittest.TestCase):
 
     def test_normal_message_reply_and_mentions(self):
         self.r.d["members"].reverse()
-        original = self.sv.send(self.r, "Mejora esto")
+        original = self.sv.send(self.r, "Hola, ¿cómo va?")
         job = self.r.d["job"]
         self.assertEqual((self.a, original, None), (job["mid"], job["reply"], job["phase"]))
         self.assertEqual(self.r.d["count"], 1)
         self.assertIsNone(self.r.status()["task"])
-        self.assertEqual(json.loads(job["prompt"])["conversation"][-1]["text"], "Mejora esto")
+        self.assertEqual(json.loads(job["prompt"])["conversation"][-1]["text"], "Hola, ¿cómo va?")
         self.receipt("Probar el caso del cero.")
         self.sv.tick(self.r)
         self.assertIsNone(self.r.d["job"])
@@ -118,7 +118,7 @@ class ChatTest(unittest.TestCase):
 
     def test_failed_delivery_retry_does_not_duplicate_or_bypass_limits(self):
         self.r.limits(2, 60, 100, 200)
-        original = self.r.human("Mejora esto")
+        original = self.r.human("¿Cómo va?")
         self.sv.retry(self.r, original)
         with self.assertRaises(ValueError):
             self.sv.retry(self.r, original)
@@ -180,7 +180,7 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(self.r.d["queue"], [])
 
     def test_retry_second_message_after_first_agent_response(self):
-        first = self.sv.send(self.r, "Mejora esto")
+        first = self.sv.send(self.r, "¿Qué opinas?")
         second = self.sv.send(self.r, "@Beta dime qué opinas")
         self.receipt("Mi propuesta")
         self.reset()
@@ -212,6 +212,136 @@ class ChatTest(unittest.TestCase):
         self.assertIsNone(pending_retry(self.r))
         self.assertEqual(self.r.d["count"], 3)
         self.assertEqual([e["member"] for e in self.r.events() if e.get("member")], [self.a, self.b])
+
+    def test_consultation_round_is_local_bounded_and_retriable(self):
+        repo = Path(self.r.root)
+        (repo / "api.py").write_text("def private_name(n=[]):\n    return n\n")
+        git(repo, "commit", "-qam", "Prueba")
+        sha = git(repo, "rev-parse", "HEAD")
+        (repo / "api.py").write_text("uncommitted = 1\n")
+        self.r.d["members"].reverse()
+        self.r.human("contexto_anterior")
+        original = self.sv.send(self.r, "Mejora esto")
+        job = self.r.d["job"]
+        self.assertEqual((job["mid"], job["sha"]), (self.a, sha))
+        self.assertIn("@Beta", job["prompt"])
+        self.assertNotIn("contexto_anterior", job["prompt"])
+        self.receipt("@Beta revisa el proyecto")
+        self.sv.tick(self.r)
+        job = self.r.d["job"]
+        self.assertEqual(self.b, job["mid"])
+        self.assertIn("@Beta revisa", job["prompt"])
+        self.assertIn("mutable", job["prompt"])
+        for private in ("private_name", "api.py", "uncommitted", "README", "contexto_anterior"):
+            self.assertNotIn(private, job["prompt"])
+        spool(self.r, job["run"], "response").write_text(json.dumps(
+            dict(run=job["run"], request="failed", error="HTTP 429")))
+        self.sv.tick(self.r)
+        self.reset()
+        self.assertEqual(pending_retry(self.r), (original, self.b))
+        self.sv.retry(self.r, original)
+        self.assertEqual(self.b, self.r.d["job"]["mid"])
+        self.receipt("@Alpha evita compartir listas")
+        self.sv.tick(self.r)
+        self.assertIn("@Alpha evita compartir listas", self.r.d["job"]["prompt"])
+        self.receipt("Usar estado independiente.")
+        self.sv.tick(self.r)
+        events = [e for e in self.r.events() if e.get("consult_for") == original]
+        self.assertEqual([self.a, self.b, self.a], [e["member"] for e in events])
+        self.assertEqual([original, events[0]["id"], events[1]["id"]], [e["responds_to"] for e in events])
+        self.assertEqual(1, sum(e["author"] == "Inspección local" for e in self.r.events()))
+        self.assertIsNone(self.r.d["job"])
+        self.assertIsNone(self.r.status()["task"])
+        self.assertIsNone(pending_retry(self.r))
+        draft = self.r.d["draft"]
+        self.assertEqual(draft["report"]["path"], "api.py")
+        self.assertEqual(4, self.r.d["count"])
+        self.assertEqual(sha, git(repo, "rev-parse", "HEAD"))
+        git(repo, "commit", "-qam", "Otra versión")
+        with self.assertRaisesRegex(ValueError, "caducado"):
+            self.r.start("Cambio", ["Caso"], ["backend"], "api.py", {"backend": self.a, "review": self.b}, draft)
+
+    def test_consultation_other_project_custom_roles_and_connector(self):
+        from dotkit.selection import CATALOG
+        repo = self.home / "second"
+        repo.mkdir()
+        req = fixture(repo)
+        req.pop("task")
+        git(repo, "branch", "-m", "stable")
+        req["brief"].update(project="Otra aplicación", target="stable", exclude=["review", "backend"],
+                            catalog={"auditoria": CATALOG["review"], "servicio": CATALOG["backend"]})
+        dispatch(repo, "adopt", req)
+        r = self.db.register(repo)
+        lead = self.db.member("Andrea", "servicio", "ollama", "DEFAULT", "Local", "Implementa")
+        reviewer = self.db.member("Noa", "auditoria", "ollama", "EQUIPO", "Otro", "Revisa")
+        for mid in (self.a, self.b, reviewer, lead):
+            r.attach(mid)
+        self.r.human("privado_del_primero")
+        with patch("dotchat.runtime.launch") as proc:
+            proc.return_value.pid = 1
+            proc.return_value.poll.return_value = 0
+            self.sv.send(r, "sigue mejorando esto")
+            for mid in (lead, reviewer, lead):
+                job = r.d["job"]
+                self.assertEqual(mid, job["mid"])
+                self.assertNotIn("privado_del_primero", job["prompt"])
+                spool(r, job["run"], "response").write_text(json.dumps(dict(text="Intervención")))
+                self.sv.tick(r)
+        self.assertEqual(3, proc.call_count)
+        self.assertEqual(0, self.r.d["count"])
+        self.assertTrue(r.d["draft"]["report"]["editable"])
+        self.assertIsNone(r.status()["task"])
+
+    def test_consultation_missing_profile_limits_explicit_and_stop(self):
+        self.r.d["members"].remove(self.b)
+        self.sv.send(self.r, "Revisa el código")
+        self.assertIn("review", self.r.events()[-1]["text"])
+        self.r.attach(self.b)
+        self.r.limits(2, 60, 100, 200)
+        self.sv.send(self.r, "Mejora esto")
+        self.assertIn("presupuesto", self.r.events()[-1]["text"])
+        self.assertEqual(0, self.r.d["count"])
+        self.r.limits(8, 60, 100, 800)
+        for text in ("@Alpha mejora esto", "No mejores esto", "¿Qué mejora se hizo?"):
+            self.sv.send(self.r, text)
+            self.assertNotIn("consult", self.r.d["job"])
+            self.receipt("Respuesta")
+            self.sv.tick(self.r)
+        self.sv.send(self.r, "Revisa el código y propón una mejora")
+        self.assertIn("consult", self.r.d["job"])
+        self.sv.stop(self.r)
+        self.assertFalse(self.sv.tick(self.r))
+        self.assertFalse(self.r.d["queue"])
+        self.assertFalse(self.r.d.get("draft"))
+
+    def test_consultation_other_languages_and_ignored_data(self):
+        from dotchat.consult import inspect, requested
+        self.assertTrue(requested("Dekaz, analiza este proyecto, elige el equipo adecuado y prepara la primera mejora"))
+        self.assertTrue(requested("¿Puedes mejorar este proyecto?"))
+        repo = Path(self.r.root)
+        git(repo, "rm", "api.py")
+        (repo / "keys.secret.py").write_text("def key(arg=[]): pass\n")
+        (repo / "big.py").write_text("def big(arg=[]): pass\n" + " " * 65000)
+        (repo / "app.ts").write_text("export function hello() {} // TODO\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "Web")
+        report = inspect(repo, git(repo, "rev-parse", "HEAD"))
+        self.assertEqual(("app.ts", 1, "TypeScript"), (report["path"], report["count"], report["language"]))
+        self.assertFalse(report["editable"])
+        git(repo, "rm", "app.ts")
+        git(repo, "commit", "-qm", "Solo datos excluidos")
+        with self.assertRaisesRegex(ValueError, "No hay código"):
+            inspect(repo, git(repo, "rev-parse", "HEAD"))
+
+    def test_consultation_changed_target_stops_before_review(self):
+        self.sv.send(self.r, "Busca una mejora")
+        git(Path(self.r.root), "commit", "--allow-empty", "-qm", "Cambio")
+        self.receipt("Revisa el código")
+        self.sv.tick(self.r)
+        self.assertIn("versión", self.r.events()[-1]["text"])
+        self.assertEqual(1, self.r.d["count"])
+        self.assertFalse(self.r.d["queue"])
+        self.assertFalse(self.r.d.get("draft"))
 
     def test_delivery_review_and_integration(self):
         self.start()

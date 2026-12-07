@@ -10,6 +10,7 @@ import time
 from .store import check, safe, uid
 from .providers import connection
 from .gitops import source, git
+from . import consult
 
 
 def spool(room, run, kind):
@@ -63,7 +64,7 @@ def drop_round(room, message):
                        if isinstance(entry, dict) and entry["message"] != message]
 
 
-def proposal(room, mid=None, operational=False, reply=None):
+def proposal(room, mid=None, operational=False, reply=None, consultation=None):
     d, w = room.d, room.d["work"]
     check(not d["job"] and not d["blocked"] and not d["pending"], "Resuelve el turno pendiente o la pausa")
     limits = d["limits"]
@@ -73,6 +74,12 @@ def proposal(room, mid=None, operational=False, reply=None):
           "Tiempo agotado." + ("" if w else " Pulsa Nuevo debate y vuelve a enviar."))
     s = room.status()
     check(not s["paused"], "Proyecto en pausa")
+    if consultation:
+        consult.validate(room, consultation, s)
+        remaining = 3 - consultation["step"]
+        check(d["count"] + remaining <= limits["calls"]
+              and d["reserved"] + remaining * limits["output"] <= limits["total"],
+              f"La consulta necesita {remaining} intervenciones. Revisa el presupuesto o pulsa Nuevo debate.")
     t, phase, instruction = s["task"], None, (
         "Responde en español al mensaje del usuario indicado en reply, teniendo en cuenta las intervenciones posteriores. "
         "Si pide una mejora, sugiere un cambio concreto y cómo comprobarlo. Si falta contexto, pregunta. "
@@ -110,6 +117,8 @@ def proposal(room, mid=None, operational=False, reply=None):
             prompt["diff"] = git(room.root, "diff", "--no-ext-diff", "--no-textconv",
                                  t["base"], t["head"], "--", w["path"])[:14000]
             instruction = 'Revisa el diff y los criterios. Solo JSON {"text":"pruebas y motivos","decision":"approve o reject","sha":"SHA completo de task.head"}'
+    if consultation:
+        instruction = consult.prepare(room, consultation, prompt)
     prompt["format"] = instruction
     text = json.dumps(prompt, ensure_ascii=False)
     check(len(text) < 66000, "Contexto demasiado largo")
@@ -123,6 +132,8 @@ def proposal(room, mid=None, operational=False, reply=None):
     job = dict(run=run, mid=mid, phase=phase, sha=t["head"] if t else None, state="calling",
                started=time.time(), reply=reply, human=room.last_human(), prompt=text, max_tokens=limits["output"],
                provider=m["provider"], model=m["model"], alias=m["alias"], version=m["version"])
+    if consultation:
+        job.update(consult=consultation, sha=consultation["sha"], responds_to=prompt["reply"])
     d["count"] += 1
     d["began"] = d["began"] or time.time()
     d["reserved"] += limits["output"]
@@ -159,10 +170,23 @@ def receive(room, result):
     if rid is not None:
         check(isinstance(rid, str) and len(rid) < 256, "Identificador de petición inválido")
         safe(rid)
+    turn = job.get("consult")
+    if turn:
+        consult.validate(room, turn, room.status())
+        consult.advance(room, turn)
     room.event(m["name"], text, key="msg-" + job["run"], run=job["run"], member=m["id"],
                provider=job["provider"], model=job["model"], alias=job["alias"], version=job["version"],
                reply=job["reply"], request=rid, tokens=tokens, revision=job["sha"],
+               responds_to=job.get("responds_to"), consult_for=job["reply"] if turn else None,
+               stage=("Consulta", "Revisión", "Propuesta")[turn["step"]] if turn else None,
                task=room.d["work"]["id"] if room.d["work"] else None)
+    if turn and turn["step"] == 2:
+        report = turn["report"]
+        detail = ("Pulsa Preparar mejora para confirmar el borrador." if d.get("draft") == turn else
+                  "Solo lectura. El adaptador no admite editar este archivo." if not report["editable"] else
+                  "Hay un mensaje posterior. Pide otra revisión para preparar el cambio.")
+        room.event("Propuesta local", f"{report['path']} · línea {report['line']} · {job['sha'][:10]}\n{detail}",
+                   inspection=True, revision=job["sha"])
 
 
 def discard(room):
@@ -186,7 +210,11 @@ def launch(job, output):
                              env=env, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.DEVNULL,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
-        p.stdin.write(json.dumps(job).encode())
+        # The path and room bindings are local. The connector receives just the prepared prompt.
+        payload = {k: v for k, v in job.items() if k != "consult"}
+        if job.get("consult"):
+            payload["system"] = json.loads(job["prompt"])["format"]
+        p.stdin.write(json.dumps(payload).encode())
         p.stdin.close()
     except OSError:
         p.kill()
@@ -226,19 +254,30 @@ class Supervisor:
         mentions = re.findall(r"(?<![\w@])@([\w-]+)", text)
         if any(n.casefold() not in names for n in mentions):
             return delivery_error(room, "Mención desconocida. Elige un participante de la lista. No se envió el mensaje.")
+        turn = None
         if retry_mid:
             check(retry_mid in d["members"], "El destinatario ya no está en el grupo")
             selected = [retry_mid]
+            row = room.db.execute("select body from events where room=? and json_extract(body,'$.failed_for')=? "
+                                  "order by id desc limit 1", (room.id, message)).fetchone()
+            if row:
+                turn = json.loads(row[0]).get("consult")
+        elif not reply and not mentions and not d["work"] and consult.requested(text):
+            d["draft"] = None
+            try:
+                turn = consult.team(room, message)
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                return delivery_error(room, str(exc) if isinstance(exc, ValueError) else "Revisa el estado local.")
         else:
             selected = list(dict.fromkeys(names[n.casefold()] for n in mentions)) or [recipient(room, reply)]
-        entries = [dict(mid=mid, message=message) for mid in selected]
+        entries = [consult.entry(turn)] if turn else [dict(mid=mid, message=message) for mid in selected]
         d["queue"] = d["queue"] + entries if d["job"] else entries
         room.save()
         if not d["job"]:
             self.next(room)
 
     def next(self, room):
-        if room.d["queue"] and not room.d["job"] and not room.d["blocked"]:
+        while room.d["queue"] and not room.d["job"] and not room.d["blocked"]:
             entry = room.d["queue"].pop(0)
             # An older session may still have a list of member IDs.
             if isinstance(entry, str):
@@ -246,18 +285,19 @@ class Supervisor:
             else:
                 mid, message = entry["mid"], entry["message"]
             try:
-                self.begin(room, mid, reply=message)
-            except (ValueError, OSError, RuntimeError) as e:
+                turn = entry.get("consult") if isinstance(entry, dict) else None
+                self.begin(room, mid, reply=message, consultation=turn)
+            except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as e:
                 drop_round(room, message)
                 job = room.d["job"]
                 if job and not job["phase"] and job["state"] == "error":
                     room.d["job"] = None
                 detail = str(e) if isinstance(e, ValueError) else "Revisa el proyecto y la instalación de Python."
                 delivery_error(room, f"No se pudo contactar con {room.store.members[mid]['name']}. {detail}",
-                               failed_for=message, failed_mid=mid)
+                               failed_for=message, failed_mid=mid, consult=turn)
 
-    def begin(self, room, mid=None, operational=False, reply=None):
-        job = proposal(room, mid, operational, reply)
+    def begin(self, room, mid=None, operational=False, reply=None, consultation=None):
+        job = proposal(room, mid, operational, reply, consultation)
         file = spool(room, job["run"], "request")
         try:
             if job["provider"] == "bridge":
@@ -302,7 +342,8 @@ class Supervisor:
             detail = str(e)[:240] if type(e) is ValueError else "Revisa formato, modelo y conexión."
             delivery_error(room, f"{agent} no pudo responder mediante {job['provider']}. " + detail,
                            run=job["run"], provider=job["provider"],
-                           failed_for=job["reply"] if not job["phase"] else None, failed_mid=job["mid"])
+                           failed_for=job["reply"] if not job["phase"] else None, failed_mid=job["mid"],
+                           consult=job.get("consult"))
         finally:
             out.unlink(missing_ok=True)
             spool(room, job["run"], "request").unlink(missing_ok=True)

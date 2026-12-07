@@ -166,7 +166,7 @@ class Room:
     def new_discussion(self):
         check(not self.d["work"] and not self.d["job"] and not self.d["blocked"]
               and not self.status()["task"], "Hay una tarea o una ejecución en curso")
-        self.d.update(count=0, tokens=0, reserved=0, began=None, tools=0, queue=[])
+        self.d.update(count=0, tokens=0, reserved=0, began=None, tools=0, queue=[], draft=None)
         self.event("Sistema", "Nuevo debate iniciado por el usuario. Se conserva el historial.")
 
     def operation(self, command, **data):
@@ -220,7 +220,7 @@ class Room:
                    revision=result["state_commit"], exit_code=0)
         return result
 
-    def start(self, title, criteria, needs, path, bindings):
+    def start(self, title, criteria, needs, path, bindings, draft=None):
         d = self.d
         check(not d["work"] and not d["job"] and not d["blocked"], "Hay trabajo pendiente")
         s, state = self.state()
@@ -234,12 +234,16 @@ class Room:
             check(mid in d["members"] and self.store.members[mid]["profile"] == role,
                   "Se necesita el perfil " + role)
         base = git(self.root, "rev-parse", "refs/heads/" + s["target"])
+        if draft:
+            check(d.get("draft") == draft and draft["state"] == s["state_commit"]
+                  and draft["sha"] == base and self.last_human() == draft["message"],
+                  "La propuesta ha caducado. Pide una nueva revisión.")
         safe(source(self.root, base, path))
         tid = "CHAT-" + uid()[:10]
         task = dict(id=tid, title=safe(title), criteria=[safe(x) for x in criteria], needs=needs)
         d.update(work=dict(id=tid, path=path, bindings=bindings, turn=None, started=False,
                            ref="refs/heads/chat/" + tid, base=base),
-                 count=0, tokens=0, reserved=0, began=None, tools=0, queue=[])
+                 count=0, tokens=0, reserved=0, began=None, tools=0, queue=[], draft=None)
         try:
             result = self.operation("start", task=task)
         except ValueError:

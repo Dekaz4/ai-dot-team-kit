@@ -64,7 +64,10 @@ def request(job):
             time.sleep(1)
         call(path + "/cancel", {})
         raise ValueError("No se pudo confirmar la terminación remota")
-    data = call("", dict(model=job["model"], messages=[dict(role="user", content=job["prompt"])],
+    messages = [dict(role="user", content=job["prompt"])]
+    if job.get("system"):
+        messages.insert(0, dict(role="system", content=job["system"]))
+    data = call("", dict(model=job["model"], messages=messages,
                          max_tokens=job["max_tokens"], stream=False))
     return dict(text=data["choices"][0]["message"]["content"], request=data.get("id"),
                 tokens=(data.get("usage") or {}).get("total_tokens"))
