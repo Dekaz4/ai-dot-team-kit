@@ -177,7 +177,7 @@ class ChatBackend:
             return {"active": False}
         return self.sv.live_state(room)
 
-    def _drive_paperclip_chat_async(self, room, *, text, author, origin_channel, message_id, request_id):
+    def _drive_paperclip_chat_async(self, room, *, text, author, origin_channel, message_id, request_id, team_discussion=False):
         def _worker():
             try:
                 paperclip_engine.handle_chat_message(
@@ -187,6 +187,8 @@ class ChatBackend:
                     origin_channel=origin_channel,
                     message_id=message_id,
                     request_id=request_id,
+                    team_discussion=team_discussion,
+                    on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
                 )
             except Exception as exc:
                 try:
@@ -970,12 +972,26 @@ def make_handler(backend, html_renderer):
                             backend.sv.send(room, text, body.get("reply"))
                     elif p == "/api/consult":
                         mode = body.get("mode", "inspect")
-                        if mode == "team":
-                            backend.sv.send(room, "@equipo Revisemos juntos el estado actual y propongamos mejoras concretas.")
-                        elif mode == "search":
-                            backend.sv.send(room, "Busca mejoras")
+                        prompt_text = (
+                            "@equipo Revisemos juntos el estado actual y propongamos mejoras concretas."
+                            if mode == "team"
+                            else "Busca mejoras concretas en este proyecto y contrastadlas entre vosotros."
+                            if mode == "search"
+                            else "Revisa el código actual y comentad los puntos clave."
+                        )
+                        if room.engine() == "paperclip":
+                            msg_id = room.human(prompt_text)
+                            backend._drive_paperclip_chat_async(
+                                room,
+                                text=prompt_text,
+                                author="MASTER",
+                                origin_channel="master",
+                                message_id=msg_id,
+                                request_id=None,
+                                team_discussion=True,
+                            )
                         else:
-                            backend.sv.send(room, "Revisa el código")
+                            backend.sv.send(room, prompt_text)
                     elif p == "/api/retry":
                         backend.sv.retry(room, int(body["message_id"]))
                     elif p == "/api/stop":

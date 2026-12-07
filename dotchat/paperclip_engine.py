@@ -803,6 +803,7 @@ def submit_request(room, *, title, criteria, path, request_id=None, message_id=N
             "issue_id": issue_id,
             "request_key": req_key,
             "request_id": request_id or req_key,
+            "origin_message_id": message_id,
             "source_channel": source_channel,
             "title": safe(title, max_len=400),
             "criteria": [safe(c, max_len=600) for c in criteria],
@@ -997,10 +998,17 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
     if isinstance(payload.get("room_decision"), str) and payload["room_decision"].strip():
         memory.remember_room(room.store, room.id, payload["room_decision"], author=task["implementer"]["name"], ref=new_sha[:10])
 
-    emit_evidence_message(
+    imp_mid, imp_av, imp_col, imp_role = _member_visuals(
+        room, task["implementer"]["name"], task["implementer"]["profile_id"]
+    )
+    reviewer_name = task["reviewer"]["name"]
+    handoff_text = delivery["summary"]
+    if f"@{reviewer_name}".casefold() not in handoff_text.casefold():
+        handoff_text = f"@{reviewer_name}, he preparado el cambio en `{applied['path']}` (`{new_sha[:10]}`): {handoff_text}"
+    msg_ev_id = emit_evidence_message(
         room,
         task["implementer"]["name"],
-        f"{delivery['summary']}\nRama `{task['branch_ref'][11:]}` · `{new_sha[:10]}` · {test_info.get('summary', '')}",
+        handoff_text,
         kind="fix",
         evidence={
             "issue_id": task["issue_id"],
@@ -1008,13 +1016,30 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
             "sha": new_sha,
             "diff_event": diff_event,
             "test_ref": test_info.get("summary", ""),
+            "role": imp_role,
         },
-        key=diff_event,
+        key=f"pc-msg-{run_id}",
+        reply=task.get("last_review_event_id") or task.get("origin_message_id"),
+        member=imp_mid or task["implementer"]["agent_id"],
+        avatar=imp_av,
+        color=imp_col,
+        profile=imp_role,
+        provider="hermes",
+        model=model,
         revision=new_sha,
+    )
+    task["last_delivery_event_id"] = msg_ev_id
+    room.event(
+        "Git",
+        f"{task['branch_ref'][11:]} · {new_sha}\n{test_info.get('summary', '')}\n{applied['diff']}",
+        key=diff_event,
         diff_card=True,
+        technical=True,
+        engine="paperclip",
+        revision=new_sha,
         branch=task["branch_ref"][11:],
         path=applied["path"],
-        profile=task["implementer"]["profile_id"],
+        max_len=140000,
     )
     return {"accepted": True, "delivery": delivery, "task": task}
 
@@ -1114,10 +1139,17 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
             },
             idempotency_key=f"cmt:{run_id}",
         )
-        emit_evidence_message(
+        rev_mid, rev_av, rev_col, rev_role = _member_visuals(
+            room, task["reviewer"]["name"], task["reviewer"]["profile_id"]
+        )
+        imp_name = task["implementer"]["name"]
+        appr_text = checked["text"]
+        if f"@{imp_name}".casefold() not in appr_text.casefold():
+            appr_text = f"@{imp_name}, apruebo `{checked['sha'][:10]}`: {appr_text} ({test_summary})"
+        rev_ev_id = emit_evidence_message(
             room,
             task["reviewer"]["name"],
-            f"Aprobado `{checked['sha'][:10]}`: {checked['text']} ({test_summary})",
+            appr_text,
             kind="approval",
             evidence={
                 "issue_id": task["issue_id"],
@@ -1125,11 +1157,21 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
                 "sha": checked["sha"],
                 "reviewer": task["reviewer"]["name"],
                 "test_results": test_summary,
+                "role": rev_role,
             },
             key=f"pc-appr-{run_id}",
+            reply=task.get("last_delivery_event_id"),
+            member=rev_mid or task["reviewer"]["agent_id"],
+            avatar=rev_av,
+            color=rev_col,
+            profile=rev_role,
+            provider="hermes",
+            model=model,
             revision=checked["sha"],
             verified_decision=True,
         )
+        task["last_review_event_id"] = rev_ev_id
+        room.save()
         return {"accepted": True, "decision": "approve", "approval": approval, "task": task}
 
     # Rejection: preserve same reviewer & frozen criteria; stop cleanly on 2nd rejection
@@ -1152,20 +1194,36 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
         evidence={"kind": "objection", "sha": checked["sha"], "criterion": rejection["criterion"]},
         idempotency_key=f"cmt:{run_id}",
     )
-    emit_evidence_message(
+    rev_mid, rev_av, rev_col, rev_role = _member_visuals(
+        room, task["reviewer"]["name"], task["reviewer"]["profile_id"]
+    )
+    imp_name = task["implementer"]["name"]
+    obj_text = checked["text"]
+    if f"@{imp_name}".casefold() not in obj_text.casefold():
+        obj_text = f"@{imp_name}, objeción en `{checked['sha'][:10]}` ({rejection['criterion']}): {obj_text}"
+    rev_ev_id = emit_evidence_message(
         room,
         task["reviewer"]["name"],
-        f"Objeción en `{checked['sha'][:10]}` ({rejection['criterion']}): {checked['text']}",
+        obj_text,
         kind="objection",
         evidence={
             "issue_id": task["issue_id"],
             "sha": checked["sha"],
             "criterion": rejection["criterion"],
             "cycle": rejection["cycle"],
+            "role": rev_role,
         },
         key=f"pc-obj-{run_id}",
+        reply=task.get("last_delivery_event_id"),
+        member=rev_mid or task["reviewer"]["agent_id"],
+        avatar=rev_av,
+        color=rev_col,
+        profile=rev_role,
+        provider="hermes",
+        model=model,
         revision=checked["sha"],
     )
+    task["last_review_event_id"] = rev_ev_id
 
     if len(task["rejections"]) >= 2:
         task["state"] = "review_stop"
@@ -1638,8 +1696,9 @@ def _member_visuals(room, agent_name, profile_id):
 
 
 def handle_chat_message(room, *, text, author="MASTER", origin_channel="master", message_id=None,
-                        request_id=None, max_hops=1, paperclip_client=None, hermes_client=None):
-    """Handle any non-file conversation turn through Hermes Gateway with strictly isolated room & agent memory."""
+                        request_id=None, max_hops=1, team_discussion=False, on_progress=None,
+                        paperclip_client=None, hermes_client=None):
+    """Handle any non-file conversation turn through Hermes Gateway with visible agent-to-agent dialogue."""
     pc = _pc(room)
     chat_ledger = pc.setdefault("chat_ledger", {})
     if request_id:
@@ -1650,12 +1709,32 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
         dedup_key = None
 
     _, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+    all_profiles = list((pc.get("agent_map") or {}).values())
+    if not all_profiles:
+        all_profiles = _resolve_chat_targets(room, "@equipo")
+
+    low_txt = (text or "").casefold()
+    is_team_ask = bool(
+        team_discussion
+        or "@equipo" in low_txt
+        or any(k in low_txt for k in ("busca mejoras", "mejorar", "revisad", "revisa el", "qué mejorar", "que mejorar", "debat"))
+    )
     targets = _resolve_chat_targets(room, text)
+    if is_team_ask and len(targets) > 1:
+        targets = [targets[0]]
+
     recent = [
         {"id": e["id"], "author": e["author"], "text": e["text"][:500], "reply": e.get("reply")}
         for e in room.events(14)
         if not e.get("technical")
     ]
+    # Ground agents with tracked files list of this repo so discussion is concrete
+    repo_files = []
+    try:
+        raw_ls = git(room.root, "ls-files")
+        repo_files = [f for f in raw_ls.splitlines() if f.strip()][:40]
+    except Exception:
+        pass
 
     replies = []
     visited = set()
@@ -1668,6 +1747,13 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             continue
         visited.add(akey)
 
+        peers = [p["name"] for p in all_profiles if p["name"].casefold() != akey]
+        peer_hint = (
+            f" Tus compañeros en esta sala son: {', '.join('@' + n for n in peers)}. "
+            + (f"Si propones algo o detectas una duda, dirígete directamente a @{peers[0]} para contrastarlo." if hop == 0 and peers else "")
+            if peers else ""
+        )
+
         run_id = f"chat-{room.id[:8]}-{uid()[:8]}"
         pc["chat_run"] = {
             "run_id": run_id,
@@ -1678,6 +1764,11 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             "started_at": int(time.time()),
         }
         room.save()
+        if callable(on_progress):
+            try:
+                on_progress()
+            except Exception:
+                pass
 
         try:
             policy = profile_policy(agent["profile_id"], "verify")  # Chat turns are strictly read-only
@@ -1688,9 +1779,10 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     "role": "system",
                     "content": (
                         f"Eres {agent['name']} (rol: {agent.get('role') or agent['profile_id']}) en la sala «{room.d['name']}». "
-                        f"Respondes a {prompt_author} (canal: {origin_channel}). "
-                        "Responde en español, claro y breve. Si quieres guardar una nota privada para ti en esta sala "
-                        "o una decisión compartida de sala, o pedir ayuda a un especialista puntual, puedes devolver JSON con "
+                        f"Respondes a {prompt_author} (canal: {origin_channel}).{peer_hint} "
+                        "Responde en español, claro, concreto y conversacional (2-4 frases). "
+                        "Si quieres guardar una nota privada para ti en esta sala o una decisión compartida de sala, "
+                        "o pedir ayuda a un especialista puntual, puedes devolver JSON con "
                         '{"text":"...", "memory_note":"opcional", "room_decision":"opcional", '
                         '"ask_specialist":{"skill":"...","reason":"...","question":"...","delivery":"..."}}; '
                         "si no, responde en texto normal."
@@ -1703,6 +1795,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                         "origin_channel": origin_channel,
                         "author": prompt_author,
                         "message": prompt_text,
+                        "repo_files": repo_files,
                         "recent_thread": recent,
                         "room_memory": mem["room_memory"],
                         "private_agent_memory": mem["private_agent_memory"],
@@ -1764,6 +1857,11 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             )
             replies.append({"event_id": ev_id, "agent": agent["name"], "run_id": run_id, "text": reply_text})
             recent.append({"id": ev_id, "author": agent["name"], "text": reply_text[:500], "reply": reply_to_id})
+            if callable(on_progress):
+                try:
+                    on_progress()
+                except Exception:
+                    pass
 
             # If agent recommended a specialist in chat, invoke read-only specialist citing this message
             if ask_spec and ask_spec.get("skill") and ask_spec.get("question"):
@@ -1781,16 +1879,19 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     hermes_client=hclient,
                 )
 
-            # Bounded agent-to-agent follow-up when this agent @mentions another room agent
+            # Bounded agent-to-agent follow-up: explicit @mention OR automatic peer review in team discussions!
             if hop < max_hops:
+                next_peer = None
                 peer_mentions = re.findall(r"(?<![\w@])@([\w-]+)", reply_text)
-                if peer_mentions:
-                    all_profiles = list((pc.get("agent_map") or {}).values()) or _resolve_chat_targets(room, "@equipo")
-                    for pname in peer_mentions:
-                        peer = next((p for p in all_profiles if p["name"].casefold() == pname.casefold()), None)
-                        if peer and peer["name"].casefold() not in visited:
-                            queue.append((peer, ev_id, reply_text, agent["name"], hop + 1))
-                            break
+                for pname in peer_mentions:
+                    peer = next((p for p in all_profiles if p["name"].casefold() == pname.casefold()), None)
+                    if peer and peer["name"].casefold() not in visited:
+                        next_peer = peer
+                        break
+                if next_peer is None and is_team_ask:
+                    next_peer = next((p for p in all_profiles if p["name"].casefold() not in visited), None)
+                if next_peer is not None:
+                    queue.append((next_peer, ev_id, reply_text, agent["name"], hop + 1))
         finally:
             pc["chat_run"] = None
             room.save()
@@ -1950,7 +2051,7 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
             )
             emit_evidence_message(
                 room,
-                "Dekaz",
+                "Sistema",
                 f"Se reabre la revisión porque el contenido integrado en `{target}` no coincide o fallaron las pruebas: {verification['reason']}",
                 kind="integration_reopen",
                 evidence={
@@ -1961,7 +2062,7 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
                     "mode": verification.get("mode", "diverged"),
                 },
                 key=f"pc-reopen-{sha}",
-                coordination=True,
+                technical=True,
             )
             return {"integrated": False, "reopened": True, "verification": verification, "task": task}
 
@@ -1981,7 +2082,7 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
 
         emit_evidence_message(
             room,
-            "Dekaz",
+            "Sistema",
             f"Integración verificada en `{target}` · `{verified_sha[:10]}` (modo `{verification['mode']}`).",
             kind="integration",
             evidence={
@@ -1993,7 +2094,7 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
             },
             key=f"pc-int-{verified_sha}",
             revision=verified_sha,
-            coordination=True,
+            technical=True,
         )
         return {"integrated": True, "verification": verification, "closed_task": task}
 
