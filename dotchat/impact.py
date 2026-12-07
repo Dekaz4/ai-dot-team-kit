@@ -15,6 +15,28 @@ _SENSITIVE = re.compile(
 )
 _DIRECTIVE = re.compile(r"(?im)^[+-].*#\s*(?:.*?coding[:=]|noqa|nosec|pragma:|type:|pylint:|ruff:|!)")
 _TEST_ARGS = ast.dump(ast.parse("def test(self): pass").body[0].args)
+_DOCUMENT_POLICIES = {"agents", "dekaz", "skill", "claude", "gemini", "instructions", "policy",
+                      "policies", "security", "license", "contributing", "code_of_conduct", "chat"}
+
+
+def _requested_document(task, work, changed):
+    """Only a small, reviewed prose delta can close an explicit request automatically."""
+    path = work["path"]
+    parts = path.casefold().split("/")
+    stem, _, suffix = parts[-1].rpartition(".")
+    if suffix not in {"md", "rst", "txt"} or stem in _DOCUMENT_POLICIES or any(
+            part in _DOCUMENT_POLICIES for part in parts[:-1]):
+        return True, "El encargo afecta a código, configuración o instrucciones; requiere una decisión de integración."
+    approval = task.get("approval") or {}
+    reviewer = work.get("bindings", {}).get((task.get("plan") or {}).get("verify"))
+    if (not reviewer or approval.get("sha") != task["head"] or approval.get("decision") != "approve"
+            or approval.get("actor") != "member-" + reviewer):
+        return True, "Falta la revisión independiente de esta versión del documento."
+    if any(re.search(r"```|~~~|javascript:|data:|<\s*/?\s*(?:script|iframe|object|embed|form|input|button|link|meta|svg|math)\b"
+                     r"|\bon\w+\s*=|^.[ \t]*\.\.\s+\w+::", line, re.I)
+           for line in changed):
+        return True, "El documento cambia marcado activo o instrucciones de ejemplo; revisa esas líneas."
+    return False, "El encargo solo modifica texto documental de alcance reducido y tiene revisión independiente."
 
 
 def _readonly_git_call(process, call):
@@ -184,6 +206,10 @@ def assess(room, task, work) -> tuple[bool, str]:
         if _DIRECTIVE.search(patch):
             return True, "El cambio afecta a directivas de ejecución o comprobación."
         rule = report["rule"]
+        if rule == "requested-change":
+            if not entries.startswith(":100644 100644 "):
+                return True, "El documento tiene permisos de ejecución; revisa el efecto del cambio."
+            return _requested_document(task, work, changed)
         if rule not in {"timeout", "docstring", "mutable-default"} or not path.endswith((".py", ".pyw")):
             return True, "El efecto del cambio no se puede aislar con las comprobaciones disponibles."
         original, candidate = (source(room.root, sha, path) for sha in (base, head))

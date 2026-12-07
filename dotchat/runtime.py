@@ -13,6 +13,7 @@ from .gitops import source, git, apply_edits, MAX_SOURCE_BYTES
 from .router import consultation_output_cap, select_route
 from . import automation
 from . import consult
+from . import tasks
 
 TEAM_MENTIONS = {"equipo", "todos", "team", "all"}
 
@@ -694,7 +695,7 @@ class Supervisor:
         if status_message is not None:
             return status_message
         consultation = consult.conversation_request(room, text, reply)
-        if consultation:
+        if consultation or tasks.requested(text):
             # A second search must not count as a clarification of a job in progress.
             check(not any(room.d.get(k) for k in ("work", "job", "queue", "pending", "blocked")),
                   "El equipo ya tiene una intervención pendiente. Se conserva el turno actual.")
@@ -726,13 +727,27 @@ class Supervisor:
         check(pending, "El mensaje ya recibió una respuesta")
         self.route(room, message, original["text"], original.get("reply"), retry_mid=pending[1])
 
-    def route(self, room, message, text, reply, retry_mid=None, *, consultation=None):
+    def route(self, room, message, text, reply, retry_mid=None, *, consultation=None, task_request=None):
         d = room.d
         if d["blocked"]:
             if (d.get("work") or {}).get("review_stop"):
                 return delivery_error(room, "Mensaje guardado. La mejora alcanzó el límite de dos rechazos. "
                                       "Puedes archivarla con «Cancelar mejora».")
             return delivery_error(room, "Mensaje guardado. El grupo está detenido. Pulsa «Reanudar» para volver a enviar.")
+        directed = task_request or (task_request is None and not consultation and tasks.requested(text))
+        if directed:
+            try:
+                check(room.store.get_prefs()["auto_work"], "La coordinación automática está desactivada.")
+                names = {room.store.members[k]["name"].casefold() for k in d["members"]}
+                mentions = re.findall(r"(?<![\w@])@([\w-]+)", text)
+                check(all(n.casefold() in names | TEAM_MENTIONS | {"dekaz"} for n in mentions),
+                      "Mención desconocida. Elige un participante de esta sala.")
+                tasks.prepare(room, message, text)
+                automation.start(room)
+            except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                detail = str(exc) if isinstance(exc, ValueError) else "Comprueba el estado de Git y el archivo indicado."
+                delivery_error(room, "Encargo bloqueado. " + detail, failed_for=message, blocked_task=True)
+            return
         if consultation is None:
             consultation = consult.conversation_request(room, text, reply, before=message)
         if not d["members"] and not consultation:

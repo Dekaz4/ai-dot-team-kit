@@ -177,6 +177,8 @@ def validate_change(path, base_text, candidate_text, report):
     _require(report["path"] == path, "El archivo no corresponde al hallazgo de la inspección.")
     rule = report.get("rule")
     _require(rule, "El informe es antiguo. Recupera el hallazgo de la versión original.")
+    if rule == "requested-change":
+        return result + ". Cambio limitado al archivo solicitado. El cumplimiento requiere revisión independiente."
     if rule == "sample":
         return result
     matching = [f for f in signals(report["language"], base_text, report["is_test"])

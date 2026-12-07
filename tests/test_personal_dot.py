@@ -68,6 +68,20 @@ class PersonalDot(unittest.TestCase):
         self.assertFalse(self.channel.folder.exists())
         self.assertNotIn(self.room.id, self.backend.dot_channels)
 
+    def test_progress_snapshot_filters_sensitive_failure_details(self):
+        message = self.room.human("Actualiza el README")
+        self.room.event("Sistema", "password=private-example", notice=True,
+                        blocked_task=True, failed_for=message)
+        self.poll()
+        exported = self.file.read_text("utf8")
+        self.assertNotIn("private-example", exported)
+        self.assertEqual(self.state()["flujo"]["bloqueo"], "[contenido omitido]")
+        self.db.set_prefs(auto_work=True, delegated=True)
+        self.backend.sv.send(self.room, "Actualiza #api.py para token=private-example")
+        self.poll()
+        self.assertNotIn("private-example", self.file.read_text("utf8"))
+        self.assertEqual(self.state()["tarea"]["title"], "[contenido omitido]")
+
     def test_debate_reaches_real_room_members_without_attaching_files(self):
         self.send("debate", "@equipo comentad #api.py y proponed pruebas")
         job = self.room.d["job"]

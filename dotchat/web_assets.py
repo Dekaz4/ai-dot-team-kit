@@ -1760,6 +1760,14 @@ function workPanel(r, inline) {
     if (draft.line) extra = `<div class="work-note">Línea ${esc(draft.line)}${draft.symbol ? " · " + esc(draft.symbol) : ""}</div>`;
     if (a.can_start) actions.push(button("auto", "Empezar mejora", true));
     actions.push(button("draft", "Ajustar propuesta", !a.can_start), button("file", "Ver archivo"));
+  } else if (a.flow?.estado === "integrada") {
+    title = "Tarea integrada y comprobada";
+    detail = a.flow.siguiente_accion;
+    tone = "approved";
+  } else if (a.flow?.estado === "bloqueada") {
+    title = "Encargo bloqueado";
+    detail = a.flow.bloqueo;
+    tone = "error";
   } else {
     if (inline) return "";
     title = S.prefs.auto_work === false ? "Conversación manual" : "Pide una mejora en el chat";
@@ -1768,6 +1776,11 @@ function workPanel(r, inline) {
       "Escribe «Mejorad este proyecto». El equipo preparará el cambio y tú decidirás si se integra.";
     if (!live) actions.push(button("inspect", "Buscar mejoras", true), button("manual", "Definir manualmente"));
   }
+  const flow = a.flow || {};
+  if (flow.responsable) extra += `<div class="work-note">Responsable: ${esc(flow.responsable)}</div>`;
+  if (flow.siguiente_accion && flow.siguiente_accion !== detail)
+    extra += `<div class="work-note">Siguiente paso: ${esc(flow.siguiente_accion)}</div>`;
+  if (flow.cambio && !t) extra += `<div class="work-note"><code>${esc(flow.cambio.slice(0, 10))}</code></div>`;
   return `<section class="work-status ${inline ? 'rich-card work-inline' : ''}" data-tone="${tone}">
     <div class="rich-card-title">${esc(title)}</div>
     ${path ? `<div class="work-note"><code>${esc(path)}</code></div>` : ""}

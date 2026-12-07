@@ -1,7 +1,9 @@
 """Persistent personal Dot control, without windows, the network or a real provider."""
 import json
+import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -124,3 +126,138 @@ class DotLink(unittest.TestCase):
             dot_link.run("revisar", "api.py", self.rid)
         self.restart()
         self.assertFalse(self.backend.dot_channels)
+
+    def prepare_readme(self):
+        (self.repo / "README.md").write_bytes(b"# Proyectos\n\nProyecto de ejemplo.\n")
+        api = self.repo / "api.py"
+        api.write_bytes(api.read_bytes().replace(b"\r\n", b"\n"))
+        git(self.repo, "config", "core.autocrlf", "false")
+        git(self.repo, "add", "--renormalize", ".")
+        git(self.repo, "commit", "-qm", "readme fixture")
+        self.backend.db.set_prefs(auto_work=True, delegated=True)
+        self.poll()
+
+    def reply_work(self, text):
+        job = self.room.d["job"]
+        run = job["run"]
+        spool(self.room, run, "response").write_text(json.dumps(
+            dict(run=run, request="stub-" + run, text=json.dumps(text))), encoding="utf8")
+        self.backend.sv.tick(self.room)
+
+    def test_explicit_channel_task_continues_through_review_and_checked_close(self):
+        self.prepare_readme()
+        dot_link.run("encargar", "#README.md Sustituye el ejemplo por Dot Chat y Estandarte.")
+        self.poll()
+        self.assertTrue(self.room.d["work"]["auto"])
+        self.assertEqual(self.room.d["work"]["origin"], self.room.last_human())
+        for _ in range(4):
+            self.backend.sv.tick(self.room)
+            if self.room.d["job"]:
+                break
+        job = self.room.d["job"]
+        self.assertEqual(job["phase"], "execute")
+        self.assertIn("Dot Chat", json.loads(job["prompt"])["objective"])
+        self.assertFalse(job.get("single_reply"))
+        self.reply_work(dict(text="Propongo actualizar los proyectos.",
+                             content="# Proyectos\n\nDot Chat y Estandarte.\n"))
+        for _ in range(4):
+            self.backend.sv.tick(self.room)
+            if (self.room.d["job"] or {}).get("phase") == "verify":
+                break
+        review = self.room.d["job"]
+        self.assertNotEqual(review["mid"], job["mid"])
+        self.reply_work(dict(text="Cumple los criterios.", decision="approve", sha=review["sha"]))
+        for _ in range(4):
+            self.backend.sv.tick(self.room)
+            if not self.room.d["work"]:
+                break
+        self.poll()
+        self.assertIsNone(self.room.d["work"])
+        flow = dot_link.run("estado")["flujo"]
+        self.assertEqual(flow["estado"], "integrada")
+        self.assertEqual(flow["cambio"], review["sha"])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), review["sha"])
+        self.assertEqual(self.room.d["count"], 2)
+
+    def test_headless_task_preserves_terminal_status_without_opening_a_window(self):
+        from unittest.mock import Mock
+        self.prepare_readme()
+        for mid in self.room.d["members"]:
+            self.backend.db.update_member(mid, provider="ollama")
+        self.backend.shutdown()
+        calls = []
+
+        def respond(job, output, *args):
+            calls.append(job["phase"])
+            # A concurrent command is rejected without replacing the current job.
+            with self.assertRaises(ValueError):
+                dot_link.run("encargar", "#README.md Cambia otra cosa.")
+            body = (dict(text="Propongo actualizar proyectos.", content="# Proyectos\n\nDot Chat y Estandarte.\n")
+                    if job["phase"] == "execute" else
+                    dict(text="Cumple los criterios.", decision="approve", sha=job["sha"]))
+            output.write_text(json.dumps(dict(text=json.dumps(body), tokens=8)), encoding="utf8")
+            return Mock(pid=1234, poll=lambda: 0)
+
+        with patch("dotchat.runtime.launch", side_effect=respond), patch("dotchat.webapp.serve_desktop") as desktop:
+            result = dot_link.run("encargar", "#README.md Sustituye el ejemplo por Dot Chat y Estandarte.")
+            desktop.assert_not_called()
+        self.assertEqual(calls, ["execute", "verify"])
+        self.assertEqual(result["flujo"]["estado"], "integrada", result)
+        status = dot_link.run("estado")
+        self.assertFalse(status["conectado"])
+        self.assertEqual(status["flujo"], result["flujo"])
+        # A later edit invalidates the saved result, even if it happens in the same second.
+        self.restart()
+        self.room.human("Nueva petición")
+        self.backend.shutdown()
+        self.assertNotIn("flujo", dot_link.run("estado"))
+
+    def test_stale_heartbeat_never_bypasses_the_live_session_lock(self):
+        self.prepare_readme()
+        dot_link.run("preguntar", "@Vega Comprueba los riesgos.")
+        self.poll()
+        run = self.room.d["job"]["run"]
+        old = time.time() - 120
+        os.utime(self.path / "estado.json", (old, old))
+        with self.assertRaisesRegex(ValueError, "sesi"):
+            dot_link.run("encargar", "#README.md Cambia el ejemplo.")
+        self.assertEqual(self.room.d["job"]["run"], run)
+        self.assertEqual(self.room.d["job"]["state"], "calling")
+        self.assertFalse(self.room.d["blocked"])
+
+    def test_revocation_stops_headless_work_before_the_next_provider_call(self):
+        from unittest.mock import Mock
+        self.prepare_readme()
+        for mid in self.room.d["members"]:
+            self.backend.db.update_member(mid, provider="ollama")
+        self.backend.shutdown()
+        base = git(self.repo, "rev-parse", "HEAD")
+
+        def revoke(job, output, *args):
+            self.assertEqual(job["phase"], "execute")
+            dot_link.revoke(self.rid)
+            return Mock(pid=1234, poll=lambda: 0)
+
+        with patch("dotchat.runtime.launch", side_effect=revoke) as launch:
+            with self.assertRaises(ValueError):
+                dot_link.run("encargar", "#README.md Sustituye el ejemplo por Dot Chat y Estandarte.")
+            launch.assert_called_once()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), base)
+        self.restart()
+        self.assertTrue(self.room.d["blocked"])
+        self.assertFalse(self.room.d["work"]["auto"])
+        self.assertNotEqual(self.room.d["job"]["state"], "calling")
+
+    def test_chat_orders_validate_mentions_and_do_not_interrupt_active_work(self):
+        self.prepare_readme()
+        self.backend.sv.send(self.room, "@Desconocido actualiza #README.md para describir Dot Chat")
+        self.assertIsNone(self.room.d["work"])
+        self.assertEqual(self.room.d["count"], 0)
+        self.backend.sv.send(self.room, "Actualiza #README.md para describir Dot Chat y Estandarte")
+        self.assertTrue(self.room.d["work"]["auto"])
+        message = self.room.last_human()
+        with self.assertRaises(ValueError):
+            self.backend.sv.send(self.room, "Actualiza #README.md para otra cosa")
+        self.assertEqual(self.room.last_human(), message)
+        self.assertTrue(self.room.d["work"]["auto"])

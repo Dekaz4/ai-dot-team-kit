@@ -12,6 +12,7 @@ from . import dot_link
 from .automation import delegated
 from .gitops import git
 from .store import check, safe
+from . import tasks
 
 
 def _excerpt(text):
@@ -29,9 +30,10 @@ def _excerpt(text):
 class Channel:
     """The desktop owner explicitly enables one mailbox. No server token leaves the app."""
 
-    def __init__(self, room, link=None, *, standalone=False):
+    def __init__(self, room, link=None, *, standalone=False, accept_commands=True):
         self.room = room
         self.link = link
+        self.accept_commands = accept_commands
         self.temporary = standalone or not link
         self.folder = (Path(tempfile.mkdtemp(prefix="dotchat-")).resolve() if self.temporary
                        else dot_link.folder(room.id))
@@ -61,7 +63,9 @@ class Channel:
             '"texto":"@equipo contrastad riesgos, prioridades y pruebas"}. '
             "Usa mensaje para dejar una conclusión, debate con @equipo o @Nombre para pedir respuestas, "
             "revisar para inspeccionar sin aplicar cambios y buscar para delegar una mejora. "
-            "Las dos últimas acciones usan texto vacío. Antes de cada intervención vuelve a leer el estado, "
+            "Cuando el usuario pida un cambio concreto, usa encargar con #archivo y el objetivo autorizado; "
+            "el equipo ejecutará, revisará y cerrará la tarea. Consulta estado hasta ver el cierre o un bloqueo. "
+            "revisar y buscar usan texto vacío. Antes de cada intervención vuelve a leer el estado, "
             "espera el resultado anterior y evita repetir peticiones. Si estás sin acceso o falta el canal, avísame."
         )
         return dict(enabled=True, prompt=prompt, detail=self.detail, persistent=False, can_persist=True)
@@ -80,7 +84,7 @@ class Channel:
         actions = []
         paused = bool(status["paused"] or d["blocked"])
         busy = bool(status["running"] or task or d["job"] or d["queue"] or d["work"] or d["pending"])
-        if not paused:
+        if not paused and self.accept_commands:
             actions.append("mensaje")
             draft = d.get("draft")
             own_proposal = draft and room.db.execute(
@@ -91,7 +95,7 @@ class Channel:
                 if self.link:
                     actions.append("preguntar")
                 if delegated(room):
-                    actions.append("buscar")
+                    actions.extend(["buscar", "encargar"])
         events = room.events(32)
         messages = [dict(id=e["id"], autor=e["author"], texto=_excerpt(e["text"]))
                     for e in events if e.get("member") or e.get("human") or e.get("coordination")
@@ -101,10 +105,14 @@ class Channel:
         options = [{k: item[k] for k in ("area", "goal", "priority", "occurrences", "actionable") if k in item}
                    for item in inspection.get("options", [])[:4]]
         team = [{k: room.store.members[m][k] for k in ("name", "profile")} for m in d["members"]]
+        flow = {k: _excerpt(v) if isinstance(v, str) and v else v
+                for k, v in tasks.status(room, status).items()}
         return dict(proyecto=d["name"], rama=status["target"], estado=status["state_commit"],
                     revision=head, opciones=options,
-                    tarea={k: task[k] for k in ("id", "phase", "title", "head") if k in task},
-                    ocupado=busy, pausa=paused, equipo=team, acciones=actions, mensajes=messages[-12:])
+                    tarea={k: _excerpt(task[k]) if k == "title" else task[k]
+                           for k in ("id", "phase", "title", "head") if k in task},
+                    ocupado=busy, pausa=paused, equipo=team, acciones=actions, mensajes=messages[-12:],
+                    flujo=flow)
 
     def _write(self, snapshot):
         check(self.folder.resolve(strict=True) == self.folder, "Cambió la carpeta del canal.")
@@ -151,9 +159,10 @@ class Channel:
         self.turn = None
         message = room.event("Mi Dot", text, coordination=True, personal_dot=True,
                              single_reply=action == "preguntar",
-                             dot_request=action in ("revisar", "buscar"))
+                             dot_request=action in ("revisar", "buscar", "encargar"))
         if action != "mensaje":
-            sv.route(room, message, text, None, consultation=action in ("revisar", "buscar"))
+            sv.route(room, message, text, None, consultation=action in ("revisar", "buscar"),
+                     task_request=action == "encargar")
         self.detail = f"Última indicación recibida · {action} · mensaje {message}"
 
     def poll(self, sv):
