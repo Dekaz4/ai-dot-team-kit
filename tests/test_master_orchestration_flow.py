@@ -360,6 +360,79 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         finally:
             backend.shutdown()
 
+    def test_finish_release_drains_active_task_polishes_and_stops_cleanly(self):
+        html = web_assets.render_html("tok")
+        self.assertIn('id="btnFinishRelease"', html)
+        self.assertIn("Finalizar versión", html)
+
+        backend = webapp.ChatBackend(self.db, initial_repo=self.repo, auto_shutdown=False)
+        srv = webapp._DesktopHTTPServer(("127.0.0.1", 0), webapp.make_handler(backend, web_assets.render_html))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            def call_api(method, path, payload=None):
+                data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                req = urllib.request.Request(
+                    base_url + path,
+                    data=data,
+                    headers={"Content-Type": "application/json", "X-DotChat-Token": backend.token},
+                    method=method,
+                )
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            # 1. Idle repo -> finish-release starts final_polish round and closes cleanly when no more changes are needed
+            with patch.object(backend, "_drive_paperclip_chat_async") as drive:
+                r_idle = call_api("POST", "/api/paperclip/finish-release", {"room_id": self.room.id})
+            self.assertEqual(r_idle["result"]["action"], "run_final_polish")
+            chain = self.room.d["paperclip"]["auto_chain"]
+            self.assertTrue(chain["finishing"])
+            self.assertEqual(chain["release_stage"], "final_polish")
+            drive.assert_called_once()
+
+            self.hermes_srv.next_response = {"state": "completed", "text": "La versión ya es utilizable tal cual, no hacen falta más cambios."}
+            engine.handle_chat_message(self.room, text="@equipo Cierre de versión", author="MASTER IA", message_id=r_idle["result"]["event_id"], team_discussion=True)
+            self.assertFalse(chain["finishing"])
+            self.assertTrue(chain["paused"])
+            self.assertEqual(chain["release_stage"], "done")
+            self.assertTrue(any((e.get("evidence") or {}).get("kind") == "release_ready" for e in self.room.events(10)))
+
+            # 2. Paused active task -> finish-release resumes -> drains -> final_polish -> wrapup -> /api/stop cancels finishing
+            sub = engine.submit_request(self.room, title="Cambio pendiente", criteria=["Ok"], path="app.py")
+            engine.pause_task(self.room, reason="Pausa previa")
+            r_drain = call_api("POST", "/api/paperclip/finish-release", {"room_id": self.room.id})
+            self.assertEqual(r_drain["result"]["action"], "draining_active_task")
+            self.assertEqual(self.room.d["paperclip"]["active_task"]["state"], "ready")
+            self.assertTrue(chain["finishing"])
+            self.assertEqual(chain["release_stage"], "draining")
+
+            # After draining integrates, reserve_autonomous_followup advances to final_polish
+            self.room.d["paperclip"]["active_task"] = None
+            self.room.save()
+            f_polish = engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha_drain1"})
+            self.assertIsNotNone(f_polish)
+            self.assertEqual(chain["release_stage"], "final_polish")
+
+            # After final_polish integrates, next reserve_autonomous_followup wraps up the usable release and stops
+            self.assertIsNone(engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha_polish2"}))
+            self.assertFalse(chain["finishing"])
+            self.assertTrue(chain["paused"])
+            self.assertEqual(chain["release_stage"], "done")
+
+            # 3. Hard stop via /api/stop cancels an active finishing cycle immediately
+            chain["finishing"] = True
+            chain["active"] = True
+            chain["paused"] = False
+            self.room.save()
+            call_api("POST", "/api/stop", {"room_id": self.room.id, "action": "stop"})
+            self.assertFalse(chain["finishing"])
+            self.assertTrue(chain["paused"])
+        finally:
+            backend.shutdown()
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

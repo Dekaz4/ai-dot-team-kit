@@ -496,8 +496,9 @@ def reserve_autonomous_followup(room, closed_task=None):
                 or int(chain.get("consecutive_inconclusive") or 0) >= 2
                 or pc.get("pending_approvals")
                 or engine._active_repo_task(room)[1] or pc.get("chat_run") or pc.get("specialist_run")):
-            chain["active"] = False
-            room.save()
+            if not chain.get("finishing"):
+                chain["active"] = False
+                room.save()
             return None
 
         prefs = room.store.get_prefs()
@@ -514,6 +515,29 @@ def reserve_autonomous_followup(room, closed_task=None):
         path = str((closed_task or {}).get("path") or "el proyecto")
         if sha and chain.get("last_sha") == sha:
             return None
+
+        if chain.get("finishing"):
+            if sha:
+                chain["last_sha"] = sha
+            if chain.get("release_stage") == "final_polish":
+                complete_release_wrapup(room, closed_task=closed_task, revision=sha)
+                return None
+            chain["release_stage"] = "final_polish"
+            chain["active"] = True
+            chain["paused"] = False
+            room.save()
+            ev_id = engine.orchestrator_announce(
+                room,
+                f"Integrado `{path}`. Inicio la revisión y pulido final para dejar una versión utilizable antes de cerrar.",
+                evidence={"kind": "release_finishing", "stage": "final_polish", "file": path},
+                key=f"pc-release-polish-{sha or path}",
+            )
+            prompt = (
+                f"@equipo Cierre de versión utilizable tras integrar `{path}`. "
+                "Comprobad el producto completo de extremo a extremo. Si falta algún arreglo imprescindible para que sea utilizable y funcione sin fallos, "
+                "proponed y acordad ese último cambio acotado; si ya es utilizable tal cual, indicadlo sin abrir otro encargo."
+            )
+            return {"event_id": ev_id, "prompt": prompt, "cycle": int(chain.get("completed") or 0) + 1, "limit": -1}
 
         completed = int(chain.get("completed") or 0) + 1
         chain["completed"] = completed
@@ -567,3 +591,104 @@ def reserve_autonomous_followup(room, closed_task=None):
             "sobre un archivo versionado y acordad criterios de prueba."
         )
         return {"event_id": ev_id, "prompt": prompt, "cycle": next_idx, "limit": limit}
+
+
+def complete_release_wrapup(room, *, closed_task=None, revision=""):
+    """Mark an orderly release finish as completed, summarize usable deliverables, and pause continuous chaining."""
+    from . import paperclip_engine as engine
+    from .gitops import git
+
+    with engine._repo_lock(room.d["common"]):
+        pc = engine._pc(room)
+        chain = pc.setdefault("auto_chain", {})
+        chain["finishing"] = False
+        chain["active"] = False
+        chain["paused"] = True
+        chain["release_stage"] = "done"
+        chain["consecutive_inconclusive"] = 0
+        files = engine._repo_tracked_files(room)
+        sha = str((closed_task or {}).get("integrated_sha") or (closed_task or {}).get("head_sha") or revision or "")
+        if not sha:
+            try:
+                target = room.status()["target"]
+                sha = git(room.root, "rev-parse", "refs/heads/" + target)
+            except Exception:
+                sha = ""
+        gh_push = room.d.get("github_last_push") or {}
+        gh_note = ""
+        if gh_push.get("ok"):
+            merged = (gh_push.get("merge") or {}).get("merged")
+            gh_note = f" Publicado en GitHub ({gh_push.get('repo')})" + (" e integrado en la rama principal." if merged else ".")
+        elif gh_push.get("detail"):
+            gh_note = f" GitHub: {gh_push.get('detail')}"
+        files_label = ", ".join(f"`{f}`" for f in files[:6]) if files else "sin archivos adicionales"
+        room.save()
+        ev_id = engine.orchestrator_announce(
+            room,
+            f"**Versión utilizable cerrada** ({files_label}" + (f" · commit `{sha[:10]}`" if sha else "") + ")."
+            + gh_note
+            + " El ciclo continuo queda detenido; pulsa **Reanudar** o escribe una petición si quieres seguir iterando.",
+            evidence={"kind": "release_ready", "sha": sha, "files": files[:10]},
+        )
+        return {"released": True, "event_id": ev_id, "sha": sha, "files": files}
+
+
+def request_finish_release(room, *, paperclip_client=None, hermes_client=None):
+    """Drain any in-flight task, run a final usability review/polish pass, then wrap up cleanly."""
+    from . import paperclip_engine as engine
+
+    with engine._repo_lock(room.d["common"]):
+        pc = engine._pc(room)
+        chain = pc.setdefault("auto_chain", {})
+        room.d["blocked"] = False
+        chain["paused"] = False
+        chain["consecutive_inconclusive"] = 0
+        chain["finishing"] = True
+        chain["active"] = True
+
+        task = pc.get("active_task")
+        if task and task.get("state") not in ("closed", "cancelled", "idle"):
+            if task.get("state") in ("paused", "blocked", "retry_pending"):
+                engine.resume_task(room, paperclip_client=paperclip_client)
+            chain["release_stage"] = "draining"
+            room.save()
+            ev_id = engine.orchestrator_announce(
+                room,
+                f"Cierre ordenado activado: termino y reviso el encargo actual sobre `{task['path']}`, "
+                "haré una última comprobación de versión utilizable y me detendré al entregarlo.",
+                evidence={"kind": "release_finishing", "stage": "draining", "issue_id": task["issue_id"], "file": task["path"]},
+            )
+            return {"action": "draining_active_task", "event_id": ev_id}
+
+        phase = ideation_flow.room_phase(room)
+        board = pc.get("idea_board") or {}
+        if phase in ("idea_selected_unstarted", "prototype_retry_pending"):
+            chain["release_stage"] = "draining"
+            room.save()
+            res = ideation_flow.start_idea_prototype(
+                room,
+                board,
+                board["selected"],
+                message_id=None,
+                paperclip_client=paperclip_client,
+                hermes_client=hermes_client,
+            )
+            return {"action": "starting_prototype_for_release", "result": res}
+
+        files = engine._repo_tracked_files(room)
+        if not files:
+            return complete_release_wrapup(room)
+
+        chain["release_stage"] = "final_polish"
+        room.save()
+        ev_id = engine.orchestrator_announce(
+            room,
+            "Cierre ordenado activado: el equipo realiza la última revisión y ajuste para dejar una versión utilizable antes de parar.",
+            evidence={"kind": "release_finishing", "stage": "final_polish", "files": files[:8]},
+        )
+        prompt = (
+            "@equipo Cierre de versión utilizable. Revisad los archivos actuales del proyecto y comprobad que funcione completo y sin fallos. "
+            "Si falta algún ajuste imprescindible para entregar una versión utilizable, acordad ese último cambio concreto; "
+            "si ya está listo y utilizable, confirmadlo brevemente sin abrir otro encargo."
+        )
+        return {"action": "run_final_polish", "event_id": ev_id, "prompt": prompt}

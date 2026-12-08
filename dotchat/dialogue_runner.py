@@ -825,6 +825,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     evidence={"kind": "proposal_ready", "file": initial_readme},
                 )
             engine._notify(on_progress)
+        elif (pc.get("auto_chain") or {}).get("finishing"):
+            master_orchestrator.complete_release_wrapup(room, revision=revision)
         else:
             chain = pc.setdefault("auto_chain", {})
             misses = int(chain.get("consecutive_inconclusive") or 0) + 1

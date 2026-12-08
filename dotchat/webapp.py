@@ -1455,6 +1455,7 @@ def make_handler(backend, html_renderer):
                                 room.d["blocked"] = True
                                 chain["paused"] = True
                                 chain["active"] = False
+                                chain["finishing"] = False
                                 if task and task.get("state") in ("running", "ready", "retry_pending"):
                                     paperclip_engine.pause_task(room, reason="Pausado por MASTER")
                                 else:
@@ -1611,12 +1612,29 @@ def make_handler(backend, html_renderer):
                         chain = pc_d.setdefault("auto_chain", {})
                         chain["paused"] = True
                         chain["active"] = False
+                        chain["finishing"] = False
                         room.d["blocked"] = True
                         room.save()
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/resume":
                         res = paperclip_engine.resume_task(room)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/finish-release":
+                        check(room.engine() == "paperclip", "Usa una sala de Paperclip para cerrar la versión.")
+                        res = paperclip_engine.request_finish_release(room)
+                        if res.get("action") == "run_final_polish":
+                            backend._drive_paperclip_chat_async(
+                                room,
+                                text=res["prompt"],
+                                author="MASTER IA",
+                                origin_channel="master",
+                                message_id=res["event_id"],
+                                request_id=f"finish-release-{res['event_id']}",
+                                team_discussion=True,
+                                allow_auto_execute=True,
+                            )
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/cancel":

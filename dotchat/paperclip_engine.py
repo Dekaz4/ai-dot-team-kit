@@ -2573,6 +2573,8 @@ _idea_question = master_orchestrator.idea_question
 reply_as_master = master_orchestrator.reply_as_master
 orchestrate_from_chat = master_orchestrator.orchestrate_from_chat
 reserve_autonomous_followup = master_orchestrator.reserve_autonomous_followup
+complete_release_wrapup = master_orchestrator.complete_release_wrapup
+request_finish_release = master_orchestrator.request_finish_release
 
 room_phase = ideation_flow.room_phase
 _start_idea_prototype = ideation_flow.start_idea_prototype

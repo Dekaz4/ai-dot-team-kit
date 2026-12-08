@@ -308,6 +308,8 @@ button, input, select, textarea { font-family: inherit; }
 .hdr-btn.needs-decision { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .hdr-btn.danger { background: rgba(239, 68, 68, 0.18); color: #b91c1c; }
 [data-theme="dark"] .hdr-btn.danger { color: #fca5a5; }
+.hdr-btn.ok { background: rgba(34, 197, 94, 0.14); color: #15803d; border-color: rgba(34, 197, 94, 0.3); }
+[data-theme="dark"] .hdr-btn.ok { color: #4ade80; }
 
 /* Quick Agent Mention Bar below header */
 .agent-chips-bar {
@@ -943,6 +945,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
         <button class="hdr-btn" id="btnConsultCode" title="Comparar oportunidades de mejora"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg><span id="consultLabel">Buscar mejoras</span></button>
         <button class="hdr-btn icon-only" id="btnRetryTop" style="display:none" aria-label="Reintentar último mensaje" title="Reintentar último mensaje"><svg class="ui-icon" aria-hidden="true"><use href="#i-retry"/></svg></button>
         <button class="hdr-btn danger" id="btnStopResume" style="display:none">⏹ Detener</button>
+        <button class="hdr-btn ok" id="btnFinishRelease" style="display:none" title="Termina el trabajo pendiente, revisa y saca una versión utilizable sin abrir más rondas">✅ Finalizar versión</button>
         <button class="hdr-btn" id="btnToggleDrawer" aria-label="Detalles del proyecto" aria-controls="infoDrawer" title="Detalles del proyecto"><svg class="ui-icon" aria-hidden="true"><use href="#i-panel"/></svg><span id="detailsButtonLabel">Detalles</span></button>
       </div>
     </header>
@@ -1801,6 +1804,13 @@ function updateRoomHeader(r) {
   btnStop.style.display = pcStopVisible || (r.blocked && (a.can_resume !== false || a.confirm_stop)) ||
     (!r.blocked && !a.can_integrate && (r.live?.active || a.active || r.job_card?.state === "error")) ? "inline-flex" : "none";
   btnStop.textContent = (r.blocked || pcChain?.paused) ? "Reanudar" : "Pausar";
+  const btnFinish = document.getElementById("btnFinishRelease");
+  if (btnFinish) {
+    const showFinish = r.engine === "paperclip" && Boolean(r.paperclip?.active_execution || pcChain?.active || pcChain?.paused || pcChain?.finishing || r.live?.active || (r.files && r.files.length > 0));
+    btnFinish.style.display = showFinish ? "inline-flex" : "none";
+    btnFinish.disabled = S.workBusy || Boolean(pcChain?.finishing);
+    btnFinish.textContent = pcChain?.finishing ? "⏳ Finalizando…" : "✅ Finalizar versión";
+  }
   const retry = document.getElementById("btnRetryTop");
   retry.style.display = r.retry && !r.job_card && !a.active && !r.blocked && !a.can_retry && !r.pending ? "inline-flex" : "none";
   if (r.retry) retry.onclick = () => doRetry(r.retry.message_id);
@@ -2510,7 +2520,7 @@ async function workAction(kind, payload = {}) {
   if (!S.room || S.workBusy) return false;
   const id = S.room.id;
   S.workBusy = true;
-  document.querySelectorAll("[data-work],#decisionConfirm,#btnStopResume,#btnTeamAnalysis").forEach(el => el.disabled = true);
+  document.querySelectorAll("[data-work],#decisionConfirm,#btnStopResume,#btnFinishRelease,#btnTeamAnalysis").forEach(el => el.disabled = true);
   try {
     const endpoint = ["stop","resume"].includes(kind) ? "/api/stop" : `/api/work/${kind}`;
     const body = endpoint === "/api/stop" ? {room_id:id, ...payload} : {room_id:id, ...payload, expected_task:S.room.kit_status?.task?.id || null,
@@ -3147,7 +3157,21 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("btnTeamDebate").onclick = () => doConsult("team");
   document.getElementById("btnConsultCode").onclick = () => doConsult("search");
-  document.getElementById("btnStopResume").onclick = () => runWorkButton(S.room?.blocked ? "resume" : "stop");
+  document.getElementById("btnStopResume").onclick = () => runWorkButton((S.room?.blocked || S.room?.paperclip?.auto_chain?.paused) ? "resume" : "stop");
+  document.getElementById("btnFinishRelease").onclick = async () => {
+    if (!S.room || S.workBusy) return;
+    const btn = document.getElementById("btnFinishRelease");
+    btn.disabled = true;
+    try {
+      const data = await api("/api/paperclip/finish-release", { room_id: S.room.id });
+      if (data.room) S.room = data.room;
+      renderRoom(false);
+      toast("Cerrando versión utilizable…");
+    } catch (e) {
+      btn.disabled = false;
+      toast(e.message, true);
+    }
+  };
   document.getElementById("decisionConfirm").onclick = confirmDecision;
   document.getElementById("btnTeamAnalysis").onclick = () => runWorkButton("team");
   document.getElementById("teamTabs").onchange = e => {
