@@ -433,6 +433,79 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_integrate_transplants_after_same_tree_remote_merge_and_reconcile_recovers_reopened(self):
+        from dotchat.gitops import git
+
+        sub = engine.submit_request(self.room, title="Mejorar saludo lineal", criteria=["Ok"], path="app.py")
+        self.assertFalse(sub["duplicate"])
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "text": json.dumps({
+                "text": "Cambio listo.",
+                "path": "app.py",
+                "base_sha": self.base_sha,
+                "edits": [{"search": "return 'hola ' + name", "replace": "return 'hola ' + name + '!'"}],
+            }),
+        }
+        d1 = engine.run_next_turn(self.room)
+        sha = d1["delivery"]["sha"]
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "text": json.dumps({"decision": "approve", "sha": sha, "text": "Aprobado sobre rama separada."}),
+        }
+        engine.run_next_turn(self.room)
+
+        # Advance local main with a merge commit keeping the exact same tree as self.base_sha (simulating remote PR #1 merge sync)
+        base_tree = git(self.repo, "rev-parse", f"{self.base_sha}^{{tree}}")
+        merged_main = git(
+            self.repo,
+            "-c", "user.name=GitHub", "-c", "user.email=noreply@github.com",
+            "commit-tree", base_tree, "-p", self.base_sha, "-m", "Sync origin/main merge",
+        )
+        git(self.repo, "merge", "--ff-only", "--no-edit", merged_main)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), merged_main)
+
+        # Case A: reconcile() recovers a task previously stuck in state='reopened' and integrates linearly onto merged_main!
+        task = self.room.d["paperclip"]["active_task"]
+        task["state"] = "reopened"
+        task["phase"] = "verify"
+        task["approved_sha"] = ""
+        task["active_run"] = None
+        self.room.save()
+
+        self.db.set_github_push_grant(self.room.d["common"], repo="sol/demo", login="sol", merge=True)
+        self.room.d["github_deliveries"] = []
+        rec = engine.reconcile(self.room)
+        self.assertTrue(rec["acted"], rec)
+        self.assertTrue(rec["integration"]["integrated"], rec)
+        self.assertIsNone(self.room.d["paperclip"]["active_task"])
+        self.assertIn("return 'hola ' + name + '!'", (self.repo / "app.py").read_text(encoding="utf-8"))
+        queued = self.room.d.get("github_deliveries") or []
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["base"], merged_main)
+        self.assertEqual(queued[0]["sha"], rec["integration"]["closed_task"]["integrated_sha"])
+
+        # Case B: real content divergence clears auto_chain.finishing instead of leaving spinner stuck
+        sub2 = engine.submit_request(self.room, title="Segundo cambio", criteria=["Ok"], path="other.py")
+        head2 = git(self.repo, "rev-parse", "HEAD")
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "text": json.dumps({"text": "Cambio 2", "path": "other.py", "base_sha": head2, "content": "X = 99\n"}),
+        }
+        d2 = engine.run_next_turn(self.room)
+        sha2 = d2["delivery"]["sha"]
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "text": json.dumps({"decision": "approve", "sha": sha2, "text": "Ok."}),
+        }
+        engine.run_next_turn(self.room)
+        self.room.d["paperclip"]["auto_chain"] = {"finishing": True, "active": True}
+        self.room.save()
+        bad = engine.integrate_delivery(self.room, sha2, perform_local_ff=False)
+        self.assertFalse(bad["integrated"])
+        self.assertTrue(bad["reopened"])
+        self.assertFalse(self.room.d["paperclip"]["auto_chain"]["finishing"])
+
 
 if __name__ == "__main__":
     unittest.main()

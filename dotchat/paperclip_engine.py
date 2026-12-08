@@ -1722,6 +1722,26 @@ def reconcile(room, *, paperclip_client=None, hermes_client=None, test_command=N
             return {"status": "idle"}
         active_run = task.get("active_run")
         if not active_run:
+            if task.get("state") == "reopened":
+                head_sha = task.get("head_sha") or ""
+                approved_before = bool(head_sha) and any(
+                    a.get("sha") == head_sha for a in (task.get("approvals") or [])
+                )
+                try:
+                    target_ref = "refs/heads/" + task["target"]
+                    same_tree = (
+                        git(room.root, "rev-parse", f"{target_ref}^{{tree}}")
+                        == git(room.root, "rev-parse", f"{task['base_sha']}^{{tree}}")
+                    )
+                except Exception:
+                    same_tree = False
+                if approved_before and same_tree:
+                    task["approved_sha"] = head_sha
+                    task["phase"] = "close"
+                    task["state"] = "approved"
+                    task["last_error"] = ""
+                    room.save()
+                    return orchestrator_auto_close(room, paperclip_client=paperclip_client, test_command=test_command)
             return {"status": task.get("state", "idle"), "task": task}
 
         run_id = active_run["run_id"]
@@ -1873,7 +1893,8 @@ def resume_task(room, *, paperclip_client=None):
     with lock:
         pc = _pc(room)
         task = pc.get("active_task")
-        check(task and task.get("state") in ("paused", "blocked", "retry_pending"),
+        prev_state = task.get("state") if task else ""
+        check(task and prev_state in ("paused", "blocked", "retry_pending", "reopened"),
               "No hay una mejora pausada para reanudar.")
         check(not task.get("active_run"), "Confirma primero la parada del turno en curso.")
         pclient, _ = make_clients(room, paperclip_client=paperclip_client)
@@ -1882,7 +1903,32 @@ def resume_task(room, *, paperclip_client=None):
             task["head_sha"] = remote["head_sha"]
         if remote.get("phase") in ("execute", "verify", "close"):
             task["phase"] = remote["phase"]
-        task["state"] = "ready"
+        if prev_state == "reopened":
+            head_sha = task.get("head_sha") or ""
+            approved_before = bool(head_sha) and any(
+                a.get("sha") == head_sha for a in (task.get("approvals") or [])
+            )
+            target_ref = "refs/heads/" + task["target"]
+            try:
+                cur_target = git(room.root, "rev-parse", target_ref)
+                same_tree = (
+                    git(room.root, "rev-parse", f"{cur_target}^{{tree}}")
+                    == git(room.root, "rev-parse", f"{task['base_sha']}^{{tree}}")
+                )
+            except Exception:
+                cur_target, same_tree = "", False
+            if approved_before and same_tree:
+                task["approved_sha"] = head_sha
+                task["phase"] = "close"
+                task["state"] = "approved"
+            else:
+                if cur_target:
+                    task["base_sha"] = cur_target
+                    task["head_sha"] = cur_target
+                task["phase"] = "execute"
+                task["state"] = "ready"
+        else:
+            task["state"] = "ready"
         task.pop("pause_reason", None)
         room.save()
         room.event("Sistema", f"Mejora `{task['issue_id']}` reanudada en fase `{task['phase']}` (`{task['head_sha'][:10]}`).", engine="paperclip")
@@ -2355,11 +2401,35 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
         target_ref = "refs/heads/" + target
         current_head = git(room.root, "rev-parse", target_ref)
 
+        delivery_base = task["base_sha"]
+        rebased_sha = ""
         # If target is still at base_sha and local fast-forward is requested, apply clean ff-only merge
         if perform_local_ff and current_head == task["base_sha"]:
             check(git(room.root, "symbolic-ref", "HEAD") == target_ref, "Selecciona primero la rama de destino.")
             check(not git(room.root, "status", "--porcelain"), "Hay cambios locales sin guardar antes de integrar.")
             git(room.root, "merge", "--ff-only", "--no-edit", sha)
+        elif perform_local_ff and current_head != task["base_sha"]:
+            try:
+                same_base_tree = (
+                    git(room.root, "rev-parse", f"{current_head}^{{tree}}")
+                    == git(room.root, "rev-parse", f"{task['base_sha']}^{{tree}}")
+                )
+                git(room.root, "merge-base", "--is-ancestor", task["base_sha"], current_head)
+            except ValueError:
+                same_base_tree = False
+            if same_base_tree:
+                check(git(room.root, "symbolic-ref", "HEAD") == target_ref, "Selecciona primero la rama de destino.")
+                check(not git(room.root, "status", "--porcelain"), "Hay cambios locales sin guardar antes de integrar.")
+                approved_tree = git(room.root, "rev-parse", f"{sha}^{{tree}}")
+                commit_msg = git(room.root, "log", "-1", "--format=%s", sha) or f"paperclip {task['issue_id']}"
+                rebased_sha = git(
+                    room.root,
+                    "-c", "user.name=Dot Chat",
+                    "-c", "user.email=dotchat@local",
+                    "commit-tree", approved_tree, "-p", current_head, "-m", commit_msg,
+                )
+                git(room.root, "merge", "--ff-only", "--no-edit", rebased_sha)
+                delivery_base = current_head
 
         verification = verify_integration(
             room.root,
@@ -2371,11 +2441,14 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
         )
 
         if not verification["ok"]:
-            # Squash diverged or post-squash tests failed -> reopen review automatically!
+            # Squash diverged or post-squash tests failed -> reopen review and stop finishing spinner!
             task["phase"] = "verify"
             task["state"] = "reopened"
             task["approved_sha"] = ""
             task["last_feedback"] = verification["reason"]
+            if isinstance(pc.get("auto_chain"), dict):
+                pc["auto_chain"]["finishing"] = False
+                pc["auto_chain"]["active"] = False
             room.save()
             pclient.update_issue(
                 task["issue_id"],
@@ -2396,6 +2469,13 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
                 },
                 key=f"pc-reopen-{sha}",
                 technical=True,
+            )
+            orchestrator_announce(
+                room,
+                f"Se detuvo la integración automática en `{task['path']}`: {verification['reason']} "
+                "Pulsa **Reconciliar** o **Reanudar** para continuar.",
+                reply=task.get("last_review_event_id"),
+                evidence={"kind": "integration_reopen_notice", "issue_id": task["issue_id"], "file": task["path"]},
             )
             return {"integrated": False, "reopened": True, "verification": verification, "task": task}
 
@@ -2464,8 +2544,9 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
             revision=verified_sha,
             technical=True,
         )
-        if verified_sha == sha and task["implementer"]["agent_id"] != task["reviewer"]["agent_id"]:
-            room.queue_github_delivery(sha=sha, base=task["base_sha"], target=target, task=task["issue_id"],
+        delivery_sha = sha if verified_sha == sha else (rebased_sha if rebased_sha and verified_sha == rebased_sha else "")
+        if delivery_sha and task["implementer"]["agent_id"] != task["reviewer"]["agent_id"]:
+            room.queue_github_delivery(sha=delivery_sha, base=delivery_base, target=target, task=task["issue_id"],
                                        writers=[task["implementer"]["name"]])
         return {"integrated": True, "verification": verification, "closed_task": task}
 

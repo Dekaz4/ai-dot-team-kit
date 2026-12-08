@@ -358,8 +358,8 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
         res = engine.integrate_delivery(room, sha, paperclip_client=paperclip_client, origin_channel="master")
         return {"orchestrated": True, "action": "integrated_large", "result": res}
 
-    # 2. If task is paused/blocked and MASTER says 'sigue'/'dale'/'reanuda'
-    if active and active.get("state") in ("paused", "blocked", "retry_pending") and is_proceed:
+    # 2. If task is paused/blocked/reopened and MASTER says 'sigue'/'dale'/'reanuda'
+    if active and active.get("state") in ("paused", "blocked", "retry_pending", "reopened") and is_proceed:
         res = engine.resume_task(room, paperclip_client=paperclip_client)
         engine.orchestrator_announce(
             room,
@@ -367,6 +367,9 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
             reply=message_id,
             evidence={"kind": "resume", "issue_id": active["issue_id"], "file": active["path"]},
         )
+        if active.get("state") == "approved" and active.get("phase") == "close":
+            return {"orchestrated": True, "action": "resumed", "result": res,
+                    "close": engine.orchestrator_auto_close(room, paperclip_client=paperclip_client)}
         return {"orchestrated": True, "action": "resumed", "result": res}
 
     # 3. If task is already actively executing or verifying, report its live owner instead of guessing
@@ -648,7 +651,7 @@ def request_finish_release(room, *, paperclip_client=None, hermes_client=None):
 
         task = pc.get("active_task")
         if task and task.get("state") not in ("closed", "cancelled", "idle"):
-            if task.get("state") in ("paused", "blocked", "retry_pending"):
+            if task.get("state") in ("paused", "blocked", "retry_pending", "reopened"):
                 engine.resume_task(room, paperclip_client=paperclip_client)
             chain["release_stage"] = "draining"
             room.save()
