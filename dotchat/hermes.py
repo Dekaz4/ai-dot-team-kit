@@ -331,18 +331,36 @@ class HermesClient:
         return self._normalize_run_response(resp, fallback_run_id=run_id)
 
 
+def _normalize_patch_edits(raw_edits):
+    if not isinstance(raw_edits, list):
+        return raw_edits
+    normalized = []
+    for item in raw_edits:
+        if not isinstance(item, dict):
+            normalized.append(item)
+            continue
+        search = next((item[k] for k in ("search", "old", "old_text", "find", "before", "original") if k in item), None)
+        replace = next((item[k] for k in ("replace", "new", "new_text", "after", "replacement") if k in item), None)
+        if search is not None and replace is not None:
+            normalized.append({"search": search, "replace": replace})
+        else:
+            normalized.append(item)
+    return normalized
+
+
 def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, policy, *,
                           branch_ref=None, expected_head=None, test_command=None, commit_message="hermes isolated patch"):
     """Validate profile policy, apply patch via DotKit validators without host writes, and optionally run isolated tests."""
     norm_path = _normalize_scope_path(path)
     assert_profile_permissions(policy, "propose_patch", norm_path)
+    edits = _normalize_patch_edits(patch_payload.get("edits")) if isinstance(patch_payload, dict) else None
     applied = apply_isolated_patch(
         repo,
         base_sha,
         norm_path,
         allowed_paths=allowed_paths,
         content=patch_payload.get("content") if isinstance(patch_payload, dict) else None,
-        edits=patch_payload.get("edits") if isinstance(patch_payload, dict) else None,
+        edits=edits,
         branch_ref=branch_ref,
         expected_head=expected_head,
         commit_message=commit_message,

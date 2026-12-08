@@ -3,12 +3,25 @@ from .github_ui import GITHUB_CSS, GITHUB_HTML, GITHUB_JS
 from .personal_ui import DOT_CSS, DOT_HTML, DOT_JS
 
 
-def render_html(session_token):
-    return HTML_TEMPLATE.replace("__DOTCHAT_TOKEN__", session_token)
+_THEME_LABELS = {
+    "pastel": "✨ Pastel",
+    "telegram": "💙 Telegram",
+    "dark": "🌙 Oscuro",
+}
+
+
+def render_html(session_token, theme="pastel"):
+    theme_key = theme if theme in _THEME_LABELS else "pastel"
+    return (
+        HTML_TEMPLATE
+        .replace("__DOTCHAT_TOKEN__", session_token)
+        .replace("__DOTCHAT_THEME__", theme_key)
+        .replace("__DOTCHAT_THEME_LABEL__", _THEME_LABELS[theme_key])
+    )
 
 
 HTML_TEMPLATE = r"""<!doctype html>
-<html lang="es" data-theme="pastel">
+<html lang="es" data-theme="__DOTCHAT_THEME__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -553,6 +566,16 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 #drawerWorkBox .card-actions button { width: 100%; }
 #drawerWorkBox .work-status { margin: 0; }
 #drawerWorkBox .work-status[data-tone="error"] { border-left: 3px solid #e5a139; padding-left: 9px; }
+.work-card {
+  background: var(--card-bg); border: 1px solid var(--border); border-radius: 16px;
+  padding: 13px 15px; box-shadow: var(--shadow-bubble); display: flex; flex-direction: column; gap: 6px;
+}
+.work-card.inline { max-width: 78%; margin: 6px 0 4px 44px; }
+.work-card.approved { border-color: #16a34a; }
+.work-card.error { border-color: #e5a139; border-left: 3px solid #e5a139; }
+.work-card .work-title { font-weight: 700; font-size: 13.5px; color: var(--ink); }
+.work-card .work-detail { font-size: 13px; color: var(--ink); line-height: 1.45; }
+.work-card .work-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 #drawerNeeds { margin-top: 6px; overflow-wrap: anywhere; }
 #kitPhaseBadge { text-transform: none; letter-spacing: normal; white-space: normal; text-align: right; }
 #btnHideDrawer { display: none; }
@@ -814,7 +837,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
           <span>Dot Chat</span>
         </div>
         <div class="top-mini-actions">
-          <button class="icon-pill" id="btnTheme" title="Cambiar tema visual (Pastel / Telegram / Oscuro)">✨ Tema</button>
+          <button class="icon-pill" id="btnTheme" title="Cambiar tema visual (Pastel / Telegram / Oscuro)">__DOTCHAT_THEME_LABEL__</button>
           <button class="icon-pill" id="btnConnectionsTop" title="Configurar APIs y modelos gratuitos">🔑 APIs</button>
           <button class="icon-pill" id="btnHideList" aria-label="Cerrar lista de proyectos" onclick="document.getElementById('projectSidebar').classList.remove('show-list')">✕</button>
         </div>
@@ -1242,7 +1265,7 @@ const THEMES = ["pastel", "telegram", "dark"];
 const THEME_NAMES = { pastel: "✨ Pastel", telegram: "💙 Telegram", dark: "🌙 Oscuro" };
 
 let S = {
-  prefs: { theme: "pastel", default_provider: "auto", free_primary: "openrouter", max_hops: 3 },
+  prefs: { theme: "__DOTCHAT_THEME__", default_provider: "auto", free_primary: "openrouter", max_hops: 3 },
   budget: { spent_usd: 0, cached_tokens: 0 },
   preferred_provider: "free",
   connections: [],
@@ -1843,6 +1866,7 @@ function workPanel(r, inline) {
     if (a.can_start) actions.push(button("auto", "Empezar mejora", true));
     actions.push(button("draft", "Ajustar propuesta", !a.can_start), button("file", "Ver archivo"));
   } else if (a.flow?.estado === "integrada") {
+    if (inline) return "";
     title = "Tarea integrada y comprobada";
     detail = a.flow.siguiente_accion;
     tone = "approved";
@@ -2066,8 +2090,31 @@ async function loadBootstrap(roomId = null, scroll = true) {
   renderRoom(scroll);
 }
 
+let currentES = null;
+let closingSent = false;
+
+function notifyWindowClosing() {
+  if (closingSent) return;
+  closingSent = true;
+  if (currentES) {
+    try { currentES.close(); } catch (_) {}
+    currentES = null;
+  }
+  const url = `/api/closing?token=${encodeURIComponent(TOKEN)}`;
+  try {
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon(url, "");
+    } else {
+      fetch(url, { method: "POST", keepalive: true, headers: { "X-DotChat-Token": TOKEN } }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
 function connectSSE() {
+  if (closingSent) return;
+  if (currentES) { try { currentES.close(); } catch (_) {} }
   const es = new EventSource(`/api/stream?token=${encodeURIComponent(TOKEN)}`);
+  currentES = es;
   es.addEventListener("live_typing", ev => {
     const pkt = JSON.parse(ev.data);
     const rSum = S.rooms.find(x => x.id === pkt.room_id);
@@ -2092,11 +2139,12 @@ function connectSSE() {
     const pkt = JSON.parse(ev.data);
     const feed = document.getElementById("feedContainer");
     const readingLatest = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140;
-    await loadBootstrap(S.room ? S.room.id : pkt.room_id, readingLatest);
+    await loadBootstrap(S.room ? S.room.id : pkt.room_id, readingLatest).catch(() => {});
   });
   es.onerror = () => {
     es.close();
-    setTimeout(connectSSE, 1800);
+    if (currentES === es) currentES = null;
+    if (!closingSent) setTimeout(connectSSE, 1800);
   };
 }
 
@@ -3052,9 +3100,25 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!e.target.closest(".composer-inner")) closeMenus();
   });
 
-  setInterval(() => { fetch("/api/heartbeat", { method: "POST", headers: { "X-DotChat-Token": TOKEN } }).catch(() => {}); }, 4000);
+  window.addEventListener("pagehide", notifyWindowClosing);
+  setInterval(() => {
+    if (!closingSent) fetch("/api/heartbeat", { method: "POST", headers: { "X-DotChat-Token": TOKEN } }).catch(() => {});
+  }, 3000);
 
-  await loadBootstrap(null, true);
+  let bootErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await loadBootstrap(null, true);
+      bootErr = null;
+      break;
+    } catch (err) {
+      bootErr = err;
+      await new Promise(r => setTimeout(r, 350));
+    }
+  }
+  if (bootErr) {
+    toast("No se pudo cargar la sesión: " + (bootErr.message || "error local"), true);
+  }
   connectSSE();
 });
 </script>

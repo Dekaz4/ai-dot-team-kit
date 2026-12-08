@@ -1,6 +1,10 @@
 """Desktop entrypoint for Dot Chat. Launches the modern Telegram/WhatsApp-style local app window by default."""
 import argparse
+import json
 from pathlib import Path
+import time
+from urllib.parse import parse_qs, urlparse
+import urllib.request
 from .store import StoreDB
 
 
@@ -12,6 +16,46 @@ def show_startup_error(msg):
     root.withdraw()
     messagebox.showerror("Dot Chat", str(msg)[:260])
     root.destroy()
+
+
+def _probe_live_session(data_dir):
+    """If another Dot Chat backend is genuinely alive for data_dir, return its local URL."""
+    session_file = Path(data_dir).expanduser().resolve() / "session.json"
+    if not session_file.is_file():
+        return None
+    try:
+        meta = json.loads(session_file.read_text(encoding="utf-8"))
+        url = str(meta.get("url") or "")
+        parsed = urlparse(url)
+        if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost") or not parsed.port:
+            return None
+        token = parse_qs(parsed.query).get("token", [""])[0]
+        if not token:
+            return None
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{parsed.port}/api/heartbeat",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "X-DotChat-Token": token},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=0.8) as resp:
+            if resp.status == 200:
+                return url
+    except Exception:
+        return None
+    return None
+
+
+def _open_store_with_retry(data_dir, timeout=2.5):
+    """Wait briefly if a previous Dot Chat instance is finishing its clean shutdown."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return StoreDB(data_dir)
+        except ValueError as exc:
+            if "Ya hay una sesión abierta" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.15)
 
 
 def main(argv=None):
@@ -32,8 +76,18 @@ def main(argv=None):
         ensure_local_services(log_dir=args.data / "services")
         return 0
 
+    from .webapp import launch_desktop_window, serve_desktop
+
     try:
-        db = StoreDB(args.data)
+        try:
+            db = _open_store_with_retry(args.data)
+        except ValueError as exc:
+            if "Ya hay una sesión abierta" in str(exc) and not args.no_browser:
+                live_url = _probe_live_session(args.data)
+                if live_url:
+                    launch_desktop_window(live_url, Path(args.data).expanduser().resolve() / "app-window")
+                    return 0
+            raise
         first_delegation = args.delegate and db.get_prefs()["delegated"] is None
         if first_delegation:
             db.set_prefs(auto_work=True, delegated=True)
@@ -45,8 +99,6 @@ def main(argv=None):
     except Exception as exc:
         show_startup_error(exc)
         return 1
-
-    from .webapp import serve_desktop
 
     serve_desktop(
         db,

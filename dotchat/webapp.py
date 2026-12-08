@@ -53,6 +53,7 @@ def launch_desktop_window(url, profile_dir):
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-extensions",
+            "--disable-background-mode",
         ]
         try:
             return subprocess.Popen(
@@ -103,7 +104,10 @@ class ChatBackend:
         self.token = secrets.token_urlsafe(24)
         self.auto_shutdown = auto_shutdown
         self.active_room_id = None
-        if initial_repo:
+        saved_room_id = (db.get_prefs().get("last_room_id") or "").strip()
+        if saved_room_id and saved_room_id in db.rooms:
+            self.active_room_id = saved_room_id
+        if not self.active_room_id and initial_repo:
             resolved = Path(initial_repo).resolve()
             match = next((r.id for r in db.rooms.values() if Path(r.root) == resolved), None)
             self.active_room_id = match
@@ -113,6 +117,8 @@ class ChatBackend:
         self.sse_lock = threading.Lock()
         self.client_seen = False
         self.last_heartbeat = time.time()
+        self.closing_at = None
+        self._session_file = db.home / "session.json"
         self.running = True
         self.server = None
         self._last_live_sig = {}
@@ -150,12 +156,27 @@ class ChatBackend:
         """Show 'working' strictly when a real Paperclip/Hermes run or supervisor job is active."""
         if room.engine() == "paperclip":
             pc = room.d.get("paperclip") or {}
+            def _member_meta(name):
+                for mid in room.d.get("members") or []:
+                    m = self.db.members.get(mid)
+                    if m and m.get("name", "").casefold() == (name or "").casefold():
+                        return m.get("avatar", "✨"), m.get("color", "#8b5cf6")
+                if (name or "").upper() == "MASTER IA":
+                    return "🤖", "#d97706"
+                return "✨", "#8b5cf6"
+
             chat_run = pc.get("chat_run")
             if chat_run and chat_run.get("state") == "running":
+                agent_name = chat_run.get("agent", "Agente")
+                av, col = _member_meta(agent_name)
                 return {
                     "active": True,
-                    "agent": chat_run.get("agent", "Agente"),
+                    "agent": agent_name,
+                    "name": agent_name,
                     "phase": "chat",
+                    "stage": "escribiendo…",
+                    "avatar": av,
+                    "color": col,
                     "reply": chat_run.get("reply"),
                     "provider": "hermes",
                     "model": "hermes-agent",
@@ -165,10 +186,22 @@ class ChatBackend:
             task = pc.get("active_task")
             active_run = (task or {}).get("active_run")
             if task and task.get("state") == "running" and active_run and active_run.get("state") == "running":
+                agent_name = active_run.get("actor_name", "Agente")
+                phase = active_run.get("phase", task.get("phase", ""))
+                stage_map = {
+                    "execute": "implementando…",
+                    "verify": "revisando…",
+                    "close": "integrando…",
+                }
+                av, col = _member_meta(agent_name)
                 return {
                     "active": True,
-                    "agent": active_run.get("actor_name", "Agente"),
-                    "phase": active_run.get("phase", task.get("phase", "")),
+                    "agent": agent_name,
+                    "name": agent_name,
+                    "phase": phase,
+                    "stage": stage_map.get(phase, "trabajando…"),
+                    "avatar": av,
+                    "color": col,
                     "reply": None,
                     "provider": "hermes",
                     "model": "hermes-agent",
@@ -556,8 +589,12 @@ class ChatBackend:
         with self.lock:
             if room_id and room_id in self.db.rooms:
                 self.active_room_id = room_id
+                if self.db.get_prefs().get("last_room_id") != room_id:
+                    self.db.set_prefs(last_room_id=room_id)
             elif self.active_room_id not in self.db.rooms:
                 self.active_room_id = next(iter(self.db.rooms), None)
+            if self.active_room_id and not self.db.get_prefs().get("last_room_id"):
+                self.db.set_prefs(last_room_id=self.active_room_id)
             active = self.db.rooms.get(self.active_room_id) if self.active_room_id else None
             attached = {mid for r in self.db.rooms.values() for mid in r.d["members"]}
             provisional = {item["mid"] for r in self.db.rooms.values() for item in r.d.get("specialists", [])} - attached
@@ -610,17 +647,20 @@ class ChatBackend:
                         self.broadcast("live_typing", {"room_id": room.id, "live": live})
 
             if self.auto_shutdown:
+                if self.closing_at is not None and time.time() - self.closing_at >= 0.8:
+                    self.shutdown()
+                    break
                 if browser_proc is not None and browser_proc.poll() is not None:
-                    # Give 3s grace in case browser handed off to existing daemon, check SSE/heartbeat
+                    # Short grace in case browser handed off to existing daemon, check SSE/heartbeat
                     with self.sse_lock:
                         has_sse = len(self.sse_clients) > 0
-                    if not has_sse and (self.client_seen or time.time() - boot_time > 8) and time.time() - self.last_heartbeat > 4.5:
+                    if not has_sse and (self.client_seen or time.time() - boot_time > 5) and time.time() - self.last_heartbeat > 1.5:
                         self.shutdown()
                         break
                 elif self.client_seen:
                     with self.sse_lock:
                         has_sse = len(self.sse_clients) > 0
-                    if not has_sse and time.time() - self.last_heartbeat > 8.0:
+                    if not has_sse and time.time() - self.last_heartbeat > 3.5:
                         self.shutdown()
                         break
 
@@ -628,6 +668,10 @@ class ChatBackend:
         if not self.running:
             return
         self.running = False
+        try:
+            self._session_file.unlink(missing_ok=True)
+        except OSError:
+            pass
         with self.lock:
             for channel in self.dot_channels.values():
                 channel.close()
@@ -681,8 +725,14 @@ def make_handler(backend, html_renderer):
                     self.send_error(HTTPStatus.FORBIDDEN, "Sesion local protegida")
                     return
                 backend.client_seen = True
+                backend.closing_at = None
                 backend.last_heartbeat = time.time()
-                page = html_renderer(backend.token).encode("utf-8")
+                with backend.lock:
+                    saved_theme = backend.db.get_prefs().get("theme", "pastel")
+                try:
+                    page = html_renderer(backend.token, theme=saved_theme).encode("utf-8")
+                except TypeError:
+                    page = html_renderer(backend.token).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Referrer-Policy", "no-referrer")
@@ -697,6 +747,7 @@ def make_handler(backend, html_renderer):
                 return
 
             backend.client_seen = True
+            backend.closing_at = None
             backend.last_heartbeat = time.time()
             qs = parse_qs(parsed.query)
 
@@ -714,7 +765,8 @@ def make_handler(backend, html_renderer):
                     self.wfile.flush()
                     last_ping = time.time()
                     while backend.running:
-                        backend.last_heartbeat = time.time()
+                        if backend.closing_at is None:
+                            backend.last_heartbeat = time.time()
                         batch = []
                         with backend.sse_lock:
                             if queue:
@@ -724,18 +776,17 @@ def make_handler(backend, html_renderer):
                             for chunk in batch:
                                 self.wfile.write(chunk)
                             self.wfile.flush()
-                        elif time.time() - last_ping > 12:
+                        elif time.time() - last_ping > 3.0:
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
                             last_ping = time.time()
-                        time.sleep(0.12)
+                        time.sleep(0.08)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
                 finally:
                     with backend.sse_lock:
                         if queue in backend.sse_clients:
                             backend.sse_clients.remove(queue)
-                    backend.last_heartbeat = time.time()
                 return
 
             try:
@@ -770,8 +821,17 @@ def make_handler(backend, html_renderer):
                 self._json({"error": "No autorizado"}, HTTPStatus.FORBIDDEN)
                 return
             backend.client_seen = True
-            backend.last_heartbeat = time.time()
+            if parsed.path not in ("/api/closing", "/api/shutdown"):
+                backend.closing_at = None
+                backend.last_heartbeat = time.time()
             try:
+                if parsed.path == "/api/closing":
+                    if backend.auto_shutdown:
+                        backend.closing_at = time.time()
+                    return self._json({"ok": True})
+                if parsed.path == "/api/shutdown":
+                    threading.Thread(target=backend.shutdown, daemon=True).start()
+                    return self._json({"ok": True})
                 body = self._body()
                 if parsed.path == "/api/heartbeat":
                     return self._json({"ok": True})
@@ -1196,14 +1256,26 @@ def make_handler(backend, html_renderer):
     return Handler
 
 
+class _DesktopHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def serve_desktop(db, initial_repo=None, open_window=True, auto_shutdown=True, port=0):
     from .web_assets import render_html
 
     backend = ChatBackend(db, initial_repo=initial_repo, auto_shutdown=auto_shutdown)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(backend, render_html))
+    server = _DesktopHTTPServer(("127.0.0.1", port), make_handler(backend, render_html))
     backend.server = server
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/?token={backend.token}"
+    try:
+        (db.home / "session.json").write_text(
+            json.dumps({"url": url, "pid": os.getpid(), "port": actual_port, "started": int(time.time())}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
 
     browser_proc = None
     if open_window:
@@ -1212,10 +1284,14 @@ def serve_desktop(db, initial_repo=None, open_window=True, auto_shutdown=True, p
     watcher = threading.Thread(target=backend.loop, args=(browser_proc,), daemon=True)
     watcher.start()
     try:
-        server.serve_forever(poll_interval=0.2)
+        server.serve_forever(poll_interval=0.15)
     except KeyboardInterrupt:
         pass
     finally:
         backend.shutdown()
+        try:
+            (db.home / "session.json").unlink(missing_ok=True)
+        except OSError:
+            pass
         server.server_close()
     return url

@@ -118,6 +118,7 @@ DEFAULT_PREFS = {
     "free_primary": "openrouter",
     "free_model": "openrouter/free",
     "theme": "pastel",
+    "last_room_id": "",
     "auto_handoff": True,
     "auto_work": True,
     "delegated": None,  # Unset until a local operator chooses a policy.
@@ -256,6 +257,8 @@ class StoreDB:
             prefs["free_model"] = updates["free_model"].strip()[:160] or "openrouter/free"
         if "theme" in updates and updates["theme"] in ("pastel", "telegram", "dark"):
             prefs["theme"] = updates["theme"]
+        if "last_room_id" in updates and isinstance(updates["last_room_id"], str):
+            prefs["last_room_id"] = updates["last_room_id"].strip()[:120]
         if "auto_work" in updates:
             prefs["auto_work"] = updates["auto_work"] is True
         if "delegated" in updates:
@@ -729,8 +732,22 @@ class StoreDB:
         return cur
 
     def close(self):
-        self.db.close()
-        self.lock.close()
+        try:
+            self.db.close()
+        except Exception:
+            pass
+        if getattr(self, "lock", None) and not self.lock.closed:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self.lock.seek(0)
+                    msvcrt.locking(self.lock.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                self.lock.close()
+            except OSError:
+                pass
 
 
 class Room:
