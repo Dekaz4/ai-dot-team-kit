@@ -235,6 +235,10 @@ class StoreDB:
                 room.d["blocked"] = True
                 room.d["job"]["state"] = "unknown"
                 room.event("Sistema", "Llamada interrumpida. Comprueba su terminación antes de recuperar.")
+            pc = room.d.get("paperclip")
+            if isinstance(pc, dict) and pc.get("chat_run"):
+                pc["chat_run"] = None
+                room.save()
 
     # --- Settings & Encrypted API Vault ---
 

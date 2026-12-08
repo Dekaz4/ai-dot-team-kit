@@ -167,22 +167,30 @@ class ChatBackend:
 
             chat_run = pc.get("chat_run")
             if chat_run and chat_run.get("state") == "running":
-                agent_name = chat_run.get("agent", "Agente")
-                av, col = _member_meta(agent_name)
-                return {
-                    "active": True,
-                    "agent": agent_name,
-                    "name": agent_name,
-                    "phase": "chat",
-                    "stage": "escribiendo…",
-                    "avatar": av,
-                    "color": col,
-                    "reply": chat_run.get("reply"),
-                    "provider": "hermes",
-                    "model": "hermes-agent",
-                    "text": "",
-                    "run_id": chat_run.get("run_id", ""),
-                }
+                started = chat_run.get("started_at") or 0
+                if started and time.time() - started > 180:
+                    pc["chat_run"] = None
+                    try:
+                        room.save()
+                    except Exception:
+                        pass
+                else:
+                    agent_name = chat_run.get("agent", "Agente")
+                    av, col = _member_meta(agent_name)
+                    return {
+                        "active": True,
+                        "agent": agent_name,
+                        "name": agent_name,
+                        "phase": "chat",
+                        "stage": "escribiendo…",
+                        "avatar": av,
+                        "color": col,
+                        "reply": chat_run.get("reply"),
+                        "provider": "hermes",
+                        "model": "hermes-agent",
+                        "text": "",
+                        "run_id": chat_run.get("run_id", ""),
+                    }
             task = pc.get("active_task")
             active_run = (task or {}).get("active_run")
             if task and task.get("state") == "running" and active_run and active_run.get("state") == "running":
@@ -680,6 +688,13 @@ class ChatBackend:
                 if room.d.get("job") and room.d["job"].get("state") == "calling":
                     try:
                         self.sv.stop(room)
+                    except Exception:
+                        pass
+                pc = room.d.get("paperclip")
+                if isinstance(pc, dict) and pc.get("chat_run"):
+                    pc["chat_run"] = None
+                    try:
+                        room.save()
                     except Exception:
                         pass
             try:
