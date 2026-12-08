@@ -16,6 +16,20 @@ REPO = dict(full_name="sol/demo", description="Ejemplo", private=True, default_b
 
 
 class AccountTests(unittest.TestCase):
+    def test_header_identity_uses_only_a_single_recognized_local_origin(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(github, "_api") as network:
+            git(folder, "init", "-q")
+            self.assertIsNone(github.linked_repository(folder))
+            git(folder, "remote", "add", "origin", URL)
+            for url, expected in ((URL, "sol/demo"), ("git@github.com:otra/sala.git", "otra/sala"),
+                                  ("https://gitlab.com/sol/demo", None), ("https://user:pw@github.com/sol/demo", None)):
+                git(folder, "remote", "set-url", "origin", url)
+                self.assertEqual(github.linked_repository(folder), expected)
+            git(folder, "remote", "set-url", "origin", URL)
+            git(folder, "remote", "set-url", "--add", "origin", "https://github.com/sol/otro.git")
+            self.assertIsNone(github.linked_repository(folder))
+            network.assert_not_called()
+
     @unittest.skipUnless(os.name == "nt", "La ventana interactiva está disponible en Windows")
     def test_interactive_cli_owns_login_and_receives_no_provider_tokens(self):
         with patch.object(github.shutil, "which", return_value="gh.exe"), \
@@ -177,6 +191,66 @@ class GitHubGitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "confirmar"):
             github.publish(self.local, **self.params)
         self.assertEqual(git(self.server, "rev-parse", "dotchat/mejora"), self.base)
+
+    def test_delivery_publishes_pinned_commit_and_can_build_on_a_published_delivery(self):
+        later = self.commit("module.py", "value = 3\n")
+        args = dict(repo="sol/demo", source_branch="main", login="sol", authorized=lambda: None)
+        branch = github.delivery_branch(self.sha)
+        with self.assertRaisesRegex(ValueError, "base revisada"):
+            github.publish_delivery(self.local, sha=later, base=self.sha, **args)
+        (self.local / "draft.txt").write_text("Trabajo sin confirmar", encoding="utf-8")
+        result = github.publish_delivery(self.local, sha=self.sha, base=self.base, **args)
+        self.assertEqual(result["branch"], branch)
+        self.assertEqual(git(self.server, "rev-parse", branch), self.sha)
+        self.assertEqual(github.publish_delivery(self.local, sha=self.sha, base=self.base, **args), result)
+        self.assertEqual(sum("push" in call for call in self.calls), 1)
+        following = github.publish_delivery(self.local, sha=later, base=self.sha, **args)
+        self.assertEqual(git(self.server, "rev-parse", following["branch"]), later)
+        self.assertEqual(git(self.server, "rev-parse", "main"), self.base)
+        self.assertEqual(git(self.server, "rev-parse", "team-state"), self.base)
+
+    def test_delivery_rechecks_permission_immediately_before_push(self):
+        def authorize():
+            if any("ls-remote" in call for call in self.calls):
+                raise ValueError("Permiso revocado")
+
+        with self.assertRaisesRegex(ValueError, "revocado"):
+            github.publish_delivery(self.local, repo="sol/demo", sha=self.sha, base=self.base,
+                                    source_branch="main", login="sol", authorized=authorize)
+        self.assertFalse(any("push" in call for call in self.calls))
+
+    def test_native_merge_pins_reviewed_head_base_and_rules(self):
+        branch = github.delivery_branch(self.sha)
+        endpoint = "repos/sol/demo/pulls/11"
+        pr = {"head": {"sha": self.sha, "ref": branch, "repo": "sol/demo"},
+              "base": {"ref": "main", "repo": "sol/demo"}, "state": "open", "merged": False,
+              "draft": False, "mergeable_state": "blocked"}
+        head = self.base
+        real = github._api
+
+        def api(path, fields):
+            if "pulls?" in path:
+                return [11]
+            if path == endpoint:
+                return pr
+            if path.endswith("/git/ref/heads/main"):
+                return head
+            return real(path, fields)
+
+        args = dict(repo="sol/demo", sha=self.sha, base=self.base, source_branch="main", login="sol", authorized=lambda: None)
+        with patch.object(github, "_api", side_effect=api), patch.object(github, "_write_api", return_value={"merged": True}) as mutate:
+            self.assertFalse(github.merge_reviewed_delivery(self.local, **args)["merged"])
+            pr["mergeable_state"] = "clean"
+            head = self.sha
+            self.assertIn("avanzó", github.merge_reviewed_delivery(self.local, **args)["detail"])
+            head = self.base
+            pr["head"]["sha"] = self.base
+            with self.assertRaisesRegex(ValueError, "no coincide"):
+                github.merge_reviewed_delivery(self.local, **args)
+            mutate.assert_not_called()
+            pr["head"]["sha"] = self.sha
+            self.assertTrue(github.merge_reviewed_delivery(self.local, **args)["merged"])
+            mutate.assert_called_once_with("PUT", endpoint + "/merge", {"sha": self.sha, "merge_method": "merge"})
 
     def test_revalidate_identity_origin_worktree_and_permissions(self):
         for changes in (dict(login="other"), dict(sha=self.base), dict(source_branch="dev"),

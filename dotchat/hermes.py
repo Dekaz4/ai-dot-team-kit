@@ -67,6 +67,8 @@ def profile_policy(profile, role_kind="execute", allowed_paths=None):
             "can_write": False,
             "can_propose_patch": False,
             "can_exec": False,
+            "exec_approval": "never",
+            "interactive": False,
             "tools": ["read_only"],
             "allowed_paths": scoped,
             "memory_scope": "none",
@@ -80,6 +82,8 @@ def profile_policy(profile, role_kind="execute", allowed_paths=None):
         "can_write": False,  # Direct host writes are disabled; patches are validated locally by DotKit.
         "can_propose_patch": True,
         "can_exec": False,
+        "exec_approval": "never",
+        "interactive": False,
         "tools": ["read_only", "propose_patch"],
         "allowed_paths": scoped,
         "memory_scope": "none",
@@ -170,8 +174,10 @@ class HermesClient:
                 raise HermesError("auth", "Hermes Gateway rechazó la clave o los permisos.", run_id=run_id, status=code) from None
             if code == 404:
                 raise HermesError("not_found", f"Ruta o turno no encontrado en Hermes ({path}).", run_id=run_id, status=code) from None
-            if code in (402, 429):
-                raise HermesError("quota", f"Hermes o el proveedor indicó límite de cuota (HTTP {code}).", run_id=run_id, status=code) from None
+            if code == 402:
+                raise HermesError("quota", "El proveedor rechazó la llamada por saldo insuficiente (HTTP 402).", run_id=run_id, status=code) from None
+            if code == 429:
+                raise HermesError("quota", "El proveedor alcanzó su límite de llamadas (HTTP 429).", run_id=run_id, status=code) from None
             raise HermesError("unknown", f"Hermes Gateway devolvió HTTP {code}.", run_id=run_id, status=code) from None
         except urllib.error.URLError as exc:
             reason = exc.reason
@@ -281,6 +287,11 @@ class HermesClient:
             "session_key": session_key_for_run(run_id),
             "session_key_strategy": "run",
             "kanban_disabled": True,
+            "interactive": False,
+            "exec_approval": "never",
+            "approval_mode": "never",
+            "allow_exec": False,
+            "disable_shell": True,
             "policy": policy,
             "metadata": dict(metadata or {}),
         }
@@ -379,7 +390,7 @@ def _normalize_patch_edits(raw_edits, base_text=None):
 
 
 def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, policy, *,
-                          branch_ref=None, expected_head=None, test_command=None, commit_message="hermes isolated patch"):
+                          branch_ref=None, expected_head=None, test_command=None, commit_message="hermes isolated patch", create=False):
     """Validate profile policy, apply patch via DotKit validators without host writes, and optionally run isolated tests."""
     norm_path = _normalize_scope_path(path)
     assert_profile_permissions(policy, "propose_patch", norm_path)
@@ -404,6 +415,7 @@ def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, po
         branch_ref=branch_ref,
         expected_head=expected_head,
         commit_message=commit_message,
+        create=create,
     )
     if test_command:
         applied["tests"] = run_isolated_tests(repo, applied["sha"], test_command)

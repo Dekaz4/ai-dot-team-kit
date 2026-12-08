@@ -44,7 +44,7 @@ class CoordinatorSettings(unittest.TestCase):
         room = db.register(repo)
         handler = webapp.make_handler(backend, lambda token: "")
 
-        def post(path, **data):
+        def post(path, *, expected=200, **data):
             body = json.dumps(dict(room_id=room.id, **data)).encode()
             headers = (f"POST /api/{path} HTTP/1.0\r\nHost: 127.0.0.1\r\nX-DotChat-Token: {backend.token}\r\n"
                        f"Content-Length: {len(body)}\r\n\r\n").encode()
@@ -57,7 +57,7 @@ class CoordinatorSettings(unittest.TestCase):
                     result.extend(data)
             handler(Client(), ("127.0.0.1", 1), None)
             head, payload = result.split(b"\r\n\r\n", 1)
-            self.assertIn(b"200 OK", head, payload)
+            self.assertEqual(int(head.split()[1]), expected, payload[:300])
             return json.loads(payload)
 
         self.assertTrue(post("prefs", auto_work=True, delegated=True)["prefs"]["delegated"])
@@ -72,3 +72,19 @@ class CoordinatorSettings(unittest.TestCase):
             send.assert_called_with(room, "Busca mejoras")
             post("consult", mode="inspect")
             send.assert_called_with(room, "Revisa el código")
+
+        room.set_engine("paperclip", explicit=True)
+        with patch.object(backend, "_drive_paperclip_chat_async") as chat:
+            for delegated, mode, execute in ((False, "search", False), (True, "search", True), (True, "inspect", False)):
+                db.set_prefs(delegated=delegated)
+                post("consult", mode=mode)
+                self.assertIs(chat.call_args.kwargs["allow_auto_execute"], execute)
+            pc = room.d["paperclip"]
+            pc["chat_run"] = dict(agent="Iria", state="running", route_model="modelo-elegido")
+            self.assertEqual(backend._live_state(room)["model"], "modelo-elegido")
+            pc["chat_run"]["state"] = "pending_recovery"
+            self.assertFalse(backend._live_state(room)["active"])
+            chat.reset_mock()
+            post("consult", mode="search", expected=400)
+            post("work/team", expected_state=room.status()["state_commit"], expected=400)
+            chat.assert_not_called()

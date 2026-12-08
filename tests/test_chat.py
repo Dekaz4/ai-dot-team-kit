@@ -349,6 +349,7 @@ class ChatTest(unittest.TestCase):
         self.assertFalse(self.r.d.get("draft"))
 
     def test_delivery_review_and_integration(self):
+        grant = self.db.set_github_push_grant(self.r.d["common"], repo="sol/demo", login="sol")
         self.start()
         guest = self.db.member("Guest", "backend", "bridge", "A", "Test", "Debate")
         self.r.attach(guest)
@@ -368,11 +369,14 @@ class ChatTest(unittest.TestCase):
         self.r.apply()
         with self.assertRaises(ValueError):
             self.r.coordinate()
+        self.assertFalse(self.r.d.get("github_deliveries"))
         git(repo, "merge", "--ff-only", self.r.d["work"]["ref"])
         work_before_close = dict(self.r.d["work"])
         self.r.coordinate()
         self.assertEqual(dispatch(repo, "validate")["last_closure"]["approved"], sha)
         self.assertFalse(self.r.d["work"])
+        self.assertEqual([(d["sha"], d["writers"], d["grant"]) for d in self.r.d["github_deliveries"]],
+                         [(sha, ["Alpha"], grant)])
         # A close from another client leaves the desktop with this old record.
         self.r.d["work"] = work_before_close
         self.r.save()
@@ -584,9 +588,12 @@ class ChatTest(unittest.TestCase):
         self.assertTrue(conns["free"]["configured"])
         self.assertNotIn("or-test-secret-123456", json.dumps(conns))
 
-        # Per-agent API update (e.g. switch Beta to DeepSeek while new agents default to free)
+        # Per-agent API update (new agents respect default_provider='openai' and fall back to 'free' under 'auto')
         c_mid = self.db.member("Sofia", "frontend")
-        self.assertEqual(self.db.members[c_mid]["provider"], "free")
+        self.assertEqual(self.db.members[c_mid]["provider"], "openai")
+        self.db.set_prefs(default_provider="auto")
+        c_free_mid = self.db.member("Nico", "docs")
+        self.assertEqual(self.db.members[c_free_mid]["provider"], "free")
         self.db.update_member(self.b, provider="deepseek", model="deepseek-chat", avatar="🔍")
         self.assertEqual(self.db.members[self.b]["provider"], "deepseek")
 
@@ -634,7 +641,7 @@ class ChatTest(unittest.TestCase):
         room = self.db.register_or_adopt(plain, project_name="App Pastel", attach_starter_team=True)
         self.assertEqual(room.d["name"], "App Pastel")
         self.assertGreaterEqual(len(room.d["members"]), 2)
-        self.assertTrue(all(self.db.members[m]["provider"] == "free" for m in room.d["members"]))
+        self.assertTrue(all(self.db.members[m]["provider"] == "openai" for m in room.d["members"]))
 
         # Fenced JSON + search/replace edits support in operational execute turn
         self.start()
@@ -768,6 +775,8 @@ class ChatTest(unittest.TestCase):
 
         # 6. Estimated spending ledger and the shared OpenAI configuration
         self.db.set_api_key("openai", "sk-proj-test1234567890")
+        self.assertEqual(self.db.preferred_agent_provider(), "openai")
+        self.db.set_prefs(default_provider="free")
         self.assertEqual(self.db.preferred_agent_provider(), "free")
         self.db.set_prefs(default_provider="openai")
         self.assertEqual(self.db.preferred_agent_provider(), "openai")

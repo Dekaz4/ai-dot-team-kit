@@ -114,7 +114,7 @@ AGENT_TEMPLATES = [
 ]
 
 DEFAULT_PREFS = {
-    "default_provider": "auto",
+    "default_provider": "openai",
     "free_primary": "openrouter",
     "free_model": "openrouter/free",
     "theme": "pastel",
@@ -123,6 +123,7 @@ DEFAULT_PREFS = {
     "auto_work": True,
     "delegated": None,  # Unset until a local operator chooses a policy.
     "max_hops": 3,
+    "autonomous_cycles": 3,
 }
 
 
@@ -242,6 +243,12 @@ class StoreDB:
                 room.d["job"]["state"] = "unknown"
                 room.event("Sistema", "Llamada interrumpida. Comprueba su terminación antes de recuperar.")
             pc = room.d.get("paperclip")
+            if isinstance(pc, dict):
+                interrupted = [p for p in (pc.get("specialist_profiles") or {}).values() if p.get("status") == "running"]
+                for profile in interrupted:
+                    profile.update(status="error", detail="Dot Chat se cerró durante la consulta. Comprueba Hermes antes de repetirla.")
+                if pc.pop("specialist_run", None) or interrupted:
+                    room.save()
             if isinstance(pc, dict) and pc.get("chat_run"):
                 cr = pc["chat_run"]
                 keep_recovery = (
@@ -287,6 +294,10 @@ class StoreDB:
             hops = int(updates["max_hops"])
             check(0 <= hops <= 8, "El límite de relevos entre agentes debe estar entre 0 y 8")
             prefs["max_hops"] = hops
+        if "autonomous_cycles" in updates:
+            cycles = int(updates["autonomous_cycles"])
+            check(cycles == -1 or 0 <= cycles <= 10, "Los ciclos autónomos deben ser -1 (continuo) o estar entre 0 y 10")
+            prefs["autonomous_cycles"] = cycles
         with self.db:
             self.db.execute(
                 "insert into settings values('prefs',?) on conflict(key) do update set value=excluded.value",
@@ -297,10 +308,24 @@ class StoreDB:
     def preferred_agent_provider(self):
         """Use paid providers when selected in preferences."""
         prefs = self.get_prefs()
-        dp = prefs.get("default_provider", "auto")
+        dp = prefs.get("default_provider", "openai")
         if dp != "auto":
             return dp
         return "free"
+
+    def github_push_grant(self, common):
+        row = self.db.execute("select value from settings where key=?", ("github-team-push:" + common,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def set_github_push_grant(self, common, *, repo=None, login=None, grant_id=None, merge=False):
+        key = "github-team-push:" + common
+        grant = {"repo": repo, "login": login, "id": grant_id or uid(), "merge": merge is True} if repo and login else None
+        with self.db:
+            if grant:
+                self.db.execute("insert or replace into settings values(?,?)", (key, json.dumps(grant)))
+            else:
+                self.db.execute("delete from settings where key=?", (key,))
+        return grant
 
     def assigned_members(self):
         frozen = set()
@@ -665,9 +690,9 @@ class StoreDB:
 
     # --- Agent Roster Management ---
 
-    def member(self, name, profile, provider="free", alias="DEFAULT", model="auto", instructions="", *, avatar="", color="", custom_url=""):
+    def member(self, name, profile, provider=None, alias="DEFAULT", model="auto", instructions="", *, avatar="", color="", custom_url=""):
         alias = (alias or "DEFAULT").strip().upper()
-        provider = (provider or "free").strip().lower()
+        provider = (provider or self.preferred_agent_provider()).strip().lower()
         connection(provider, alias)
         model = (model or PROVIDER_CATALOG.get(provider, {}).get("default_model") or "auto").strip()
         instructions = (instructions or f"Especialista con perfil {profile}. Colabora de forma clara y rigurosa.").strip()
@@ -897,6 +922,16 @@ class Room:
             (self.id, limit),
         ).fetchall()
         return [dict(id=i, **json.loads(body)) for i, body in reversed(rows)]
+
+    def queue_github_delivery(self, *, sha, base, target, task, writers):
+        """Called by the local workflow only after the independent close is verified."""
+        grant = self.store.github_push_grant(self.d["common"])
+        if not grant or not writers or sha == base:
+            return
+        waiting = self.d.setdefault("github_deliveries", [])
+        if not any(row["sha"] == sha for row in waiting):
+            waiting.append(dict(grant=grant, sha=sha, base=base, source_branch=target, task=task, writers=writers))
+            self.save()
 
     def attach(self, mid):
         name = self.store.members[mid]["name"].casefold()
@@ -1194,11 +1229,19 @@ class Room:
             Proof(self.root, None, self.status()["target"]).integrated(t["head"])
         if not self.d["work"]["turn"]:
             self.claim()
-        return self.finish(
+        w = self.d["work"]
+        result = self.finish(
             "Alcance y criterios confirmados desde el grupo."
             if t["phase"] == "define"
             else "Integración verificada por Git desde el grupo."
         )
+        if t["phase"] == "close" and not self.d["remote"]:
+            closure = result["last_closure"]
+            if closure["integrated"] == closure["approved"] == t["head"]:
+                writers = [self.store.members[mid]["name"] for role in t["plan"]["execute"]
+                           if (mid := w["bindings"].get(role)) in self.store.members]
+                self.queue_github_delivery(sha=t["head"], base=t["base"], target=result["target"], task=t["id"], writers=writers)
+        return result
 
     def apply(self):
         d, w, job = self.d, self.d["work"], self.d["job"]

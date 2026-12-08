@@ -12,6 +12,27 @@ else:
 class AgentProfilesUI(unittest.TestCase):
     run_ui = test_ui_auto.WorkInterface.run_ui
 
+    def test_visible_summary_distinguishes_live_configured_and_recorded_models(self):
+        self.run_ui(r"""
+const r = S.room = testRoom, el = id => document.getElementById(id);
+r.members = [{id:'a', name:'Iria', profile:'backend', provider:'openai', model:'auto'},
+             {id:'b', name:'Teo', profile:'review', provider:'ollama', model:'local-2'}];
+S.catalog_profiles = {backend:'Backend', review:'Revisión'};
+r.live = {active:true,mid:'a',name:'Iria',stage:'preparando cambios',provider:'hermes',model:'modelo-del-turno',queued:['Teo']};
+const summaries = () => { drawTeam(r); return [...el('drawerMembers').innerHTML.matchAll(/<summary[^>]*>([\s\S]*?)<\/summary>/g)].map(m => m[1]); };
+let [iria, teo] = summaries();
+assert.match(iria,/Iria[\s\S]*Backend[\s\S]*preparando cambios[\s\S]*Hermes · modelo-del-turno/);
+assert.match(teo,/En cola[\s\S]*Ollama · local-2/);
+r.live.model = ''; assert.match(summaries()[0], /Modelo por confirmar/);
+r.live = {active:false}; [iria, teo] = summaries();
+assert.match(iria, /Sin actividad[\s\S]*OpenAI · Auto/); assert.doesNotMatch(teo, /En cola/);
+r.files = [{path:'src/app.py'}];
+const msg = renderEventHtml({id:2,member:'a',author:'Iria',profile:'backend',text:'Entrega en `src/app.py`, no en `no-existe.py`',provider:'openrouter',model:'vendor/original:free'});
+assert.match(msg,/OpenRouter · vendor\/original:free/); assert.doesNotMatch(msg,/OpenAI · Auto/);
+assert.match(msg,/class="file-link" data-path="src\/app.py"/);
+assert.doesNotMatch(msg,/data-path="no-existe.py"/);
+""")
+
     def test_project_role_and_connection_are_visible_and_editable(self):
         self.run_ui(r"""
 const el = id => document.getElementById(id);

@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from .gitops import canonical, git
 from .store import check, safe
@@ -77,6 +77,18 @@ def _api(endpoint, fields):
         return json.loads(raw)
     except (ValueError, UnicodeError):
         raise ValueError("GitHub devolvió una respuesta que no se pudo verificar.") from None
+
+
+def _write_api(method, endpoint, fields):
+    gh = shutil.which("gh")
+    check(gh, "Instala GitHub CLI y reinicia Dot Chat.")
+    params = [item for key, value in fields.items() for item in ("--raw-field", key + "=" + value)]
+    with tempfile.TemporaryDirectory(prefix="dotchat-gh-amp-") as tmp:
+        raw = _run([gh, "api", "--hostname", "github.com", "--method", method, endpoint, *params], tmp)
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise ValueError("GitHub no confirmó la operación del pull request.") from None
 
 
 def _identity(expected=None):
@@ -177,6 +189,17 @@ def _origin(root):
     check(push[0].lower().startswith(_PREFIXES) and repo.casefold() == _name(push[0]).casefold(),
           "El destino de publicación de origin es distinto.")
     return repo
+
+
+def linked_repository(root):
+    """Display identity from the local fetch URL; never consult gh or expose a raw remote."""
+    try:
+        urls = git(root, "remote", "get-url", "--all", "origin").splitlines()
+        if len(urls) == 1 and isinstance(urls[0], str) and urls[0].lower().startswith(_PREFIXES):
+            return _name(urls[0])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return None
 
 
 def clone(repo, directory, *, login=None):
@@ -291,13 +314,93 @@ def publish(root, *, repo, sha, branch, source_branch, login):
     check(local and local["repo"].casefold() == _name(repo).casefold() and sha == local["sha"]
           and source_branch == local["branch"], "Cambió el repositorio, la rama o la versión. Vuelve a comprobarlo.")
     check(not local["dirty"], "Guarda y confirma los cambios locales antes de publicar.")
-    info = {**local, **metadata(repo)}
+    def recheck():
+        check(_local(root) == local, "Cambió la copia local antes de publicar.")
+
+    return _publish(root, {**local, **metadata(repo)}, sha, branch, login, recheck=recheck)
+
+
+def delivery_branch(sha):
+    return "dotchat/entrega-" + sha[:16]
+
+
+def publish_delivery(root, *, repo, sha, base, source_branch, login, authorized):
+    """Ship only the exact delivery reviewed by a separate participant."""
+    check(_SHA.fullmatch(sha) and _SHA.fullmatch(base) and sha != base, "Versión de entrega no válida.")
+    check(not source_branch.casefold().startswith(("team-state", "chat/")), "Rama de código no válida.")
+    git(root, "check-ref-format", "refs/heads/" + source_branch)
+    authorized()
+    check(login and _identity(login), "Comprueba la sesión de GitHub.")
+
+    def recheck():
+        canonical(root)
+        check((_origin(root) or "").casefold() == _name(repo).casefold(), "Cambió el repositorio autorizado.")
+        authorized()
+
+    recheck()
+    return _publish(root, {**metadata(repo), "branch": source_branch}, sha, delivery_branch(sha), login,
+                    recheck=recheck, reviewed_base=base)
+
+
+def merge_reviewed_delivery(root, *, repo, sha, base, source_branch, login, authorized):
+    """Merge the exact reviewed delivery through a same-repository GitHub PR."""
+    check(_SHA.fullmatch(sha) and _SHA.fullmatch(base) and sha != base, "SHA de entrega no válido.")
+    check(source_branch and source_branch.casefold() != "team-state" and not source_branch.startswith(("chat/", "dotchat/")),
+          "La rama de destino no admite merge de entregas.")
+    git(root, "check-ref-format", "refs/heads/" + source_branch)
+    info = metadata(repo)
+    repo = info["repo"]
+    check(info["can_push"], "La cuenta conectada no tiene permisos para integrar en GitHub.")
+    branch = delivery_branch(sha)
+    check(branch != source_branch, "La rama de entrega no puede ser el destino.")
+    prefix = "repos/" + repo
+
+    def recheck():
+        check((_origin(root) or "").casefold() == repo.casefold(), "Cambió el origen de GitHub de la sala.")
+        _identity(login)
+        authorized()
+
+    recheck()
+    query = urlencode({"head": repo.split("/")[0] + ":" + branch, "base": source_branch, "state": "all"})
+    matches = _api(prefix + "/pulls?" + query, "[.[].number]")
+    check(isinstance(matches, list) and len(matches) <= 1, "Hay más de un PR para esa entrega. Revísalos en GitHub.")
+    if matches:
+        number = matches[0]
+    else:
+        recheck()
+        created = _write_api("POST", prefix + "/pulls", {"title": "Dot Chat · Entrega revisada " + sha[:10],
+                             "head": branch, "base": source_branch, "body": "Commit revisado por el equipo de Dot Chat: `" + sha + "`."})
+        number = created.get("number")
+    check(type(number) is int and number > 0, "GitHub no confirmó el número del PR.")
+    path = f"{prefix}/pulls/{number}"
+    pr = _api(path, "{head:{sha:.head.sha,ref:.head.ref,repo:.head.repo.full_name},"
+              "base:{ref:.base.ref,repo:.base.repo.full_name},state,merged,draft,mergeable_state,merge_commit_sha}")
+    check(pr["head"] == {"sha": sha, "ref": branch, "repo": repo} and pr["base"] == {"ref": source_branch, "repo": repo},
+          "El PR no coincide con el repositorio, destino y commit que revisó el equipo.")
+    report = {"number": number, "merged": bool(pr["merged"]), "url": f"https://github.com/{repo}/pull/{number}"}
+    if report["merged"]:
+        return report
+    if pr["state"] != "open" or pr["draft"]:
+        return {**report, "detail": "El PR está cerrado o en borrador."}
+    if pr["mergeable_state"] != "clean":
+        return {**report, "detail": "GitHub aún no autoriza el merge. Comprueba revisiones, checks o conflictos del PR."}
+    current = _api(prefix + "/git/ref/heads/" + quote(source_branch, safe="/"), ".object.sha")
+    if current != base:
+        return {**report, "detail": "La rama de destino avanzó desde la revisión. Actualiza la base y vuelve a revisar."}
+    recheck()
+    result = _write_api("PUT", path + "/merge", {"sha": sha, "merge_method": "merge"})
+    return {**report, "merged": bool(result.get("merged")),
+            **({} if result.get("merged") else {"detail": "GitHub no confirmó el merge de este PR."})}
+
+
+def _publish(root, info, sha, branch, login, *, recheck, reviewed_base=None):
     check(info["can_push"], "Tu cuenta no tiene permiso de escritura en este repositorio.")
     check(info["default_branch"] and info["default_branch"].casefold() != "team-state",
           "El repositorio necesita una rama inicial con código.")
     dst = _branch(branch, info)
     url = info["url"] + ".git"
-    src, default = ("refs/heads/" + b for b in (source_branch, info["default_branch"]))
+    src, default = ("refs/heads/" + b for b in (info["branch"], info["default_branch"]))
+    previous = "refs/heads/" + delivery_branch(reviewed_base) if reviewed_base else dst
     objects = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects")).resolve(strict=True)
     check(not re.search(r"[\r\n]", str(objects)), "La ruta de objetos de Git no es compatible.")
     with tempfile.TemporaryDirectory(prefix="dotchat-publish-") as tmp:
@@ -307,13 +410,23 @@ def publish(root, *, repo, sha, branch, source_branch, login):
         alternates = Path(tmp) / "objects" / "info" / "alternates"
         alternates.parent.mkdir(exist_ok=True)
         alternates.write_bytes(os.fsencode(objects.as_posix()) + b"\n")
-        heads = _remote_heads(tmp, login, url, src, default, dst)
+        heads = _remote_heads(tmp, login, url, src, default, dst, previous)
+        result = dict(repo=info["repo"], branch=branch, sha=sha, url=info["url"] + "/tree/" + quote(branch),
+                      compare_url=info["url"] + "/compare/" + quote(info["default_branch"]) + "..." + quote(branch))
+        if reviewed_base and heads.get(dst) == sha:
+            return result  # The prior push completed, even if its local receipt was lost.
         check(dst not in heads, "Esa rama ya existe. Elige otro nombre.")
         base = heads.get(src) or heads.get(default)
         check(base, "No se pudo comprobar la rama de origen en GitHub.")
+        if reviewed_base:
+            if base != reviewed_base:
+                check(heads.get(previous) == reviewed_base,
+                      "La base revisada aún no está en GitHub. Sincroniza la rama o publica primero la entrega anterior.")
+                git(tmp, "merge-base", "--is-ancestor", base, reviewed_base)
+            base = reviewed_base
         _check_commits(tmp, base, sha)
-        check(_local(root) == local, "Cambió la copia local antes de publicar.")
         _identity(login)
+        recheck()
         try:
             # An empty expected value is an atomic create-only lease, even if a
             # concurrent writer creates a branch that is an ancestor of our SHA.
@@ -322,5 +435,4 @@ def publish(root, *, repo, sha, branch, source_branch, login):
             check(_remote_heads(tmp, login, url, dst).get(dst) == sha, "Versión remota inesperada.")
         except ValueError:
             raise ValueError("No se pudo confirmar la publicación. Comprueba la rama en GitHub antes de repetir.") from None
-    return dict(repo=info["repo"], branch=branch, sha=sha, url=info["url"] + "/tree/" + quote(branch),
-                compare_url=info["url"] + "/compare/" + quote(info["default_branch"]) + "..." + quote(branch))
+    return result

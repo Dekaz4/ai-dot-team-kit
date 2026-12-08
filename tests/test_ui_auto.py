@@ -8,6 +8,46 @@ from dotchat.web_assets import render_html
 
 @unittest.skipUnless(shutil.which("node"), "Las comprobaciones de la interfaz requieren Node")
 class WorkInterface(unittest.TestCase):
+    def test_new_project_shows_specialists_in_reserve_and_a_product_next_step(self):
+        self.run_ui(r"""
+const r=S.room=testRoom;
+r.engine='paperclip'; r.work=null; r.kit_status.task=null;
+r.paperclip={
+  specialist_profiles:[{name:'Especialista · Producto',role:'Producto',profile_id:'product',planned:true,provider:'hermes',model:'auto'}],
+  next_step:{kind:'discovery',title:'Descubrir qué construir',detail:'Producto e Ingeniería compararán opciones.'}
+};
+drawTeam(r);
+const roster=document.getElementById('drawerMembers').innerHTML;
+assert.match(roster,/Producto[\s\S]*En reserva/);
+assert.match(roster,/data-profile="product"/);
+assert.match(workPanel(r,false),/Continuar con el equipo/);
+assert.doesNotMatch(workPanel(r,true),/Continuar con el equipo/);
+""")
+
+    def test_paperclip_decision_is_in_the_drawer_and_internal_debate_is_opt_in(self):
+        self.run_ui(r"""
+const r=S.room=testRoom;
+r.engine='paperclip'; r.work=null; r.kit_status.task=null;
+r.paperclip={proposal:{title:'Mejora <documento>',path:'README.md',important:true,
+  revision:'a'.repeat(40),based_on:42,criteria:['Comprobar el resultado'],detail:'Alcance importante'},
+  specialist_profiles:[{name:'Especialista de Producto',profile_id:'product',role:'Producto',provider:'hermes',model:'Auto',status:'error',detail:'Saldo insuficiente (HTTP 402)'}]};
+r.usage={count:0,tokens:0,reserved:0}; r.limits={calls:10,output:1500,total:15000};
+renderRoom(false);
+assert.match(document.getElementById("drawerWorkBox").innerHTML, /Tu decisión.*cambio importante/);
+assert.match(document.getElementById("drawerMembers").innerHTML, /Especialista de Producto[\s\S]*Saldo insuficiente \(HTTP 402\)/);
+assert.match(workPanel(r,false), /Aprobar e iniciar/);
+assert.match(workPanel(r,false), /&lt;documento&gt;/);
+assert.doesNotMatch(workPanel(r,true), /Aprobar e iniciar/);
+const reply={id:33,author:'Nico',member:'nico',text:'Discusión interna',internal_coordination:true};
+assert.equal(renderEventHtml(reply), '');
+S.showTechLogs=true;
+assert.match(renderEventHtml(reply), /Discusión interna/);
+let sent;
+paperclipAction=async (kind, payload)=>{sent=[kind,payload]};
+await startPaperclipProposal({disabled:false});
+assert.deepEqual(sent,['start-proposal',{revision:'a'.repeat(40),event_id:42}]);
+""")
+
     def test_comparison_and_delegated_search(self):
         self.run_ui(r"""
 const r = S.room = testRoom;
@@ -222,7 +262,7 @@ S.budget = {spent_usd:3.125,cached_tokens:150};
 renderDrawer(r);
 assert.match(input("drawerUsage").innerHTML, /Gasto total estimado/);
 assert.match(input("drawerUsage").innerHTML, /\$3\.1250/);
-assert.match(input("drawerUsage").innerHTML, /23000/);
+assert.match(input("roundDetails").innerHTML, /Tokens de la ronda.*23000/);
 assert.doesNotMatch(input("drawerUsage").innerHTML, /Margen estimado|Gasto estimado del mes|Coste de la sala/);
 assert.equal(input("btnOpenLimits").disabled, false);
 assert.equal(input("btnNewDebateDrawer").disabled, true);

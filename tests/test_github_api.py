@@ -54,6 +54,7 @@ class GitHubAPI(unittest.TestCase):
         self.assertEqual(self.backend.active_room_id, room.id)
         self.assertEqual(Path(room.root), self.repo)
         self.assertEqual(active["name"], self.identity["repo"])
+        self.assertEqual(active["github_repo"], self.identity["repo"])
         self.assertTrue(active["members"])
         self.assertTrue(active["team"])
         self.assertIn("api.py", [entry["path"] for entry in active["files"]])
@@ -62,7 +63,7 @@ class GitHubAPI(unittest.TestCase):
 
     def test_session_required_and_writes_serialized_even_on_failure(self):
         with patch.object(self.backend, "github_request") as request:
-            for action in ("status", "repos", "clone", "publish", "login"):
+            for action in ("status", "repos", "clone", "publish", "login", "team-push", "team-merge", "retry-merge"):
                 self.post(action, 403, authenticated=False)
             request.assert_not_called()
         with patch.object(github, "clone", side_effect=ValueError("Sin conexión")) as clone:
@@ -93,7 +94,9 @@ class GitHubAPI(unittest.TestCase):
             self.assertIsNone(self.post("status")["project"])
             project.assert_not_called()
             response = self.post("status", room_id=room.id)
-            self.assertEqual(response, {"account": identity, "project": self.identity})
+            self.assertEqual(response["project"], self.identity)
+            self.assertEqual(response["account"], identity)
+            self.assertFalse(response["team_push"]["enabled"])
             project.assert_called_once_with(room.root)
             project.side_effect = ValueError("internal details")
             response = self.post("status", room_id=room.id)
@@ -103,6 +106,48 @@ class GitHubAPI(unittest.TestCase):
         with patch.object(github, "repositories", return_value=page) as repos:
             self.assertEqual(self.post("repos", query="demo", page=2), page)
             repos.assert_called_once_with("demo", 2)
+
+    def test_team_push_grant_is_bound_to_account_and_shared_only_with_same_repo_rooms(self):
+        room = self.clone()
+        another_room = self.db.create_chat_for_project(self.repo, engine="dotkit", attach_starter_team=False)
+        with patch.object(github, "project", return_value={**self.identity, "can_push": False}) as project:
+            self.post("team-push", 400, room_id=room.id, enabled=True, **self.identity)
+            project.return_value["can_push"] = True
+            self.post("team-push", 400, room_id=room.id, enabled=True, **{**self.identity, "login": "otro"})
+            self.assertEqual(self.post("team-push", room_id=room.id, enabled=True, **self.identity), {"enabled": True})
+            grant = self.db.github_push_grant(another_room.d["common"])
+            self.assertEqual({k: grant[k] for k in self.identity}, self.identity)
+            self.assertIsNone(self.db.github_push_grant(str(self.repo.parent)))
+            self.assertEqual(self.post("team-merge", room_id=another_room.id, enabled=True), {"merge": True})
+            merged_grant = self.db.github_push_grant(room.d["common"])
+            self.assertTrue(merged_grant["merge"])
+            self.assertEqual(merged_grant["id"], grant["id"])
+            self.post("retry-merge", 400, room_id=room.id, sha="b" * 40)
+            project.side_effect = OSError("Fuera de línea")
+            self.assertEqual(self.post("team-push", room_id=another_room.id, enabled=False), {"enabled": False})
+            self.assertIsNone(self.db.github_push_grant(room.d["common"]))
+
+    def test_delivery_worker_keeps_a_receipt_and_revocation_stops_queued_delivery(self):
+        room = self.clone()
+        sha = "a" * 40
+
+        def push(_, *, authorized, **args):
+            authorized()
+            return dict(repo=args["repo"], branch=github.delivery_branch(args["sha"]))
+
+        with patch.object(github, "publish_delivery", side_effect=push) as send:
+            for allowed, revision in ((True, sha), (False, "b" * 40)):
+                self.db.set_github_push_grant(room.d["common"], **self.identity)
+                room.queue_github_delivery(sha=revision, base="c" * 40, target="main", task="CHAT-1", writers=["Iria"])
+                if not allowed:
+                    self.db.set_github_push_grant(room.d["common"])
+                self.backend._push_reviewed_delivery(room)
+                self.assertTrue(self.backend.github_write.acquire(timeout=5))
+                self.backend.github_write.release()
+                self.assertEqual(room.d["github_deliveries"], [])
+                self.assertEqual(room.d["github_last_push"]["ok"], allowed)
+                self.assertEqual(room.events()[-1]["github_delivery"]["sha"], revision)
+            self.assertEqual(send.call_count, 2)
 
     def test_publish_requires_idle_room_and_exact_observed_version(self):
         room = self.clone()

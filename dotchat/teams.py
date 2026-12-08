@@ -405,7 +405,7 @@ def ensure_team(store, room):
     if status["task"] or status["paused"] or any(room.d.get(k) for k in ("job", "blocked", "pending", "queue", "work")):
         return chosen
     connection = None
-    if len(profiles) > len(chosen) >= 2 and store.get_prefs()["default_provider"] == "auto":
+    if len(profiles) > len(chosen) >= 2 and store.get_prefs()["default_provider"] in ("auto", "openai"):
         assigned_connections = {(store.members[mid]["provider"], store.members[mid]["alias"]) for mid in chosen.values()}
         if len(assigned_connections) == 1:
             provider, alias = next(iter(assigned_connections))

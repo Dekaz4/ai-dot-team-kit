@@ -141,12 +141,20 @@ def apply_isolated_patch(
     expected_head=None,
     commit_message="dotkit isolated delivery",
     rejected_trees=(),
+    create=False,
 ):
     """Apply a structured patch in an isolated Git index without modifying the user's checkout."""
     scope = list(allowed_paths) if allowed_paths is not None else [path]
     check(path in scope, "El parche apunta a un archivo fuera del alcance autorizado: " + str(path))
     parent_sha = expected_head or base_sha
-    base_code = read_blob(repo, parent_sha, path)
+    if create:
+        check(valid_scope_path(path) and scope == [path] and parent_sha == base_sha and SHA.fullmatch(base_sha),
+              "La creación solo se permite para el archivo autorizado sobre su base inicial.")
+        check(not run_git(repo, "ls-tree", parent_sha, "--", path), "El archivo autorizado para crear ya existe.")
+        check(isinstance(content, str) and edits is None, "Para crear el archivo se necesita content completo, sin edits.")
+        base_code = ""
+    else:
+        base_code = read_blob(repo, parent_sha, path)
     if edits is not None and content is None:
         new_code = apply_structured_edits(base_code, edits)
     elif isinstance(content, str):
@@ -160,7 +168,7 @@ def apply_isolated_patch(
         index = Path(tmp) / "index"
         run_git(repo, "read-tree", parent_sha, index=index)
         oid = run_git(repo, "hash-object", "-w", "--stdin", data=new_code.encode("utf-8"))
-        run_git(repo, "update-index", "--cacheinfo", "100644", oid, path, index=index)
+        run_git(repo, "update-index", *(["--add"] if create else []), "--cacheinfo", "100644", oid, path, index=index)
         tree = run_git(repo, "write-tree", index=index)
         check(tree not in set(rejected_trees), "El contenido coincide con una entrega ya rechazada")
         sha = run_git(repo, "commit-tree", tree, "-p", parent_sha, "-m", commit_message)

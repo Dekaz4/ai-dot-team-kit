@@ -12,6 +12,44 @@ AGENTS = f"/api/companies/{COMPANY}/agents"
 
 
 class PaperclipAgentSyncTests(unittest.TestCase):
+    def test_company_coordinator_becomes_primary_without_changing_the_reviewers_role(self):
+        client = PaperclipClient()
+        reviewer = "00000000-0000-4000-8000-000000000002"
+        coordinator = "00000000-0000-4000-8000-000000000003"
+        other = "00000000-0000-4000-8000-000000000004"
+        agents = {reviewer: {"id": reviewer, "name": "Brais", "role": "qa", "metadata": {"source": "dotchat", "profile_id": "review"}},
+                  other: {"id": other, "name": "Otro", "role": "engineer"}}
+        primary = {"primaryAgentId": reviewer}
+        preference_path = f"/api/companies/{COMPANY}/primary-agent/me"
+
+        def request(method, path, body=None, **_):
+            if path == preference_path:
+                if method == "PUT":
+                    primary.update(body)
+                return primary.copy()
+            if path == AGENTS:
+                if method == "GET":
+                    return {"items": list(agents.values())}
+                self.assertNotIn(coordinator, agents)
+                agents[coordinator] = {**body, "id": coordinator, "status": "active"}
+                return agents[coordinator]
+            self.assertEqual((method, path, body), ("PATCH", f"/api/agents/{reviewer}", {"reportsTo": coordinator}))
+            agents[reviewer].update(body)
+            return agents[reviewer]
+
+        with patch.object(client, "_request_json", side_effect=request) as calls:
+            result = client.configure_dotchat_coordinator(company_id=COMPANY)
+            self.assertEqual(result, {"id": coordinator, "name": "MASTER IA", "assigned": 1, "primary": True})
+            self.assertEqual(agents[reviewer]["role"], "qa")
+            self.assertNotIn("reportsTo", agents[other])
+            self.assertEqual(primary["primaryAgentId"], coordinator)
+            self.assertEqual(agents[coordinator]["role"], "ceo")
+            self.assertFalse(agents[coordinator]["runtimeConfig"]["heartbeat"]["enabled"])
+            self.assertTrue(agents[coordinator]["adapterConfig"]["readOnly"])
+            calls.reset_mock()
+            self.assertEqual(client.configure_dotchat_coordinator(company_id=COMPANY)["assigned"], 0)
+            self.assertTrue(all(c.args[0] == "GET" for c in calls.call_args_list))
+
     def test_room_scope_and_updated_roster_fields(self):
         client = PaperclipClient()
         hermes = SimpleNamespace(base_url="http://127.0.0.1:8642", api_key="fixture-key")

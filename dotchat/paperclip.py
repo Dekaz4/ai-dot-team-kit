@@ -12,6 +12,7 @@ from .hermes import validate_private_hermes_url
 from .providers import NoRedirect, validate_service_url
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+MASTER_MODEL = "gpt-6.2-astra"
 
 _ROLE_MAP = {
     "review": "qa",
@@ -110,7 +111,39 @@ def _agent_shortname_conflict(exc):
     return exc.kind == "conflict" and "shortname" in str(exc).casefold() and "already in use" in str(exc).casefold()
 
 
+def _agent_update_needed(existing_agent, update_payload):
+    """Compare material non-secret fields before issuing redundant PATCH calls."""
+    if not isinstance(existing_agent, dict) or not isinstance(update_payload, dict):
+        return True
+    for field in ("name", "role", "title", "capabilities", "adapterType"):
+        if field in update_payload and existing_agent.get(field) != update_payload.get(field):
+            return True
+    if "reportsTo" in update_payload and existing_agent.get("reportsTo") != update_payload.get("reportsTo"):
+        return True
+    want_meta = update_payload.get("metadata")
+    have_meta = existing_agent.get("metadata")
+    if isinstance(want_meta, dict):
+        if not isinstance(have_meta, dict):
+            return True
+        for k, v in want_meta.items():
+            if have_meta.get(k) != v:
+                return True
+    want_ac = update_payload.get("adapterConfig")
+    have_ac = existing_agent.get("adapterConfig")
+    if isinstance(want_ac, dict):
+        if not isinstance(have_ac, dict):
+            return True
+        for k, v in want_ac.items():
+            if k in ("apiKey", "api_key"):
+                continue
+            if have_ac.get(k) != v:
+                return True
+    return False
+
+
 def _native_role(profile_id, role_kind="execute"):
+    if role_kind == "coordinator":
+        return "ceo"
     if role_kind == "verify":
         return "qa"
     key = str(profile_id or "").strip().lower()
@@ -118,6 +151,14 @@ def _native_role(profile_id, role_kind="execute"):
         if token in key:
             return mapped
     return "engineer"
+
+
+def _company_coordinator(agents, company_id):
+    return next((a for a in agents if isinstance(a, dict) and a.get("role") == "ceo" and _is_uuid(a.get("id"))
+                 and (a.get("metadata") or {}).get("source") == "dotchat"
+                 and (a.get("metadata") or {}).get("role_kind") == "coordinator"
+                 and (a.get("metadata") or {}).get("dotchat_room_id") == f"dotchat-company:{company_id}"
+                 and a.get("status") not in ("pending_approval", "terminated", "archived")), None)
 
 
 class PaperclipClient:
@@ -327,6 +368,8 @@ class PaperclipClient:
             return synced
 
         items = listed.get("items") if isinstance(listed.get("items"), list) else listed.get("agents", [])
+        coordinator = _company_coordinator(items, cid)
+        is_coordinator = spec.get("role_kind") == "coordinator"
         for ag in items:
             if not isinstance(ag, dict):
                 continue
@@ -335,6 +378,12 @@ class PaperclipClient:
                     and meta.get("dotchat_identity") == identity and ag.get("id")):
                 agent_path = f"/api/agents/{quote(str(ag['id']), safe='')}"
                 update = {**fields, "metadata": {**meta, **metadata}}
+                if is_coordinator:
+                    update["reportsTo"] = None
+                elif coordinator and not ag.get("reportsTo"):
+                    update["reportsTo"] = coordinator["id"]
+                if not _agent_update_needed(ag, update):
+                    return self._synced_agent(ag)
                 try:
                     updated = self._request_json("PATCH", agent_path, update)
                 except PaperclipError as exc:
@@ -347,6 +396,10 @@ class PaperclipClient:
                 return self._synced_agent(agent)
 
         create = {**fields, "budgetMonthlyCents": 0, "metadata": metadata}
+        if is_coordinator:
+            create["runtimeConfig"] = {"heartbeat": {"enabled": False, "maxConcurrentRuns": 1}}
+        elif coordinator:
+            create["reportsTo"] = coordinator["id"]
         try:
             created = self._request_json("POST", collection, create, idempotency_key=idem_key)
         except PaperclipError as exc:
@@ -357,6 +410,48 @@ class PaperclipClient:
             created = self._request_json("POST", collection, create, idempotency_key=idem_key + ":alias")
         agent = created.get("agent") if isinstance(created.get("agent"), dict) else created
         return self._synced_agent(agent, created)
+
+    def configure_dotchat_coordinator(self, *, company_id="", hermes_url="http://127.0.0.1:8642", hermes_key=""):
+        """Represent the local coordinator in native Paperclip and select it for the current board user."""
+        cid = self.ensure_company(company_id)
+        if not _is_uuid(cid):
+            raise PaperclipError("invalid", "Se necesita una compañía de Paperclip nativo para configurar MASTER IA.")
+        root = f"/api/companies/{cid}"
+        preference = self._request_json("GET", root + "/primary-agent/me")
+        listed = self._request_json("GET", root + "/agents")
+        agents = listed.get("items") if isinstance(listed.get("items"), list) else listed.get("agents", [])
+        coordinator = _company_coordinator(agents, cid)
+        if not coordinator or (coordinator.get("adapterConfig") or {}).get("model") != MASTER_MODEL:
+            spec = dict(profile_id="master-ia", room_id=f"dotchat-company:{cid}", name="MASTER IA",
+                        role_kind="coordinator", role="Coordinación de Dot Chat",
+                        responsibility="Coordina las asignaciones, consultas y relevos. Los revisores conservan su dictamen independiente.",
+                        **hermes_gateway_adapter_config(
+                            hermes_url, MASTER_MODEL, {"read_only": True, "tools": ["read_only"]},
+                            api_key=hermes_key, paperclip_url=self.base_url,
+                            instructions=("Representas a MASTER IA en Paperclip. Explica el flujo y consulta el contexto disponible. "
+                                          "Los turnos y cambios de los repositorios se coordinan desde Dot Chat; no crees tareas "
+                                          "paralelas ni afirmes que se ha ejecutado trabajo.")))
+            synced = self.sync_agent(cid, spec)
+            if synced.get("approval_required"):
+                raise PaperclipError("approval", "Paperclip dejó el alta de MASTER IA pendiente. Apruébala en Paperclip y vuelve a intentarlo.")
+            coordinator = synced.get("agent") or {}
+            coordinator["id"] = synced["agent_id"]
+        coordinator_id = coordinator["id"]
+        if not _is_uuid(coordinator_id):
+            raise PaperclipError("uncertain", "Paperclip no confirmó la identidad nativa de MASTER IA.")
+        assigned = 0
+        for agent in agents:
+            meta = agent.get("metadata") or {}
+            if (agent.get("id") != coordinator_id and _is_uuid(agent.get("id")) and meta.get("source") == "dotchat"
+                    and (meta.get("dotchat_room_id") or meta.get("profile_id")) and meta.get("role_kind") != "coordinator" and not agent.get("reportsTo")
+                    and agent.get("status") not in ("terminated", "archived")):
+                self._request_json("PATCH", f"/api/agents/{agent['id']}", {"reportsTo": coordinator_id})
+                assigned += 1
+        if preference.get("primaryAgentId") != coordinator_id:
+            updated = self._request_json("PUT", root + "/primary-agent/me", {"primaryAgentId": coordinator_id})
+            if updated.get("primaryAgentId") != coordinator_id:
+                raise PaperclipError("uncertain", "Paperclip no confirmó el agente principal.")
+        return {"id": coordinator_id, "name": "MASTER IA", "assigned": assigned, "primary": True}
 
     def _synced_agent(self, agent, response=None):
         response = response or {}

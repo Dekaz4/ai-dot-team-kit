@@ -536,6 +536,7 @@ def receive(room, result):
         key="msg-" + job["run"],
         run=job["run"],
         member=m["id"],
+        profile=m.get("profile", ""),
         provider=used_provider,
         model=used_model,
         route_tier=job.get("route_tier"),

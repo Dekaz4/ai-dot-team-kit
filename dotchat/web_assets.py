@@ -1,12 +1,14 @@
-"""Modern Telegram/WhatsApp-inspired UI assets for Dot Chat (zero external runtime dependencies)."""
+"""Dot Chat project workspace, served entirely by the local desktop backend."""
+import json
+
 from .github_ui import GITHUB_CSS, GITHUB_HTML, GITHUB_JS
 from .personal_ui import DOT_CSS, DOT_HTML, DOT_JS
 
 
 _THEME_LABELS = {
-    "pastel": "✨ Pastel",
-    "telegram": "💙 Telegram",
-    "dark": "🌙 Oscuro",
+    "pastel": "Claro",
+    "telegram": "Telegram",
+    "dark": "Oscuro",
 }
 
 
@@ -25,35 +27,35 @@ HTML_TEMPLATE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Dot Chat ✨ · AI Team Messenger</title>
+<title>Dot Chat · Espacio de proyecto</title>
 <style>
 :root, [data-theme="pastel"] {
-  --bg-app: #f7f2f8;
-  --sidebar-bg: #ffffff;
-  --sidebar-hover: #f9f3fc;
-  --sidebar-active: linear-gradient(135deg, #f5e6ff 0%, #ffe4ef 100%);
-  --header-bg: linear-gradient(135deg, #ffd6e8 0%, #e8d3ff 54%, #d6d4ff 100%);
-  --header-ink: #24193c;
-  --header-sub: #4c3b71;
-  --chat-bg: #fdf9f6;
+  --bg-app: #f5f6fa;
+  --sidebar-bg: #fafbfe;
+  --sidebar-hover: #f0f2f8;
+  --sidebar-active: #ebedfc;
+  --header-bg: #ffffff;
+  --header-ink: #161c31;
+  --header-sub: #606a80;
+  --chat-bg: #f5f6fa;
   --bubble-in: #ffffff;
-  --bubble-in-ink: #1f1b2e;
-  --bubble-out: linear-gradient(135deg, #7c4dff 0%, #c850c0 50%, #ff6b81 100%);
+  --bubble-in-ink: #242c42;
+  --bubble-out: #4946bf;
   --bubble-out-ink: #ffffff;
-  --composer-bg: rgba(255, 255, 255, 0.94);
-  --input-bg: #f2eff7;
-  --send-btn: linear-gradient(135deg, #8b5cf6 0%, #ec4899 55%, #fb7185 100%);
-  --accent: #8b5cf6;
-  --accent-soft: #f3e8ff;
-  --accent-pink: #ec4899;
-  --online: #22c55e;
-  --check-read: #0ea5e9;
-  --ink: #1f1b2e;
-  --muted: #6e6685;
-  --border: rgba(139, 92, 246, 0.14);
+  --composer-bg: #ffffff;
+  --input-bg: #f4f5f9;
+  --send-btn: #4f46d3;
+  --accent: #4540b5;
+  --accent-soft: #ededff;
+  --accent-pink: #5350ca;
+  --online: #24845f;
+  --check-read: #3d62bd;
+  --ink: #161c31;
+  --muted: #606a80;
+  --border: #e1e4ed;
   --card-bg: #ffffff;
-  --shadow-bubble: 0 3px 14px rgba(42, 24, 78, 0.07);
-  --shadow-modal: 0 22px 60px rgba(31, 18, 53, 0.24);
+  --shadow-bubble: 0 1px 3px rgba(31, 39, 66, 0.04);
+  --shadow-modal: 0 16px 48px rgba(24, 29, 52, 0.18);
 }
 
 [data-theme="telegram"] {
@@ -89,18 +91,18 @@ HTML_TEMPLATE = r"""<!doctype html>
   --bg-app: #0d101b;
   --sidebar-bg: #151929;
   --sidebar-hover: #1d2237;
-  --sidebar-active: linear-gradient(135deg, #2b2250 0%, #3b1d3f 100%);
-  --header-bg: linear-gradient(135deg, #251d42 0%, #381e3c 60%, #1e2238 100%);
+  --sidebar-active: #2c2d50;
+  --header-bg: #191e30;
   --header-ink: #f8fafc;
   --header-sub: #cbd5e1;
   --chat-bg: #101320;
   --bubble-in: #1e2336;
   --bubble-in-ink: #f1f5f9;
-  --bubble-out: linear-gradient(135deg, #7c3aed 0%, #db2777 60%, #e11d48 100%);
+  --bubble-out: #453e86;
   --bubble-out-ink: #ffffff;
   --composer-bg: rgba(21, 25, 41, 0.95);
   --input-bg: #232940;
-  --send-btn: linear-gradient(135deg, #8b5cf6 0%, #ec4899 100%);
+  --send-btn: #6258cc;
   --accent: #a78bfa;
   --accent-soft: rgba(167, 139, 250, 0.16);
   --accent-pink: #f472b6;
@@ -123,6 +125,9 @@ html, body {
 }
 
 button, input, select, textarea { font-family: inherit; }
+.ui-icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.icon-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+[hidden] { display: none !important; }
 
 /* Sleek Modern Scrollbars */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -135,28 +140,30 @@ button, input, select, textarea { font-family: inherit; }
   display: flex; height: 100vh; width: 100vw; overflow: hidden;
 }
 
-/* Left Telegram/WhatsApp Chat List Sidebar */
+/* Project navigation */
 .sidebar {
-  width: 280px; min-width: 255px; background: var(--sidebar-bg);
+  width: clamp(196px, 20.5vw, 264px); flex-shrink: 0; background: var(--sidebar-bg);
   border-right: 1px solid var(--border);
   display: flex; flex-direction: column; z-index: 10;
 }
 .sidebar-top {
-  padding: 14px 16px 10px; border-bottom: 1px solid var(--border);
+  padding: 18px 14px 8px;
 }
 .brand-row {
-  display: flex; align-items: center; justify-content: space-between; margin-bottom: 11px;
+  display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px;
 }
 .brand-title {
   display: flex; align-items: center; gap: 9px; font-weight: 800; font-size: 18px; letter-spacing: -0.02em;
 }
 .brand-logo {
-  width: 34px; height: 34px; border-radius: 11px;
-  background: var(--send-btn); color: #fff;
-  display: grid; place-items: center; font-size: 17px;
-  box-shadow: 0 4px 12px rgba(139, 92, 246, 0.3);
+  color: var(--accent); display: grid; place-items: center;
 }
-.top-mini-actions { display: flex; gap: 6px; align-items: center; }
+.brand-logo .ui-icon { width: 24px; height: 24px; }
+.top-mini-actions { display: flex; gap: 2px; align-items: center; }
+.quiet-btn { display: inline-grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: 6px; color: var(--muted); background: transparent; cursor: pointer; }
+.quiet-btn:hover { color: var(--accent); background: var(--accent-soft); }
+.nav-caption { margin: 14px 16px 5px; display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.nav-caption span { font-variant-numeric: tabular-nums; }
 .icon-pill {
   border: 1px solid var(--border); background: var(--input-bg); color: var(--ink);
   border-radius: 999px; padding: 6px 10px; font-size: 12px; font-weight: 600;
@@ -173,28 +180,27 @@ button, input, select, textarea { font-family: inherit; }
   position: relative; display: flex; align-items: center;
 }
 .search-box input {
-  width: 100%; border: 1px solid transparent; background: var(--input-bg); color: var(--ink);
-  border-radius: 999px; padding: 9px 14px 9px 34px; font-size: 13.5px; outline: none;
+  width: 100%; border: 1px solid var(--border); background: var(--input-bg); color: var(--ink);
+  border-radius: 8px; padding: 9px 10px 9px 32px; font-size: 12px; outline: none;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 .search-box input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.search-icon { position: absolute; left: 12px; font-size: 13px; color: var(--muted); pointer-events: none; }
+.search-icon { position: absolute; left: 10px; color: var(--muted); pointer-events: none; display: flex; }
 
 .chat-list {
-  flex: 1; overflow-y: auto; padding: 8px;
+  flex: 1; overflow-y: auto; padding: 4px 6px;
 }
 .chat-item {
-  display: flex; align-items: center; gap: 12px; padding: 10px 12px;
-  border-radius: 16px; cursor: pointer; transition: background 0.15s, transform 0.1s;
-  margin-bottom: 3px; position: relative;
+  display: flex; width: 100%; align-items: center; gap: 9px; padding: 11px 8px;
+  font: inherit; color: inherit; text-align: left; background: transparent; border: 0; border-left: 3px solid transparent;
+  border-radius: 7px; cursor: pointer; transition: background 0.15s; margin-bottom: 2px;
 }
 .chat-item:hover { background: var(--sidebar-hover); }
-.chat-item.active { background: var(--sidebar-active); }
+.chat-item.active { background: var(--sidebar-active); border-left-color: var(--accent); }
 .chat-avatar {
-  width: 48px; height: 48px; border-radius: 50%; flex-shrink: 0;
-  background: var(--send-btn); color: #fff; font-weight: 700; font-size: 18px;
+  width: 31px; height: 31px; border-radius: 10px; flex-shrink: 0;
+  background: var(--accent-soft); color: var(--accent); font-weight: 700; font-size: 16px;
   display: grid; place-items: center; position: relative;
-  box-shadow: 0 3px 10px rgba(139, 92, 246, 0.22);
 }
 .chat-avatar .dot-online {
   position: absolute; right: 1px; bottom: 1px; width: 12px; height: 12px;
@@ -202,10 +208,10 @@ button, input, select, textarea { font-family: inherit; }
 }
 .chat-meta { flex: 1; min-width: 0; }
 .chat-row1 { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 3px; }
-.chat-name { font-weight: 700; font-size: 14.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.chat-time { font-size: 11.5px; color: var(--muted); flex-shrink: 0; margin-left: 6px; }
+.chat-name { font-weight: 650; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-time { font-size: 10px; color: var(--muted); flex-shrink: 0; margin-left: 4px; }
 .chat-preview {
-  font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: block; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .chat-preview.typing { color: var(--accent-pink); font-weight: 600; }
 .chat-badge {
@@ -218,15 +224,17 @@ button, input, select, textarea { font-family: inherit; }
   display: flex; gap: 8px;
 }
 .btn-new-project {
-  flex: 1; border: none; border-radius: 14px; padding: 11px 14px;
+  flex: 1; border: none; border-radius: 8px; padding: 11px 14px;
   background: var(--send-btn); color: #fff; font-weight: 700; font-size: 13.5px;
   cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 7px;
-  box-shadow: 0 4px 14px rgba(236, 72, 153, 0.28); transition: transform 0.12s, filter 0.15s;
+  transition: transform 0.12s, filter 0.15s;
 }
 .btn-new-project:hover { transform: translateY(-1px); filter: brightness(1.03); }
 .project-tools { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
 .project-tools button { flex:1 1 auto; min-height:34px; }
-#btnGitHub { flex:0 0 auto; border-radius:14px; padding:0 15px; }
+#btnGitHub { margin-top: 9px; display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; border: 1px solid var(--border); background: var(--card-bg); color: var(--ink); border-radius: 8px; padding: 8px 10px; font-weight: 600; font-size: 12px; cursor: pointer; }
+#btnGitHub:hover { border-color: var(--accent); }
+#btnGitHub .nav-arrow { margin-left: auto; color: var(--muted); }
 
 /* Center Conversation Area */
 .chat-stage {
@@ -234,13 +242,6 @@ button, input, select, textarea { font-family: inherit; }
   background-color: var(--chat-bg);
 }
 
-/* Pastel Organic Waves & Sparkles Wallpaper (Full-bleed seamless, inspired by Sofia screenshot) */
-[data-theme="pastel"] .chat-wallpaper {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1200 900' preserveAspectRatio='xMidYMid slice'%3E%3Cpath d='M0 190 C240 280 340 40 620 130 C890 215 980 370 1200 280 L1200 0 L0 0 Z' fill='%23dcebff' fill-opacity='0.52'/%3E%3Cpath d='M0 760 C230 630 470 860 760 720 C970 615 1080 770 1200 730 L1200 900 L0 900 Z' fill='%23ece0ff' fill-opacity='0.56'/%3E%3Cpath d='M1200 350 C1010 380 940 560 1070 670 C1130 720 1175 710 1200 700 Z' fill='%23dcd3ff' fill-opacity='0.45'/%3E%3Ccircle cx='145' cy='430' r='82' fill='%23ffe0ec' fill-opacity='0.55'/%3E%3Ccircle cx='980' cy='210' r='74' fill='%23ffe4ef' fill-opacity='0.46'/%3E%3Ccircle cx='520' cy='690' r='68' fill='%23ffe3ee' fill-opacity='0.44'/%3E%3Cpath d='M265 255 L273 277 L295 285 L273 293 L265 315 L257 293 L235 285 L257 277 Z' fill='%23f9a8d4' fill-opacity='0.62'/%3E%3Cpath d='M940 440 L947 460 L967 467 L947 474 L940 494 L933 474 L913 467 L933 460 Z' fill='%23c4b5fd' fill-opacity='0.65'/%3E%3Cpath d='M530 700 L536 716 L552 722 L536 728 L530 744 L524 728 L508 722 L524 716 Z' fill='%23ffffff' fill-opacity='0.9'/%3E%3Cpath d='M145 415 L150 428 L163 433 L150 438 L145 451 L140 438 L127 433 L140 428 Z' fill='%23ffffff' fill-opacity='0.9'/%3E%3C/svg%3E");
-  background-size: cover;
-  background-position: center;
-  background-repeat: no-repeat;
-}
 [data-theme="telegram"] .chat-wallpaper {
   background-image: radial-gradient(rgba(37, 99, 235, 0.08) 1.5px, transparent 1.5px);
   background-size: 26px 26px;
@@ -250,29 +251,27 @@ button, input, select, textarea { font-family: inherit; }
   background-size: 28px 28px;
 }
 
-/* Chat Header (Sofia style gradient header!) */
+/* Project identity and primary actions */
 .chat-header {
   background: var(--header-bg); color: var(--header-ink);
   padding: 11px 18px; display: flex; align-items: center; justify-content: space-between;
-  gap: 12px; box-shadow: 0 2px 14px rgba(31, 18, 53, 0.08); z-index: 6;
+  gap: 10px; z-index: 6;
 }
 .header-left {
-  display: flex; align-items: center; gap: 12px; cursor: pointer;
+  display: flex; align-items: center; gap: 10px;
   flex: 1; min-width: 0; overflow: hidden;
 }
-.avatar-stack {
-  display: flex; align-items: center; flex-shrink: 0;
-}
+.project-mark { display: grid; place-items: center; width: 38px; height: 38px; flex: none; background: var(--accent-soft); color: var(--accent); border-radius: 12px; }
+.project-mark .ui-icon { width: 21px; height: 21px; }
 .avatar-circle {
   width: 40px; height: 40px; border-radius: 50%;
   display: grid; place-items: center; font-size: 18px; font-weight: 700;
   color: #fff; border: 2.5px solid rgba(255, 255, 255, 0.92);
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.12); flex-shrink: 0;
 }
-.avatar-stack .avatar-circle + .avatar-circle { margin-left: -14px; }
 .header-titles { flex: 1; min-width: 0; overflow: hidden; }
 .header-name {
-  font-size: 16.5px; font-weight: 800; display: flex; align-items: center; gap: 6px;
+  margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -.025em;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .header-status {
@@ -282,53 +281,53 @@ button, input, select, textarea { font-family: inherit; }
 .header-status #headerSubtitle {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.status-dot {
-  width: 9px; height: 9px; border-radius: 50%; background: var(--online); display: inline-block;
-  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.25);
-}
+.repo-line { display: flex; gap: 8px; align-items: center; min-width: 0; margin: 2px 0; font-size: 11px; color: var(--header-sub); }
+.repo-line a, .repo-line span { display: inline-flex; align-items: center; gap: 4px; min-width: 0; color: inherit; }
+.repo-line a:hover { text-decoration: underline; }
+.repo-line a { text-decoration: none; }
+.repo-line > span:last-child { flex-shrink: 0; max-width: 44%; }
+.repo-line .ui-icon { width: 13px; height: 13px; }
+.repo-line b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; background: #98a2b4; display: inline-block; }
 .status-dot.paused { background: #ef4444; }
-.status-dot.typing { background: #ec4899; animation: pulse 1s infinite; }
-
-@keyframes pulse {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(1.3); opacity: 0.7; }
-}
+.status-dot.typing { background: var(--online); }
 
 .header-actions {
   display: flex; align-items: center; gap: 8px; flex-shrink: 0;
 }
 .hdr-btn {
-  border: none; background: rgba(255, 255, 255, 0.45); color: var(--header-ink);
-  backdrop-filter: blur(8px); border-radius: 12px; padding: 8px 12px;
+  border: 1px solid var(--border); background: var(--input-bg); color: var(--ink);
+  border-radius: 8px; padding: 8px 10px;
   font-size: 12.5px; font-weight: 700; cursor: pointer;
   display: inline-flex; align-items: center; gap: 6px;
   transition: background 0.15s, transform 0.1s;
 }
-[data-theme="dark"] .hdr-btn { background: rgba(255, 255, 255, 0.1); }
-.hdr-btn:hover { background: rgba(255, 255, 255, 0.72); transform: translateY(-1px); }
-[data-theme="dark"] .hdr-btn:hover { background: rgba(255, 255, 255, 0.18); }
-.hdr-btn.icon-only { width: 38px; height: 38px; padding: 0; justify-content: center; border-radius: 50%; font-size: 16px; }
+.hdr-btn:hover:not(:disabled) { background: var(--accent-soft); transform: translateY(-1px); }
+.hdr-btn.icon-only { width: 33px; height: 33px; padding: 0; justify-content: center; }
+#btnConsultCode { color: var(--accent); }
+.hdr-btn.needs-decision { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .hdr-btn.danger { background: rgba(239, 68, 68, 0.18); color: #b91c1c; }
 [data-theme="dark"] .hdr-btn.danger { color: #fca5a5; }
 
 /* Quick Agent Mention Bar below header */
 .agent-chips-bar {
-  display: flex; align-items: center; gap: 7px; padding: 7px 16px;
-  background: rgba(255, 255, 255, 0.65); backdrop-filter: blur(10px);
+  display: flex; align-items: center; gap: 6px; padding: 3px 16px 10px; flex: none;
+  background: var(--card-bg);
   border-bottom: 1px solid var(--border); overflow-x: auto; z-index: 5;
   scrollbar-width: none;
 }
 .agent-chips-bar::-webkit-scrollbar { display: none; }
 [data-theme="dark"] .agent-chips-bar { background: rgba(21, 25, 41, 0.72); }
 .agent-chip {
-  border: 1px solid var(--border); background: var(--card-bg); color: var(--ink);
-  border-radius: 999px; padding: 4px 11px 4px 6px; font-size: 12px; font-weight: 600;
+  border: 1px solid var(--border); background: var(--input-bg); color: var(--ink);
+  border-radius: 999px; padding: 3px 9px 3px 5px; font-size: 11.5px; font-weight: 600;
   display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap;
   transition: transform 0.1s, border-color 0.15s;
 }
 .agent-chip:hover { border-color: var(--accent); transform: translateY(-1px); }
+.agent-chip:first-child .ui-icon { color: var(--accent); }
 .chip-av {
-  width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+  width: 19px; height: 19px; border-radius: 50%; display: grid; place-items: center;
   font-size: 12px; color: #fff;
 }
 .chip-api-tag {
@@ -338,13 +337,16 @@ button, input, select, textarea { font-family: inherit; }
 
 /* Scrollable Message Feed */
 .feed {
-  flex: 1; overflow-y: auto; padding: 20px 26px 18px;
+  flex: 1; overflow-y: auto; padding: 16px clamp(12px, 1.5vw, 24px);
   display: flex; flex-direction: column; gap: 10px;
 }
 .feed-inner {
   max-width: 880px; width: 100%; margin: 0 auto;
   display: flex; flex-direction: column; gap: 11px;
 }
+.feed-day { align-self: center; margin: 3px 0; color: var(--muted); font-size: 11px; font-weight: 600; }
+.feed-empty { margin: 32px auto; max-width: 340px; text-align: center; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.feed-empty strong { display: block; color: var(--ink); }
 
 /* System Pills (WhatsApp/Telegram style centered subtle pills) */
 .sys-pill-row {
@@ -364,7 +366,7 @@ button, input, select, textarea { font-family: inherit; }
 
 /* Chat Bubbles */
 .msg-row {
-  display: flex; align-items: flex-end; gap: 10px; max-width: 82%;
+  display: flex; align-items: flex-start; gap: 9px; max-width: 90%;
   animation: fadeUp 0.18s ease-out;
 }
 @keyframes fadeUp {
@@ -375,25 +377,24 @@ button, input, select, textarea { font-family: inherit; }
   align-self: flex-end; flex-direction: row-reverse;
 }
 .msg-row.theirs {
-  align-self: flex-start;
+  align-self: stretch; max-width: 100%;
 }
 .msg-avatar {
   width: 36px; height: 36px; border-radius: 50%; flex-shrink: 0;
-  display: grid; place-items: center; font-size: 17px; color: #fff;
-  box-shadow: 0 3px 8px rgba(0,0,0,0.12); cursor: pointer;
-  border: 2px solid rgba(255,255,255,0.85);
+  display: grid; place-items: center; font-size: 14px; font-weight: 650; color: #fff;
 }
 .msg-col {
-  display: flex; flex-direction: column; min-width: 0;
+  display: flex; flex-direction: column; min-width: 0; max-width: 100%;
 }
+.msg-row.theirs .msg-col { flex: 1; }
 .bubble {
-  padding: 11px 16px; border-radius: 22px; position: relative;
-  box-shadow: var(--shadow-bubble); line-height: 1.5; font-size: 14.5px;
+  padding: 12px 14px 9px; border-radius: 10px; position: relative;
+  box-shadow: var(--shadow-bubble); line-height: 1.55; font-size: 14px;
   word-wrap: break-word; overflow-wrap: anywhere;
 }
 .msg-row.theirs .bubble {
   background: var(--bubble-in); color: var(--bubble-in-ink);
-  border-bottom-left-radius: 6px; border: 1px solid var(--border);
+  border: 1px solid var(--border);
 }
 .msg-row.mine .bubble {
   background: var(--bubble-out); color: var(--bubble-out-ink);
@@ -407,22 +408,27 @@ button, input, select, textarea { font-family: inherit; }
 .msg-row.mine .sender-badge { background: rgba(255, 255, 255, 0.2); color: #fff; }
 
 .bubble-header {
-  display: flex; align-items: center; gap: 7px; margin-bottom: 4px; flex-wrap: wrap;
+  display: flex; align-items: center; gap: 5px 7px; margin-bottom: 7px; flex-wrap: wrap;
 }
 .sender-name {
-  font-weight: 800; font-size: 13px; cursor: pointer;
+  font-weight: 700; font-size: 13px;
 }
+.sender-link { border: 0; background: none; padding: 0; color: inherit; font: inherit; cursor: pointer; }
+.sender-link:hover { text-decoration: underline; }
 .sender-badge {
-  font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 650; padding: 1px 6px; border-radius: 4px;
   background: var(--accent-soft); color: var(--accent);
 }
 .sender-model {
-  font-size: 10.5px; color: var(--muted);
+  font-size: 11px; color: var(--muted); overflow-wrap: anywhere;
 }
+.bubble-time { font-size: 10.5px; color: var(--muted); margin-left: auto; }
+.msg-row.mine .bubble-time, .msg-row.mine .bubble-foot, .msg-row.mine .reply-btn-inline, .msg-row.mine .checks.read { color: var(--bubble-out-ink); }
+.msg-row.mine .checks.failed { color: #ffdde6; }
 
 /* Quoted Reply Block inside Bubble (Telegram/WhatsApp swipe-reply style) */
 .quote-block {
-  border-left: 3px solid var(--accent); background: rgba(139, 92, 246, 0.08);
+  border-left: 3px solid var(--accent); background: var(--input-bg);
   padding: 5px 10px; border-radius: 6px 10px 10px 6px; margin-bottom: 7px;
   font-size: 12px; cursor: pointer;
 }
@@ -439,7 +445,7 @@ button, input, select, textarea { font-family: inherit; }
 .bubble-text ul, .bubble-text ol { margin: 5px 0 7px 20px; padding: 0; }
 .bubble-text li { margin-bottom: 3px; }
 .bubble-text code {
-  background: rgba(139, 92, 246, 0.11); padding: 1px 5px; border-radius: 5px;
+  background: var(--input-bg); padding: 1px 5px; border-radius: 4px;
   font-family: "Cascadia Code", Consolas, monospace; font-size: 12.8px;
 }
 .msg-row.mine .bubble-text code { background: rgba(255, 255, 255, 0.22); color: #fff; }
@@ -449,14 +455,16 @@ button, input, select, textarea { font-family: inherit; }
   margin: 8px 0;
 }
 .bubble-text pre code { background: transparent; padding: 0; color: inherit; }
-.mention-highlight {
-  font-weight: 700; text-decoration: underline; text-underline-offset: 2px;
-}
+.file-links { display: grid; gap: 4px; margin-top: 8px; }
+.file-link { display: flex; align-items: center; gap: 8px; width: 100%; background: var(--input-bg); color: var(--ink); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; font-size: 12px; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.file-link:hover { border-color: var(--accent); }
+.mention-highlight { font-weight: 650; color: var(--accent); }
+.msg-row.mine .mention-highlight { color: inherit; }
 
 /* Under-Bubble Timestamp, Quick Actions & Read Checkmarks ("Leído ✓✓") */
 .bubble-foot {
-  display: flex; align-items: center; gap: 8px; margin-top: 4px;
-  font-size: 11.5px; color: var(--muted); padding: 0 4px;
+  display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 6px;
+  font-size: 11px; color: var(--muted);
 }
 .msg-row.mine .bubble-foot { justify-content: flex-end; }
 .checks { font-weight: 700; letter-spacing: -1px; }
@@ -526,22 +534,36 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 .work-status .diff-box { max-width: 100%; }
 .work-status .card-actions button { min-height: 34px; white-space: normal; }
 .work-inline { margin-bottom: 8px; }
-.team-tabs { display: flex; gap: 3px; border-radius: 12px; background: var(--input-bg); padding: 3px; }
-.team-tabs button {
-  border: 0; flex: 1; min-width: 0; padding: 7px 2px; cursor: pointer; font-size: 11.5px;
-  font-weight: 600; border-radius: 10px; background: transparent; color: var(--muted);
-}
-.team-tabs button[aria-pressed="true"] { color: var(--ink); background: var(--card-bg); box-shadow: var(--shadow-bubble); }
-.team-profile { padding: 5px 0; border-bottom: 1px solid var(--border); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.detail-head { position: sticky; top: 0; z-index: 1; padding: 14px 16px 0; background: var(--card-bg); border-bottom: 1px solid var(--border); }
+.detail-head h2 { margin: 0; font-size: 16px; letter-spacing: -.02em; }
+.detail-title, .section-title { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.detail-title { min-height: 24px; }
+.detail-tabs { display: flex; gap: 4px; margin-top: 6px; }
+.detail-tabs button { border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted); padding: 9px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.detail-tabs button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.detail-tabs #btnRoomGitHub { display: flex; align-items: center; gap: 5px; margin-left: auto; color: var(--accent); }
+.detail-tabs #btnRoomGitHub:hover { background: var(--accent-soft); }
+.team-filter { position: relative; margin-left: auto; }
+.team-filter select { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+.team-filter:focus-within { outline: 2px solid var(--accent); }
+.team-profile { margin: 0; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 .team-profile summary { color: var(--ink); }
-.team-profile .team-role { color: var(--muted); font-weight: 500; display: block; }
+.team-profile .team-role { display: inline; font-size: 10px; padding: 1px 5px; font-weight: 600; background: var(--input-bg); color: var(--ink); border-radius: 4px; }
 .team-profile p { margin: 6px 0; }
-.team-profile .member-card { padding: 2px 0; display: inline-flex; max-width: 92%; vertical-align: middle; }
-.team-profile .avatar-circle { width: 32px; height: 32px; font-size: 15px; flex-shrink: 0; }
-.team-profile .member-name { overflow-wrap: anywhere; flex-wrap: wrap; }
-.team-profile .member-sub { white-space: normal; overflow-wrap: anywhere; }
-.team-model { display: block; color: var(--accent); font-size: 11px; font-weight: 600; margin-top: 2px; }
-#btnTeamAnalysis { width: 100%; margin-top: 10px; padding: 10px; }
+.team-profile .member-card { display: flex; margin: 0; padding: 7px 2px; gap: 9px; border-radius: 7px; }
+.team-profile summary::-webkit-details-marker { display: none; }
+.team-profile .avatar-circle { width: 29px; height: 29px; font-size: 13px; border: 0; box-shadow: none; }
+.team-profile .member-name { font-size: 12.5px; overflow-wrap: anywhere; flex-wrap: wrap; gap: 2px 5px; }
+.agent-facts { display: flex; gap: 1px 6px; flex-wrap: wrap; align-items: baseline; font-size: 10.5px; color: var(--muted); }
+.agent-state { display: inline-flex; gap: 4px; align-items: baseline; font-weight: 550; }
+.agent-state::before { content: ''; width: 6px; height: 6px; flex: none; border-radius: 50%; background: #98a2b4; }
+.agent-state.working::before { background: var(--online); }
+.agent-state.waiting::before { background: #be852f; }
+.agent-state.error::before { background: #c84559; }
+.team-model { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.team-model .ui-icon { height: 11px; width: 11px; margin-right: 3px; vertical-align: -.1em; }
+.profile-body { margin: 0 0 6px 12px; padding: 3px 9px 8px; border-left: 2px solid var(--border); }
+#btnTeamAnalysis { display: flex; align-items: center; justify-content: center; gap: 7px; width: 100%; margin-top: 8px; padding: 8px; color: var(--accent); }
 #teamAnalysisHelp { line-height: 1.5; margin-bottom: 0; }
 .review-options { display: grid; gap: 9px; margin-top: 10px; }
 .review-option { padding: 9px 11px; border-radius: 12px; background: var(--input-bg); min-width: 0; }
@@ -562,7 +584,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 #modalAgent .modal-close { flex-shrink: 0; }
 #agInstructions { line-height: 1.5; resize: vertical; min-height: 90px; }
 .team-now { color: var(--accent); font-weight: 700; font-size: 11.5px; }
-#drawerMembers { max-height: 36vh; overflow: auto; }
+#drawerMembers { max-height: max(260px, 42vh); overflow: auto; }
 #drawerWorkBox .card-actions button { width: 100%; }
 #drawerWorkBox .work-status { margin: 0; }
 #drawerWorkBox .work-status[data-tone="error"] { border-left: 3px solid #e5a139; padding-left: 9px; }
@@ -579,16 +601,16 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 #drawerNeeds { margin-top: 6px; overflow-wrap: anywhere; }
 #kitPhaseBadge { text-transform: none; letter-spacing: normal; white-space: normal; text-align: right; }
 #btnHideDrawer { display: none; }
-@media(max-width: 1080px) {
+@media(max-width: 959px) {
   .info-drawer { position: absolute; inset: 0 0 0 auto; box-shadow: var(--shadow-modal); z-index: 15; }
   #btnHideDrawer { display: inline-flex; }
   .rich-card { max-width: 96%; margin-left: 0; }
 }
 
-/* Bottom Composer Bar (Exact style of Sofia screenshot!) */
+/* Message composer */
 .composer-wrap {
   background: var(--composer-bg); backdrop-filter: blur(14px);
-  border-top: 1px solid var(--border); padding: 10px 18px 14px;
+  border-top: 1px solid var(--border); padding: 10px 14px;
   position: relative; z-index: 8;
 }
 .composer-inner {
@@ -636,11 +658,9 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 }
 .emoji-btn:hover { background: var(--accent-soft); }
 
-.composer-row {
-  display: flex; align-items: flex-end; gap: 10px;
-}
+.composer-row { display: flex; align-items: center; gap: 8px; }
 .circle-tool-btn {
-  width: 40px; height: 40px; border-radius: 50%; border: none;
+  width: 37px; height: 37px; border-radius: 8px; border: 1px solid var(--border);
   background: var(--input-bg); color: var(--muted); font-size: 19px; font-weight: 600;
   display: grid; place-items: center; cursor: pointer; flex-shrink: 0;
   transition: background 0.15s, color 0.15s, transform 0.1s;
@@ -648,8 +668,8 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 .circle-tool-btn:hover { color: var(--accent); transform: scale(1.05); }
 
 .input-pill {
-  flex: 1; display: flex; align-items: center; background: var(--input-bg);
-  border-radius: 24px; padding: 6px 14px; border: 1.5px solid transparent;
+  flex: 1; display: flex; align-items: center; background: var(--card-bg);
+  border-radius: 10px; padding: 4px 8px; border: 1px solid var(--border);
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 .input-pill:focus-within {
@@ -658,7 +678,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 }
 .input-pill textarea {
   flex: 1; border: none; background: transparent; color: var(--ink);
-  font-size: 14.5px; line-height: 1.42; resize: none; outline: none;
+  font-size: 13px; line-height: 1.42; resize: none; outline: none;
   max-height: 130px; min-height: 24px; padding: 3px 2px; overflow-y: hidden;
 }
 .pill-tag-btn {
@@ -668,10 +688,10 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 .pill-tag-btn:hover { color: var(--accent); background: var(--accent-soft); }
 
 .send-fab {
-  width: 46px; height: 46px; border-radius: 50%; border: none; flex-shrink: 0;
+  width: 40px; height: 40px; border-radius: 50%; border: none; flex-shrink: 0;
   background: var(--send-btn); color: #fff; cursor: pointer;
   display: grid; place-items: center; font-size: 19px;
-  box-shadow: 0 5px 16px rgba(236, 72, 153, 0.36);
+  box-shadow: var(--shadow-bubble);
   transition: transform 0.14s, filter 0.14s;
 }
 .send-fab:hover { transform: scale(1.06); filter: brightness(1.05); }
@@ -679,18 +699,40 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 
 /* Right Info Drawer (Group Contact Info, Team Roster & Governed Improvements) */
 .info-drawer {
-  width: 292px; min-width: 270px; background: var(--sidebar-bg); border-left: 1px solid var(--border);
+  width: clamp(254px, 26.5vw, 330px); flex-shrink: 0; background: var(--card-bg); border-left: 1px solid var(--border);
   display: flex; flex-direction: column; overflow-y: auto;
   transition: margin-right 0.22s ease;
 }
 .info-drawer.collapsed { display: none; }
 .drawer-section {
-  padding: 16px 18px; border-bottom: 1px solid var(--border);
+  margin: 0 16px; padding: 14px 0; border-bottom: 1px solid var(--border);
 }
 .drawer-label {
-  font-size: 11px; font-weight: 800; letter-spacing: 0.07em; color: var(--muted);
-  text-transform: uppercase; margin-bottom: 11px; display: flex; justify-content: space-between; align-items: center;
+  font-size: 13px; font-weight: 700; color: var(--ink);
+  margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 6px;
 }
+.section-title h3 { margin: 0; font-size: 13px; }
+.spend-card, #drawerWorkBox .work-status { border: 1px solid var(--border); padding: 10px; background: var(--input-bg); border-radius: 8px; }
+.work-idle { display: flex; gap: 9px; align-items: flex-start; }
+.work-idle strong { font-size: 12px; }
+.work-idle p { margin: 3px 0 0; font-size: 11.5px; color: var(--muted); }
+.work-shortcuts { display: flex; justify-content: space-between; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+.work-shortcuts button { padding: 3px 0; font-size: 11px; color: var(--accent); border: 0; background: none; }
+.work-shortcuts button:hover:not(:disabled) { text-decoration: underline; }
+.work-note:empty { display: none; }
+.drawer-extra .work-note { margin: 2px 0; }
+.spend-card { display: flex; align-items: center; gap: 8px; }
+.spend-body { flex: 1; min-width: 0; }
+.spend-body > div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 7px; }
+.spend-body strong { color: var(--ink); }
+.metric-icon { display: inline-grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); flex: none; }
+.activity-list { padding: 0; margin: 0; list-style: none; font-size: 12px; }
+.activity-list li { border-left: 2px solid var(--border); margin-left: 3px; padding: 4px 0 8px 10px; }
+.activity-list time { float: right; font-size: 10px; color: var(--muted); }
+.activity-list p { margin: 3px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+.drawer-extra { color: var(--muted); margin-top: 6px; font-size: 11px; }
+.drawer-extra summary { cursor: pointer; }
+.drawer-extra[open] summary { margin-bottom: 6px; }
 .member-card {
   display: flex; align-items: center; gap: 11px; padding: 9px 10px;
   border-radius: 14px; cursor: pointer; transition: background 0.14s; margin-bottom: 4px;
@@ -775,7 +817,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 
 .empty-hero {
   margin: auto; text-align: center; max-width: 430px; padding: 32px 24px;
-  background: var(--card-bg); border-radius: 26px; border: 1px solid var(--border);
+  background: var(--card-bg); border-radius: 12px; border: 1px solid var(--border);
   box-shadow: var(--shadow-bubble);
 }
 .toast {
@@ -786,22 +828,25 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 }
 .toast.show { display: block; animation: fadeUp 0.16s ease-out; }
 .toast.err { background: #be123c; }
+.btn-primary, .btn-secondary { border-radius: 8px; }
+.btn-primary { box-shadow: var(--shadow-bubble); }
+.empty-hero .brand-logo .ui-icon { width: 38px; height: 38px; }
+.empty-hero h2 { margin: 10px 0 5px; }
+.empty-hero p { font-size: 14px; color: var(--muted); line-height: 1.5; }
+.empty-hero .card-actions { justify-content: center; }
 .input-pill, .input-pill textarea, .header-actions, .rich-card-title { min-width: 0; }
 .rich-card, .sys-pill { overflow-wrap: anywhere; }
 .rich-card-head, .modal-foot { flex-wrap: wrap; }
 .modal-foot button { white-space: normal; overflow-wrap: anywhere; }
 #btnChatList, #btnHideList { display: none; }
 @media(max-width: 1210px) {
-  #btnTeamDebate { display: none; }
   .header-actions { gap: 4px; }
   .chat-header { padding: 10px 12px; gap: 6px; }
-  #headerAvatars .avatar-circle:not(:first-child) { display: none; }
 }
-@media(max-width: 865px) {
+@media(max-width: 720px) {
   .sidebar { position: absolute; inset: 0 auto 0 0; transform: translateX(-100%); visibility: hidden; width: min(320px, 100vw); }
   .sidebar.show-list { transform: none; visibility: visible; box-shadow: var(--shadow-modal); }
   #btnChatList, #btnHideList { display: inline-flex; }
-  #btnConsultCode { display: none; }
   .feed { padding: 14px; }
   .info-drawer { max-width: 100vw; min-width: 0; }
   .grid-2, .template-grid { grid-template-columns: minmax(0, 1fr); }
@@ -809,7 +854,8 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 }
 @media(max-width: 580px) {
   .header-left { gap: 2px; }
-  #headerAvatars, #btnToggleLogs, #btnAtHint, #btnHashHint, #btnEmoji { display: none; }
+  .project-mark, #btnAtHint, #btnHashHint { display: none; }
+  .header-actions { flex-wrap: wrap; justify-content: flex-end; max-width: 47%; }
   .composer-wrap { padding: 8px; }
   .composer-row { gap: 6px; }
   .feed { padding: 10px; }
@@ -821,38 +867,58 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
   .modal-body, .modal-head, .modal-foot { padding: 12px; }
   .modal-card { max-height: 94vh; }
   .header-actions .hdr-btn:not(.icon-only) { padding: 7px 5px; font-size: 11px; }
+  #btnToggleDrawer .ui-icon { display: none; }
   .bubble { padding: 9px 12px; }
   .msg-avatar { width: 29px; height: 29px; font-size: 14px; }
 }
+@media(prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: 0s !important; } }
 </style>
 </head>
 <body>
+<svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+  <symbol id="i-brand" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="m10 4 2.2 5.8L18 12l-5.8 2.2L10 20l-2.2-5.8L2 12l5.8-2.2zM18.8.8l1.3 3.1 3.1 1.3-3.1 1.3-1.3 3.1-1.3-3.1-3.1-1.3 3.1-1.3zM18.5 16l.9 2.2 2.2.8-2.2.9-.9 2.1-.8-2.1-2.2-.9 2.2-.8z"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .9a11.1 11.1 0 0 0-3.51 21.63c.55.1.76-.24.76-.54v-2.1c-3.09.67-3.74-1.31-3.74-1.31-.5-1.28-1.24-1.62-1.24-1.62-1.01-.69.08-.68.08-.68 1.12.08 1.7 1.15 1.7 1.15.99 1.7 2.59 1.21 3.23.92.1-.72.39-1.21.7-1.49-2.47-.28-5.07-1.23-5.07-5.48 0-1.21.43-2.2 1.15-2.98-.11-.28-.5-1.41.11-2.94 0 0 .94-.3 3.05 1.14a10.6 10.6 0 0 1 5.55 0c2.12-1.44 3.05-1.14 3.05-1.14.61 1.53.22 2.66.11 2.94.72.78 1.15 1.77 1.15 2.98 0 4.26-2.6 5.2-5.08 5.48.4.35.75 1.03.75 2.07v3.06c0 .3.2.65.76.54A11.1 11.1 0 0 0 12 .9Z"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path fill="currentColor" fill-opacity=".18" d="M3 6h6l2.5 2H21v11H3z"/><path d="M3 8V6.5A1.5 1.5 0 0 1 4.5 5H9l2.5 2H19a2 2 0 0 1 2 2v8.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="7" r="2.5"/><path d="M6 7.5v9m0 0c1-5 11-1 12-7"/></symbol>
+  <symbol id="i-team" viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2m1-14a3 3 0 0 1 0 6m2 2a5 5 0 0 1 3 4v2"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M15 5v14"/></symbol>
+  <symbol id="i-tune" viewBox="0 0 24 24"><path d="M3 7h7m5 0h6M3 17h3m5 0h10"/><circle cx="12.5" cy="7" r="2.5"/><circle cx="8.5" cy="17" r="2.5"/></symbol>
+  <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 14a4.5 4.5 0 0 0 8 0m-8-5h.1m7.8 0h.1"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M5 19v-5m6 5V9m6 10V4" stroke-width="3"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m7 8-4 4 4 4m10-8 4 4-4 4m-4-11-2 14"/></symbol>
+  <symbol id="i-model" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 3v3m6-3v3m-6 12v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 5v13H6zM14 3v6h4"/></symbol>
+  <symbol id="i-retry" viewBox="0 0 24 24"><path d="M4 5v6h6M4.5 11a8 8 0 1 1 2 7"/></symbol>
+</defs></svg>
 <div class="app-shell">
-  <!-- LEFT SIDEBAR: Telegram / WhatsApp Chat List -->
-  <aside class="sidebar" id="projectSidebar">
+  <aside class="sidebar" id="projectSidebar" aria-label="Proyectos">
     <div class="sidebar-top">
       <div class="brand-row">
         <div class="brand-title">
-          <div class="brand-logo">✦</div>
+          <div class="brand-logo"><svg class="ui-icon" aria-hidden="true"><use href="#i-brand"/></svg></div>
           <span>Dot Chat</span>
         </div>
         <div class="top-mini-actions">
-          <button class="icon-pill" id="btnTheme" title="Cambiar tema visual (Pastel / Telegram / Oscuro)">__DOTCHAT_THEME_LABEL__</button>
-          <button class="icon-pill" id="btnConnectionsTop" title="Configurar APIs y modelos gratuitos">🔑 APIs</button>
+          <button class="quiet-btn" id="btnTheme" aria-label="Cambiar tema: __DOTCHAT_THEME_LABEL__" title="Cambiar tema: __DOTCHAT_THEME_LABEL__"><svg class="ui-icon" aria-hidden="true"><use href="#i-theme"/></svg></button>
+          <button class="quiet-btn" id="btnConnectionsTop" aria-label="Configurar conexiones y modelos" title="Configurar conexiones y modelos"><svg class="ui-icon" aria-hidden="true"><use href="#i-tune"/></svg></button>
           <button class="icon-pill" id="btnHideList" aria-label="Cerrar lista de proyectos" onclick="document.getElementById('projectSidebar').classList.remove('show-list')">✕</button>
         </div>
       </div>
       <div class="search-box">
-        <span class="search-icon">🔍</span>
-        <input type="text" id="chatSearch" placeholder="Buscar chat o proyecto...">
+        <span class="search-icon"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg></span>
+        <input type="search" id="chatSearch" aria-label="Buscar chat o proyecto" placeholder="Buscar chat o proyecto…">
       </div>
+      <button id="btnGitHub" title="Buscar y vincular repositorios de GitHub"><svg class="ui-icon" aria-hidden="true"><use href="#i-github"/></svg> Explorar GitHub <span class="nav-arrow" aria-hidden="true">›</span></button>
     </div>
 
+    <div class="nav-caption">Proyectos <span id="roomCount"></span></div>
     <div class="chat-list" id="chatList"></div>
 
     <div class="sidebar-footer">
-      <button class="btn-new-project" id="btnLinkProject" title="Vincular proyecto Git desde una carpeta">＋ Proyecto local</button>
-      <button class="btn-secondary" id="btnGitHub" title="Buscar repositorios y publicar cambios">GitHub</button>
+      <button class="btn-new-project" id="btnLinkProject" title="Vincular proyecto Git desde una carpeta"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg> Proyecto local</button>
     </div>
   </aside>
 
@@ -861,23 +927,22 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
     <!-- Header -->
     <header class="chat-header" id="chatHeader" style="display:none">
       <button class="hdr-btn icon-only" id="btnChatList" aria-label="Ver proyectos" onclick="document.getElementById('projectSidebar').classList.add('show-list')">☰</button>
-      <div class="header-left" id="headerInfoToggle" title="Ver participantes y detalles del grupo">
-        <div class="avatar-stack" id="headerAvatars"></div>
+      <div class="header-left">
+        <span class="project-mark"><svg class="ui-icon" aria-hidden="true"><use href="#i-folder"/></svg></span>
         <div class="header-titles">
-          <div class="header-name"><span id="headerTitle">Proyecto</span> <span>✨</span></div>
+          <h1 class="header-name" id="headerTitle">Proyecto</h1>
+          <div class="repo-line" id="headerRepo"></div>
           <div class="header-status">
             <span class="status-dot" id="headerDot"></span>
-            <span id="headerSubtitle">En línea</span>
+            <span id="headerSubtitle"></span>
           </div>
         </div>
       </div>
       <div class="header-actions">
-        <button class="hdr-btn" id="btnTeamDebate" title="Debate abierto entre todos los agentes del grupo">💬 @equipo</button>
-        <button class="hdr-btn" id="btnConsultCode" title="Comparar oportunidades y aplicar la política de coordinación">🔍 Buscar mejoras</button>
-        <button class="hdr-btn" id="btnRetryTop" style="display:none">↻ Reintentar</button>
+        <button class="hdr-btn" id="btnConsultCode" title="Comparar oportunidades de mejora"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg><span id="consultLabel">Buscar mejoras</span></button>
+        <button class="hdr-btn icon-only" id="btnRetryTop" style="display:none" aria-label="Reintentar último mensaje" title="Reintentar último mensaje"><svg class="ui-icon" aria-hidden="true"><use href="#i-retry"/></svg></button>
         <button class="hdr-btn danger" id="btnStopResume" style="display:none">⏹ Detener</button>
-        <button class="hdr-btn icon-only" id="btnToggleLogs" title="Mostrar u ocultar eventos técnicos de Git/Kit">🧾</button>
-        <button class="hdr-btn icon-only" id="btnToggleDrawer" title="Abrir panel del equipo y mejoras">⋮</button>
+        <button class="hdr-btn" id="btnToggleDrawer" aria-label="Detalles del proyecto" aria-controls="infoDrawer" title="Detalles del proyecto"><svg class="ui-icon" aria-hidden="true"><use href="#i-panel"/></svg><span id="detailsButtonLabel">Detalles</span></button>
       </div>
     </header>
 
@@ -918,12 +983,12 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 
         <!-- Input Bar -->
         <div class="composer-row">
-          <button class="circle-tool-btn" id="btnPlus" title="Acciones y adjuntos">＋</button>
-          <button class="circle-tool-btn" id="btnEmoji" title="Insertar emoji">😊</button>
+          <button class="circle-tool-btn" id="btnPlus" aria-label="Acciones y adjuntos" title="Acciones y adjuntos"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
           <div class="input-pill">
-            <textarea id="msgInput" rows="1" placeholder="Escribe un mensaje, @agente o @equipo..."></textarea>
+            <textarea id="msgInput" aria-label="Mensaje" rows="1" placeholder="Escribe un mensaje, @agente o @equipo…"></textarea>
             <button class="pill-tag-btn" id="btnAtHint" title="Mencionar agente">@</button>
             <button class="pill-tag-btn" id="btnHashHint" title="Referenciar archivo del repositorio">#</button>
+            <button class="pill-tag-btn" id="btnEmoji" aria-label="Insertar emoji" title="Insertar emoji"><svg class="ui-icon" aria-hidden="true"><use href="#i-smile"/></svg></button>
           </div>
           <button class="send-fab" id="btnSend" title="Enviar mensaje (Enter)">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
@@ -933,22 +998,39 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
     </div>
   </main>
 
-  <!-- RIGHT DRAWER: Group Info, Agents & Governed Kit Workflow -->
-  <aside class="info-drawer" id="infoDrawer">
-    <div class="drawer-section">
-      <div class="drawer-label">
-        <span>Equipo del proyecto</span>
-        <button class="icon-pill" id="btnAddAgent">＋ Añadir</button>
-        <button class="icon-pill" id="btnHideDrawer" aria-label="Cerrar panel" onclick="document.getElementById('infoDrawer').classList.add('collapsed')">✕</button>
+  <aside class="info-drawer" id="infoDrawer" aria-labelledby="detailsTitle">
+    <div class="detail-head">
+      <div class="detail-title"><h2 id="detailsTitle">Detalles del proyecto</h2>
+        <button class="quiet-btn" id="btnHideDrawer" aria-label="Cerrar panel">✕</button>
       </div>
-      <div class="team-tabs" id="teamTabs" role="group" aria-label="Participación en el proyecto"></div>
+      <div class="detail-tabs" role="group" aria-label="Vista de detalles">
+        <button id="showTeam" aria-controls="detailsTeam" aria-pressed="true">Equipo</button>
+        <button id="showActivity" aria-controls="detailsActivity" aria-pressed="false">Actividad</button>
+        <button id="btnRoomGitHub" title="Gestionar GitHub y permisos de push"><svg class="ui-icon" aria-hidden="true"><use href="#i-github"/></svg> GitHub</button>
+      </div>
+    </div>
+    <div class="drawer-section" id="detailsTeam">
+      <div class="section-title"><h3 id="agentListTitle">Agentes del proyecto</h3>
+        <label class="quiet-btn team-filter" title="Filtrar agentes por participación"><svg class="ui-icon" aria-hidden="true"><use href="#i-tune"/></svg><select id="teamTabs" aria-label="Filtrar agentes por participación"></select></label>
+        <button class="quiet-btn" id="btnAddAgent" aria-label="Añadir agente" title="Añadir agente"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+      </div>
       <div id="drawerMembers"></div>
       <div id="drawerNeeds"></div>
-      <button class="btn-primary" id="btnTeamAnalysis" aria-describedby="teamAnalysisHelp">Analizar equipo y ajustar agentes</button>
+      <button class="btn-secondary" id="btnTeamAnalysis" aria-describedby="teamAnalysisHelp"><svg class="ui-icon" aria-hidden="true"><use href="#i-team"/></svg> Analizar equipo</button>
       <div class="work-note" id="teamAnalysisHelp" aria-live="polite"></div>
-      <div class="project-tools">
-        <button class="btn-secondary" id="btnPersonalDot">Mi Dot de ChatGPT</button>
-        <button class="btn-secondary" id="btnRoomGitHub">GitHub</button>
+    </div>
+    <div id="detailsActivity" hidden>
+      <div class="drawer-section"><div class="drawer-label">Actividad reciente</div>
+        <ol class="activity-list" id="recentActivity"></ol>
+      </div>
+      <div class="drawer-section"><div class="drawer-label">Herramientas del proyecto</div>
+        <div class="work-note" id="projectAssessment"></div>
+        <div class="project-tools">
+          <button class="btn-secondary" id="btnPersonalDot">Mi Dot de ChatGPT</button>
+          <button class="btn-secondary" id="btnTeamDebate">Debate de equipo</button>
+          <button class="btn-secondary" id="btnToggleLogs" aria-pressed="false">Ver debate técnico</button>
+        </div>
+        <div id="drawerEngine"></div>
       </div>
     </div>
 
@@ -964,12 +1046,12 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
     <div class="drawer-section">
       <div class="drawer-label">
         <span>Consumo</span>
-        <div style="display:flex;gap:5px">
-          <button class="icon-pill" id="btnNewDebateDrawer" title="Reiniciar contador de intervenciones y tiempo de esta charla">🔄 Nuevo debate</button>
-          <button class="icon-pill" id="btnOpenLimits">Ajustar</button>
-        </div>
       </div>
       <div id="drawerUsage" style="font-size:12.5px;color:var(--muted);line-height:1.6"></div>
+      <details class="drawer-extra"><summary>Detalles de la ronda</summary><div id="roundDetails"></div>
+        <div class="project-tools"><button class="icon-pill" id="btnNewDebateDrawer">Nuevo debate</button>
+          <button class="icon-pill" id="btnOpenLimits">Ajustar límites</button></div>
+      </details>
     </div>
   </aside>
 </div>
@@ -1021,6 +1103,14 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
               <option value="0">Desactivado · solo responden a humanos</option>
             </select>
           </div>
+          <div class="field" style="margin:0;grid-column:1/-1">
+            <label>Encadenamiento autónomo tras cada mejora integrada (MASTER IA)</label>
+            <select id="prefAutonomousCycles">
+              <option value="3">Encadenar hasta 3 mejoras seguidas (Recomendado)</option>
+              <option value="-1">Continuo hasta pausar</option>
+              <option value="0">Pausar tras cada entrega (1 ciclo)</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1028,7 +1118,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
         <label><input type="checkbox" id="prefAutoWork" checked> <strong>Coordinar automáticamente las mejoras que encargue</strong></label>
         <p class="work-note">El equipo prepara el cambio en una rama y otro agente lo revisa. Si desactivas la coordinación, las búsquedas se quedan en propuestas.</p>
         <label><input type="checkbox" id="prefDelegated"> <strong>Delegar las decisiones en Dekaz para todos los proyectos</strong></label>
-        <p class="work-note">Con la coordinación activa, «Buscar mejoras» permite enviar el archivo y sus cambios a las conexiones de los agentes. Puede consumir saldo. Dekaz integra localmente las correcciones comprobadas y te reserva los cambios importantes o de alcance incierto. No publica en GitHub.</p>
+        <p class="work-note">Con la coordinación activa, «Buscar mejoras» permite enviar el archivo y sus cambios a las conexiones de los agentes. Puede consumir saldo. Dekaz integra localmente las correcciones comprobadas y te reserva los cambios importantes o de alcance incierto. El push del equipo se autoriza por separado en GitHub.</p>
       </div>
       <div id="connectionsList"></div>
     </div>
@@ -1262,10 +1352,10 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 const TOKEN = "__DOTCHAT_TOKEN__";
 const EMOJIS = ["✨","😊","🚀","👍","🔥","💡","🎯","👩‍💻","🔍","🛡️","🎨","⚡","✅","❤️","🙌","🤔","📌","🎉","🛠️","📎","🌟"];
 const THEMES = ["pastel", "telegram", "dark"];
-const THEME_NAMES = { pastel: "✨ Pastel", telegram: "💙 Telegram", dark: "🌙 Oscuro" };
+const THEME_NAMES = __DOTCHAT_THEME_NAMES__;
 
 let S = {
-  prefs: { theme: "__DOTCHAT_THEME__", default_provider: "auto", free_primary: "openrouter", max_hops: 3 },
+  prefs: { theme: "__DOTCHAT_THEME__", default_provider: "openai", free_primary: "openrouter", max_hops: 3 },
   budget: { spent_usd: 0, cached_tokens: 0 },
   preferred_provider: "free",
   connections: [],
@@ -1278,6 +1368,7 @@ let S = {
   showTechLogs: false,
   useDraftInModal: false,
   teamView: "project",
+  detailView: "team",
   decision: null,
   workBusy: false,
   consultBusy: false,
@@ -1289,10 +1380,27 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 }
 
+function icon(name) {
+  return `<svg class="ui-icon" aria-hidden="true"><use href="#i-${esc(name)}"/></svg>`;
+}
+
+function agentAvatar(person, cssClass) {
+  const color = /^#[a-f0-9]{6}$/i.test(person.color || "") ? person.color : "#6053ad";
+  const initial = Array.from((person.name || "?").trim())[0] || "?";
+  // Keep configured avatars available in the profile editor; use consistent initials in the workspace.
+  return `<span class="${cssClass}" aria-hidden="true" style="background:${color}">${esc(initial.toLocaleUpperCase("es"))}</span>`;
+}
+
 function fmtTime(ts) {
   if (!ts) return "";
   const d = new Date(ts * 1000);
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" });
+}
+
+function dayLabel(ts) {
+  if (!ts) return "";
+  const date = new Date(ts * 1000);
+  return date.toDateString() === new Date().toDateString() ? "Hoy" : date.toLocaleDateString("es", {day:"numeric",month:"short",year:"numeric"});
 }
 
 function toast(msg, err = false) {
@@ -1361,69 +1469,57 @@ function renderDiffHtml(diffText) {
   }).join("\n");
 }
 
+function messageFiles(e) {
+  // Only offer the local viewer for paths present in this room's versioned file list.
+  const tracked = new Set((S.room?.files || []).map(f => f.path));
+  const paths = new Set([e.evidence?.file, ...(Array.isArray(e.evidence?.files) ? e.evidence.files : [])]);
+  for (const match of (e.text || "").matchAll(/`([^`\n]+)`|#([\w./-]+\.\w+)\b/g)) paths.add(match[1] || match[2]);
+  const links = [...paths].filter(p => tracked.has(p)).slice(0, 3);
+  return links.length ? `<div class="file-links">${links.map(path =>
+    `<button class="file-link" data-path="${esc(path)}" onclick="openRepoFile(this.dataset.path)" title="Ver en la copia local">${icon('file')}${esc(path)}</button>`).join("")}</div>` : "";
+}
+
 function applyTheme(theme) {
   S.prefs.theme = THEMES.includes(theme) ? theme : "pastel";
   document.documentElement.setAttribute("data-theme", S.prefs.theme);
-  document.getElementById("btnTheme").textContent = THEME_NAMES[S.prefs.theme];
-}
-
-function providerShortBadge(prov, model, routeReason = "") {
-  let base = "";
-  if (prov === "free") base = "Gratis · Auto";
-  else if (prov === "openrouter") base = (model || "").includes(":free") || model === "openrouter/free" ? "OpenRouter · Gratis" : `OpenRouter · ${model}`;
-  else if (prov === "openai") base = `OpenAI · ${model || "auto"}`;
-  else if (prov === "gemini") base = `Gemini · ${model || "Flash"}`;
-  else if (prov === "groq") base = `Groq · ${model || "Fast"}`;
-  else if (prov === "ollama") base = `Ollama · ${model || "Local"}`;
-  else if (prov === "deepseek") base = `DeepSeek · ${model || "auto"}`;
-  else base = `${prov} · ${model || ""}`;
-  if (routeReason && routeReason !== "Modelo fijo") base += ` (${routeReason})`;
-  return base;
+  const button = document.getElementById("btnTheme");
+  button.ariaLabel = button.title = `Cambiar tema · ${THEME_NAMES[S.prefs.theme]}`;
 }
 
 /* Render Sidebar Chat List */
 function renderSidebar() {
   const anyReady = S.connections.some(c => !["free", "bridge", "ollama"].includes(c.id) && c.configured) || (S.connections.find(c => c.id === "free") || {}).configured;
   const topBtn = document.getElementById("btnConnectionsTop");
-  if (anyReady) {
-    topBtn.className = "icon-pill ok";
-    topBtn.textContent = "🟢 APIs";
-  } else {
-    topBtn.className = "icon-pill warn";
-    topBtn.textContent = "🔑 Configurar API";
-  }
+  topBtn.title = anyReady ? "Conexiones y modelos · API configurada" : "Configurar conexiones y modelos";
 
   const q = document.getElementById("chatSearch").value.trim().toLowerCase();
   const list = document.getElementById("chatList");
+  document.getElementById("roomCount").textContent = S.rooms.length;
   const filtered = S.rooms.filter(r => !q || r.name.toLowerCase().includes(q) || r.last_text.toLowerCase().includes(q));
   if (!filtered.length) {
     list.innerHTML = `<div style="padding:26px 14px;text-align:center;color:var(--muted);font-size:13px">
-      Aún no hay proyectos.<br>Elige <strong>Proyecto local</strong> o <strong>GitHub</strong>.
+      ${q ? "Ningún proyecto coincide con la búsqueda." : "Aún no hay proyectos.<br>Elige <strong>Proyecto local</strong> o <strong>Explorar GitHub</strong>."}
     </div>`;
     return;
   }
   list.innerHTML = filtered.map(r => {
     const active = S.room && S.room.id === r.id ? " active" : "";
-    const initials = (r.name || "P").slice(0, 2).toUpperCase();
     const isTyping = r.live && r.live.active;
     const preview = isTyping
-      ? `✍️ ${esc(r.live.name)} ${esc(r.live.stage)}`
+      ? `${esc(r.live.name)} · ${esc(r.live.stage)}`
       : (r.last_author ? `<strong>${esc(r.last_author)}:</strong> ${esc(r.last_text)}` : esc(r.last_text));
     return `
-      <div class="chat-item${active}" data-id="${esc(r.id)}" onclick="switchRoom(this.dataset.id)">
-        <div class="chat-avatar">
-          <span>${r.avatars[0] ? esc(r.avatars[0].avatar) : esc(initials)}</span>
-          <span class="dot-online" style="background:${r.blocked ? '#ef4444' : 'var(--online)'}"></span>
-        </div>
-        <div class="chat-meta">
-          <div class="chat-row1">
-            <span class="chat-name">${esc(r.name)}</span>
+      <button class="chat-item${active}" aria-current="${active ? 'true' : 'false'}" data-id="${esc(r.id)}" onclick="switchRoom(this.dataset.id)">
+        <span class="chat-avatar">${icon("folder")}${isTyping ? '<span class="dot-online"></span>' : ''}</span>
+        <span class="chat-meta">
+          <span class="chat-row1">
+            <span class="chat-name" title="${esc(r.name)}">${esc(r.name)}</span>
             <span class="chat-time">${fmtTime(r.last_at)}</span>
-          </div>
-          <div class="chat-preview ${isTyping ? 'typing' : ''}">${preview}</div>
-          ${r.task_badge ? `<span class="chat-badge">${esc(r.task_badge)}</span>` : ""}
-        </div>
-      </div>`;
+          </span>
+          <span class="chat-preview ${isTyping ? 'typing' : ''}">${preview}</span>
+          ${r.task_badge && r.task_badge !== "Paperclip" ? `<span class="chat-badge">${esc(r.task_badge)}</span>` : ""}
+        </span>
+      </button>`;
   }).join("");
 }
 
@@ -1458,19 +1554,16 @@ function renderRoom(scrollBottom = false) {
     hdr.style.display = "none";
     chips.style.display = "none";
     comp.style.display = "none";
-    drawer.classList.add("collapsed");
+    drawer.hidden = true;
     feed.innerHTML = `
       <div class="empty-hero">
-        <div style="font-size:44px;margin-bottom:10px">✨💬</div>
-        <h2 style="margin:0 0 8px">Bienvenido a Dot Chat</h2>
-        <p style="color:var(--muted);font-size:14px;line-height:1.55;margin-bottom:18px">
-          Habla con tu equipo de agentes como en Telegram o WhatsApp. Configura una API gratuita una sola vez
-          (OpenRouter, Gemini, Groq u Ollama) o personaliza la API de cada agente.
-        </p>
-        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+        <div class="brand-logo">${icon("brand")}</div>
+        <h2>Tu primer proyecto</h2>
+        <p>Abre un repositorio local o elígelo en GitHub. Cada proyecto tiene su propia conversación, su equipo y su historial de mejoras.</p>
+        <div class="card-actions">
           <button class="btn-primary" onclick="openProjectModal()">＋ Proyecto local</button>
-          <button class="btn-secondary" onclick="openGitHub()">Explorar GitHub</button>
-          <button class="btn-secondary" onclick="openConnectionsModal()">🔑 Configurar API gratuita</button>
+          <button class="btn-secondary" onclick="openGitHub('browse')">Explorar GitHub</button>
+          <button class="btn-secondary" onclick="openConnectionsModal()">Configurar conexiones</button>
         </div>
       </div>`;
     return;
@@ -1479,83 +1572,27 @@ function renderRoom(scrollBottom = false) {
   hdr.style.display = "flex";
   chips.style.display = "flex";
   comp.style.display = "block";
-
-  // Header Avatars & Live Status
-  const avHtml = r.members.slice(0, 4).map(m =>
-    `<div class="avatar-circle" style="background:${esc(m.color)}">${esc(m.avatar)}</div>`
-  ).join("") || `<div class="avatar-circle" style="background:#8b5cf6">✦</div>`;
-  document.getElementById("headerAvatars").innerHTML = avHtml;
-  document.getElementById("headerTitle").textContent = r.name;
-  document.getElementById("btnPersonalDot").textContent = r.personal_dot_enabled ?
-    "Mi Dot · Canal activo" : "Mi Dot de ChatGPT";
-
-  const dot = document.getElementById("headerDot");
-  const sub = document.getElementById("headerSubtitle");
-  const a = r.automation || {};
-  if (r.blocked) {
-    dot.className = "status-dot paused";
-    sub.textContent = a.detail || "Grupo en pausa";
-  } else if (r.live && r.live.active) {
-    dot.className = "status-dot typing";
-    const qTxt = r.live.queued && r.live.queued.length ? ` (después: @${r.live.queued.join(", @")})` : "";
-    sub.textContent = `${r.live.name} está ${r.live.stage}${qTxt}`;
-  } else {
-    dot.className = "status-dot";
-    sub.textContent = a.can_integrate ? "Pendiente de tu decisión" :
-      a.status === "permission" ? "Permiso pendiente" :
-      a.active ? (a.detail || "Coordinación automática") :
-      r.job_card?.state === "error" ? "Intervención incompleta" :
-      r.members.length ? `${r.members.length} en el equipo · Sin actividad` : "Configura el equipo del proyecto";
-  }
-
-  // Stop / Resume & Retry Buttons
-  const btnStop = document.getElementById("btnStopResume");
-  document.getElementById("btnConsultCode").disabled = S.consultBusy || searchUnavailable(r);
-  if ((r.blocked && (a.can_resume !== false || a.confirm_stop)) ||
-      (!r.blocked && !a.can_integrate && (r.live?.active || a.active || r.job_card?.state === "error"))) {
-    btnStop.style.display = "inline-flex";
-    btnStop.textContent = r.blocked ? "▶ Reanudar" : "Ⅱ Pausar";
-  } else {
-    btnStop.style.display = "none";
-  }
-  const btnRetry = document.getElementById("btnRetryTop");
-  if (r.retry && !r.job_card && !a.active && !r.blocked && !a.can_retry && !r.pending) {
-    btnRetry.style.display = "inline-flex";
-    btnRetry.textContent = `↻ Reintentar #${r.retry.message_id}`;
-    btnRetry.onclick = () => doRetry(r.retry.message_id);
-  } else {
-    btnRetry.style.display = "none";
-  }
-
-  // Quick Agent Mention Chips Bar
-  chips.innerHTML = `
-    <div class="agent-chip" onclick="insertMention('MASTER_IA')" title="Pedir a MASTER IA que coordine y ejecute lo acordado">
-      <span class="chip-av" style="background:linear-gradient(135deg,#f59e0b,#d97706)">🤖</span>
-      <span>@MASTER_IA</span>
-    </div>
-    <div class="agent-chip" onclick="insertMention('equipo')" title="Mencionar a todo el equipo para que debatan">
-      <span class="chip-av" style="background:linear-gradient(135deg,#8b5cf6,#ec4899)">🤝</span>
-      <span>@equipo</span>
-    </div>` +
-    r.members.map(m => `
-      <div class="agent-chip" data-name="${esc(m.name)}" data-id="${esc(m.id)}" onclick="insertMention(this.dataset.name)" oncontextmenu="event.preventDefault();openEditAgent(this.dataset.id)" title="Clic para mencionar a @${esc(m.name)} · Clic derecho para cambiar su API">
-        <span class="chip-av" style="background:${esc(m.color)}">${esc(m.avatar)}</span>
-        <span>@${esc(m.name)}</span>
-        <span class="chip-api-tag">${esc(m.provider === 'free' ? 'Gratis' : m.provider)}</span>
-      </div>`).join("") +
-    `<div class="agent-chip" onclick="openNewAgent()" style="border-style:dashed">＋ Agente</div>`;
+  drawer.hidden = false;
+  updateRoomHeader(r);
 
   // Render Messages Feed (deduplicated by event id across SSE reconnects)
   const itemsHtml = [];
   const seenEventIds = new Set();
+  let lastDay = "";
   for (const e of r.events) {
     if (e.id != null) {
       if (seenEventIds.has(e.id)) continue;
       seenEventIds.add(e.id);
     }
     const html = renderEventHtml(e);
-    if (html) itemsHtml.push(html);
+    if (!html) continue;
+    const day = dayLabel(e.at);
+    if (day && lastDay !== day) itemsHtml.push(`<div class="feed-day">${esc(day)}</div>`);
+    itemsHtml.push(html);
+    lastDay = day;
   }
+  S.feedDay = lastDay;
+  if (!itemsHtml.length) itemsHtml.push(`<div class="feed-empty" id="emptyConversation"><strong>Empieza la conversación</strong>Menciona a un agente o pulsa «Buscar mejoras» para revisar este proyecto.</div>`);
 
   const card = workPanel(r, true);
   itemsHtml.push(`<div id="inlineWorkSlot">${card || ""}</div>`);
@@ -1581,6 +1618,7 @@ function receiptBadgeHtml(receipt, readBy) {
 }
 
 function renderEventHtml(e) {
+  if (e.internal_coordination && !S.showTechLogs) return "";
   const evAttr = e.id != null ? ` id="ev-${Number(e.id)}"` : "";
   const isTechnical = Boolean(e.technical || e.author === "Sistema");
   const isMaster = Boolean(e.human && !e.personal_dot);
@@ -1640,10 +1678,10 @@ function renderEventHtml(e) {
   }
 
   const rowCls = isDekaz ? "mine dekaz-mine" : isMine ? "mine" : "theirs";
-  const avStyle = isDekaz ? "background:linear-gradient(135deg,#0f766e,#0ea5e9)" : isMaster ? "background:linear-gradient(135deg,#4f46e5,#2563eb)" : `background:${esc(e.color || "#8b5cf6")}`;
+  const time = `<time class="bubble-time">${fmtTime(e.at)}</time>`;
   const quoteHtml = e.quote ? `
-    <div class="quote-block" onclick="scrollToEvent(${e.quote.id})">
-      <div class="quote-author">↩ ${esc(e.quote.author)}</div>
+    <div class="quote-block" onclick="scrollToEvent(${Number(e.quote.id)})">
+      <div class="quote-author">${esc(e.quote.author)}</div>
       <div class="quote-text">${esc(e.quote.text)}</div>
     </div>` : "";
 
@@ -1654,16 +1692,18 @@ function renderEventHtml(e) {
     headerHtml = `
       <div class="bubble-header">
         <span class="sender-name">${who}</span>
-        <span class="sender-badge">${badge}</span>
+        <span class="sender-badge">${badge}</span>${time}
       </div>`;
   } else {
-    const stageTxt = e.specialist ? " · Especialista puntual" : e.stage ? ` · ${e.stage}` : "";
-    const roleTxt = S.catalog_profiles[e.profile] || e.profile || (e.evidence?.role) || "agente";
+    const stageTxt = e.stage || (e.specialist ? "Consulta especializada" : "");
+    const roleTxt = roleLabel(e.profile || e.evidence?.role) || "Agente";
+    const editable = e.member && S.room?.members?.some(m => m.id === e.member);
+    const author = editable ? `<button class="sender-link" data-id="${esc(e.member)}" onclick="openEditAgent(this.dataset.id)">${esc(e.author)}</button>` : esc(e.author);
     headerHtml = `
       <div class="bubble-header">
-        <span class="sender-name" style="color:${esc(e.color || 'var(--accent)')}" data-id="${esc(e.member || '')}" onclick="${e.member ? 'openEditAgent(this.dataset.id)' : ''}">${esc(e.author)}</span>
-        <span class="sender-badge">${esc(roleTxt + stageTxt)}</span>
-        <span class="sender-model">${esc(providerShortBadge(e.provider || "", e.model || "", e.route_reason || ""))}</span>
+        <span class="sender-name">${author}</span><span class="sender-badge">${esc(roleTxt)}</span>
+        ${stageTxt ? `<span class="sender-model">${esc(stageTxt)}</span>` : ""}
+        <span class="sender-model" title="${esc(e.route_reason || 'Modelo registrado en este mensaje')}">${esc(e.model ? agentConnection(e.provider, e.model) : 'Modelo no registrado')}</span>${time}
       </div>`;
   }
 
@@ -1672,11 +1712,14 @@ function renderEventHtml(e) {
     ev.kind && ev.kind !== "chat_reply" ? ev.kind : "",
     ev.file || "",
     ev.sha ? ev.sha.slice(0, 10) : (ev.revision ? ev.revision.slice(0, 10) : ""),
-    ev.run_id ? ev.run_id.slice(0, 16) : "",
+    S.showTechLogs && ev.run_id ? ev.run_id.slice(0, 16) : "",
     ev.duration ? `duración: ${ev.duration}` : "",
     ev.decision || "",
   ].filter(Boolean) : [];
   const evBar = evParts.length ? `<div style="margin-top:6px;font-size:11px;color:var(--muted);background:var(--input-bg);padding:4px 8px;border-radius:8px">${esc(evParts.join(" · "))}</div>` : "";
+  const support = Array.isArray(e.specialist_sources) && e.specialist_sources.length ?
+    `<details class="drawer-extra"><summary>Consultas del equipo (${e.specialist_sources.length})</summary>${e.specialist_sources.map(src =>
+      `<p><strong>${esc(src.name)}</strong> · ${esc(src.summary)}</p>`).join("")}</details>` : "";
 
   let checkHtml = "";
   if (isMaster) {
@@ -1685,9 +1728,7 @@ function renderEventHtml(e) {
     checkHtml = `<span>Canal Dekaz</span> <span class="checks read">✓</span>`;
   }
 
-  const avatarNode = isMine
-    ? `<div class="msg-avatar" style="${avStyle}" title="${isDekaz ? 'Dekaz (Dot personal)' : 'MASTER'}">${isDekaz ? '✦' : '👑'}</div>`
-    : `<div class="msg-avatar" style="${avStyle}" data-id="${esc(e.member || '')}" onclick="${e.member ? 'openEditAgent(this.dataset.id)' : ''}" title="Configurar a ${esc(e.author)}">${esc(e.avatar || "✨")}</div>`;
+  const avatarNode = agentAvatar({name:e.author, color:isDekaz ? "#167567" : isMaster ? "#4548ad" : e.color}, "msg-avatar");
 
   return `
     <div class="msg-row ${rowCls}"${evAttr}>
@@ -1697,18 +1738,32 @@ function renderEventHtml(e) {
           ${headerHtml}
           ${quoteHtml}
           <div class="bubble-text">${renderMarkdown(e.text)}</div>
+          ${isAgent ? messageFiles(e) : ""}
           ${evBar}
-        </div>
-        <div class="bubble-foot">
-          <span>${fmtTime(e.at)}</span>
-          ${checkHtml}
-          <button class="reply-btn-inline" data-author="${esc(isMaster ? 'MASTER' : isDekaz ? 'Dekaz' : e.author)}" data-preview="${esc(e.text.split("\n")[0].slice(0, 60))}" onclick="setReply(${e.id}, this.dataset.author, this.dataset.preview)">↩ Responder</button>
+          ${support}
+          <div class="bubble-foot">
+            ${checkHtml}
+            <button class="reply-btn-inline" data-author="${esc(isMaster ? 'MASTER' : isDekaz ? 'Dekaz' : e.author)}" data-preview="${esc(e.text.split("\n")[0].slice(0, 60))}" onclick="setReply(${Number(e.id)}, this.dataset.author, this.dataset.preview)">↩ Responder</button>
+          </div>
         </div>
       </div>
     </div>`;
 }
 
+function repoIdentity(r) {
+  const repo = r.github_repo;
+  const linked = typeof repo === "string" && /^[\w-]+\/[\w.-]+$/.test(repo) && !repo.endsWith(".");
+  const source = linked ? `<a href="https://github.com/${esc(repo)}" target="_blank" rel="noopener noreferrer" title="Abrir ${esc(repo)} en GitHub">${icon("github")}<b>${esc(r.name === repo ? 'GitHub' : repo)}</b> ↗</a>` :
+    `<span>${icon("folder")}<b>Proyecto local</b></span>`;
+  const target = r.kit_status?.target;
+  return source + (target ? `<span title="Rama de destino: ${esc(target)}">${icon("branch")}<b>${esc(target)}</b></span>` : "");
+}
+
 function updateRoomHeader(r) {
+  const title = document.getElementById("headerTitle");
+  title.title = title.textContent = r.name;
+  document.getElementById("headerRepo").innerHTML = repoIdentity(r);
+  document.getElementById("btnPersonalDot").textContent = r.personal_dot_enabled ? "Mi Dot · Canal activo" : "Mi Dot de ChatGPT";
   const dot = document.getElementById("headerDot");
   const sub = document.getElementById("headerSubtitle");
   const a = r.automation || {};
@@ -1725,8 +1780,36 @@ function updateRoomHeader(r) {
       a.status === "permission" ? "Permiso pendiente" :
       a.active ? (a.detail || "Coordinación automática") :
       r.job_card?.state === "error" ? "Intervención incompleta" :
-      r.members.length ? `${r.members.length} en el equipo · Sin actividad` : "Configura el equipo del proyecto";
+      r.paperclip?.active_execution ? `Tarea · ${r.paperclip.active_execution.title}` :
+      r.kit_status?.task ? `Tarea · ${r.kit_status.task.title}` : "Sin actividad";
   }
+  const count = r.members.length;
+  const advisors = r.engine === "paperclip" ? (r.paperclip?.specialist_profiles || []).length : 0;
+  sub.title = sub.textContent = `${count} agente${count === 1 ? '' : 's'}${advisors ? ` + ${advisors} de apoyo` : ''} · ${sub.textContent}`;
+
+  const search = document.getElementById("btnConsultCode");
+  search.disabled = S.consultBusy || S.workBusy || searchUnavailable(r);
+  search.title = searchUnavailable(r) ? "Disponible al terminar el turno o la tarea" : "Comparar oportunidades de mejora";
+  document.getElementById("consultLabel").textContent = S.consultBusy ? "Consultando…" : "Buscar mejoras";
+  const decision = r.paperclip?.active_execution?.awaiting_master_approval || (!r.paperclip?.active_execution && r.paperclip?.proposal?.important) || a.can_integrate;
+  document.getElementById("btnToggleDrawer").className = `hdr-btn${decision ? ' needs-decision' : ''}`;
+  document.getElementById("detailsButtonLabel").textContent = decision ? "Tu decisión" : "Detalles";
+  const btnStop = document.getElementById("btnStopResume");
+  btnStop.style.display = (r.blocked && (a.can_resume !== false || a.confirm_stop)) ||
+    (!r.blocked && !a.can_integrate && (r.live?.active || a.active || r.job_card?.state === "error")) ? "inline-flex" : "none";
+  btnStop.textContent = r.blocked ? "Reanudar" : "Pausar";
+  const retry = document.getElementById("btnRetryTop");
+  retry.style.display = r.retry && !r.job_card && !a.active && !r.blocked && !a.can_retry && !r.pending ? "inline-flex" : "none";
+  if (r.retry) retry.onclick = () => doRetry(r.retry.message_id);
+
+  const chips = document.getElementById("agentChipsBar");
+  const buttons = `<button class="agent-chip" onclick="insertMention('equipo')" title="Mencionar a todo el equipo">${icon("team")} @equipo</button>` +
+    r.members.map(m => {
+      const facts = agentFacts(r, m);
+      const hint = `Mencionar a ${m.name} · ${roleLabel(m.profile)} · ${facts.state} · ${facts.model}`;
+      return `<button class="agent-chip" data-name="${esc(m.name)}" data-id="${esc(m.id)}" onclick="insertMention(this.dataset.name)" oncontextmenu="event.preventDefault();openEditAgent(this.dataset.id)" title="${esc(hint)}">${agentAvatar(m, 'chip-av')}${esc(m.name)}</button>`;
+    }).join("") + (r.engine === "paperclip" ? `<button class="agent-chip" onclick="insertMention('MASTER_IA')" title="Mencionar al coordinador local">@MASTER_IA</button>` : "");
+  if (buttons !== S.chipMarkup) { chips.innerHTML = buttons; S.chipMarkup = buttons; }
 }
 
 function applyRoomDelta(delta, scrollBottom = false) {
@@ -1735,7 +1818,7 @@ function applyRoomDelta(delta, scrollBottom = false) {
   if (!slot) return false;
 
   // Merge updated metadata cleanly into active room
-  for (const k of ["automation", "engine", "paperclip", "team", "agent_setup", "blocked", "pending",
+  for (const k of ["automation", "engine", "paperclip", "team", "team_assessment", "agent_setup", "blocked", "pending",
                    "limits", "usage", "members", "default_recipient", "kit_status", "work", "draft",
                    "job_card", "retry", "live"]) {
     if (k in delta) S.room[k] = delta[k];
@@ -1754,7 +1837,13 @@ function applyRoomDelta(delta, scrollBottom = false) {
       existingIds.add(e.id);
       if (e.id == null || !document.getElementById(`ev-${e.id}`)) {
         const html = renderEventHtml(e);
-        if (html) slot.insertAdjacentHTML("beforebegin", html);
+        if (html) {
+          document.getElementById("emptyConversation")?.remove();
+          const day = dayLabel(e.at);
+          const separator = day && day !== S.feedDay ? `<div class="feed-day">${esc(day)}</div>` : "";
+          slot.insertAdjacentHTML("beforebegin", separator + html);
+          S.feedDay = day;
+        }
       }
     }
   }
@@ -1792,15 +1881,16 @@ function renderLiveBubble(live) {
   const bodyHtml = live.partial && !S.room?.kit_status?.task
     ? `<div class="bubble-text">${renderMarkdown(live.partial)}</div>`
     : `<div class="typing-dots"><span></span><span></span><span></span></div>`;
+  const member = S.room?.members?.find(m => isLiveMember(live, m));
+  const role = roleLabel(member?.profile || live.profile) || live.role || "Agente";
   slot.innerHTML = `
     <div class="msg-row theirs">
-      <div class="msg-avatar" style="background:${esc(live.color || '#8b5cf6')}">${esc(live.avatar || "✨")}</div>
+      ${agentAvatar(live, "msg-avatar")}
       <div class="msg-col">
         <div class="bubble">
           <div class="bubble-header">
-            <span class="sender-name" style="color:${esc(live.color || 'var(--accent)')}">${esc(live.name)}</span>
-            <span class="sender-badge">${esc(live.stage)}</span>
-            <span class="sender-model">${esc(providerShortBadge(live.provider, live.model, live.route_reason || ""))}</span>
+            <span class="sender-name">${esc(live.name)}</span><span class="sender-badge">${esc(role)}</span>
+            <span class="agent-state working">${esc(live.stage)}</span><span class="sender-model">${esc(liveModel(live))}</span>
           </div>
           ${bodyHtml}
         </div>
@@ -1812,8 +1902,8 @@ function renderLiveBubble(live) {
   }
 }
 
-function actionButton(kind, label, primary = false) {
-  return `<button class="${primary ? 'btn-primary' : 'btn-secondary'}" data-work="${esc(kind)}" ${S.workBusy ? 'disabled' : ''}>${esc(label)}</button>`;
+function actionButton(kind, label, primary = false, disabled = false) {
+  return `<button class="${primary ? 'btn-primary' : 'btn-secondary'}" data-work="${esc(kind)}" ${S.workBusy || disabled ? 'disabled' : ''}>${esc(label)}</button>`;
 }
 
 // One decision model for the conversation and the drawer. Never infer approval
@@ -1862,6 +1952,24 @@ function workPanel(r, inline) {
       <div class="work-note">${esc(det)}</div>
       <div class="work-actions">${btns.join("")}</div>
     </div>`;
+  }
+  const proposal = r.engine === "paperclip" ? r.paperclip?.proposal : null;
+  if (proposal && !inline) {
+    return `<section class="work-status" data-tone="${proposal.important ? 'error' : 'neutral'}">
+      <div class="rich-card-title">${proposal.important ? 'Tu decisión · cambio importante' : 'Propuesta lista'}</div>
+      <div class="work-note">${esc(proposal.title)} · <code>${esc(proposal.path)}</code></div>
+      ${proposal.detail ? `<div class="work-note">${esc(proposal.detail)}</div>` : ''}
+      <details><summary>Qué se va a comprobar</summary><ul>${(proposal.criteria || []).map(c => `<li>${esc(c)}</li>`).join('')}</ul></details>
+      <div class="card-actions"><button class="btn-primary" onclick="startPaperclipProposal(this)"
+        ${searchUnavailable(r) || S.workBusy ? 'disabled' : ''}>${proposal.important ? 'Aprobar e iniciar' : 'Iniciar propuesta'}</button></div>
+    </section>`;
+  }
+  const next = r.engine === "paperclip" ? r.paperclip?.next_step : null;
+  if (next && !inline) {
+    const action = next.kind === "discovery" ? actionButton("discover", "Continuar con el equipo", true, searchUnavailable(r)) :
+      next.kind === "prototype" ? actionButton("preparePrototype", "Preparar encargo", true, searchUnavailable(r)) : "";
+    return `<section class="work-status"><div class="rich-card-title">${esc(next.title)}</div>
+      <div class="work-note">${esc(next.detail)}</div>${action ? `<div class="card-actions">${action}</div>` : ''}</section>`;
   }
   const a = r.automation || {}, st = r.kit_status || {}, t = st.task;
   const jc = r.job_card, draft = r.draft?.report, live = r.live?.active;
@@ -1950,11 +2058,12 @@ function workPanel(r, inline) {
     tone = "error";
   } else {
     if (inline) return "";
-    title = S.prefs.auto_work === false ? "Conversación manual" : "Pide una mejora en el chat";
-    detail = a.delegated ? "El equipo comparará opciones. Dekaz decidirá qué abordar y comprobará el resultado antes de integrarlo." :
-      S.prefs.auto_work === false ? "Puedes revisar una idea antes de empezar." :
-      "Escribe «Mejorad este proyecto». El equipo preparará el cambio y tú decidirás si se integra.";
-    if (!live) actions.push(button("inspect", "Buscar mejoras", true), button("manual", "Definir manualmente"));
+    title = S.prefs.auto_work === false ? "Conversación manual" : "A la espera de un encargo";
+    detail = a.delegated ? "Dekaz puede iniciar la mejora que elija el equipo." :
+      S.prefs.auto_work === false ? "Puedes revisar una idea antes de empezar." : "El equipo comparará opciones cuando pidas una mejora.";
+    return `<section class="work-status work-idle"><span class="metric-icon">${icon('code')}</span>
+      <div><strong>${esc(title)}</strong><p>${esc(detail)}</p></div></section>` +
+      (live ? "" : `<div class="work-shortcuts">${button('inspect', 'Buscar mejoras', false, S.consultBusy || searchUnavailable(r))}${button('manual', 'Definir manualmente')}</div>`);
   }
   const flow = a.flow || {};
   if (flow.responsable) extra += `<div class="work-note">Responsable: ${esc(flow.responsable)}</div>`;
@@ -1975,10 +2084,30 @@ function roleLabel(role, team = S.room?.team) {
 }
 
 function agentConnection(provider, model) {
-  if (!provider) return "";
-  const label = S.connections.find(c => c.id === provider)?.label?.split(" (")[0] || provider;
-  const name = provider === "openai" ? "OpenAI" : provider === "free" ? "Gratis" : label;
+  const known = {openai:"OpenAI", free:"Gratis", openrouter:"OpenRouter", gemini:"Gemini", groq:"Groq", ollama:"Ollama", deepseek:"DeepSeek", hermes:"Hermes", paperclip:"Paperclip"};
+  const name = known[provider] || S.connections.find(c => c.id === provider)?.label?.split(" (")[0] || provider;
   return [name, /^(auto|smart)$/i.test(model) ? "Auto" : model].filter(Boolean).join(" · ");
+}
+
+function isLiveMember(live, p) {
+  return !!live?.active && (live.mid && p.id ? live.mid === p.id : live.name === p.name);
+}
+
+function liveModel(live) {
+  const known = live.model && !/^(auto|smart)$/i.test(live.model);
+  return agentConnection(live.provider, known ? live.model : "Modelo por confirmar");
+}
+
+function agentFacts(r, p) {
+  const inTurn = isLiveMember(r.live, p);
+  const active = inTurn || (!r.live && !!p.active);
+  const queued = (r.live?.queued || []).includes(p.name);
+  const assigned = !!p.assigned || (r.engine === "paperclip" && (r.paperclip?.task_participants || []).some(m => m.name === p.name));
+  const failed = p.supportStatus === "error";
+  const state = active ? (r.live?.stage || "En turno") : queued ? "En cola" : failed ? "Falló la consulta" :
+    assigned ? "En tarea · sin turno" : p.vacant ? "Sin agente vinculado" : p.planned ? "En reserva" : p.onDemand ? "Bajo demanda" : "Sin actividad";
+  const model = inTurn ? liveModel(r.live) : agentConnection(p.provider, p.model || "Sin configurar");
+  return {active, assigned, state, model, tone:active ? "working" : failed ? "error" : (queued || assigned) ? "waiting" : ""};
 }
 
 function drawTeam(r) {
@@ -1986,38 +2115,62 @@ function drawTeam(r) {
   const roster = r.members || [], profiles = r.team || [];
   const people = roster.map(m => {
     const profile = profiles.find(p => p.name === m.name && p.profile === m.profile);
-    return {...m, ...profile, active: !!profile?.active || !!(r.live?.active && r.live.name === m.name)};
+    return {...profile, ...m};
   });
   for (const p of profiles) {
-    if (!people.some(m => m.name === p.name && m.profile === p.profile)) people.push(p);
+    if (!people.some(m => m.name === p.name && m.profile === p.profile)) people.push({...p, vacant:!p.provider});
   }
-  const groups = {project:people, task:people.filter(p => p.assigned), now:people.filter(p => p.active)};
+  if (r.engine === "paperclip") {
+    for (const p of r.paperclip?.available_profiles || []) {
+      const match = people.find(m => (m.id && m.id === p.member_id) || m.name === p.name);
+      if (!match) people.push({...p, profile:p.role_profile_id || p.profile_id, role_name:p.role, model:p.requested_model || p.model});
+      else if (match.vacant) Object.assign(match, {vacant:false, provider:p.provider, model:p.requested_model || p.model});
+    }
+    for (const p of r.paperclip?.specialist_profiles || []) {
+      const existing = people.find(m => m.name === p.name);
+      const status = {supportStatus:p.status, supportDetail:p.detail};
+      if (existing) Object.assign(existing, status);
+      else people.push({...p, ...status, profile:p.profile_id, role_name:p.role, onDemand:true});
+    }
+  }
+  const groups = {project:people, task:people.filter(p => agentFacts(r,p).assigned), now:people.filter(p => agentFacts(r,p).active)};
   if (r.live?.active && !groups.now.some(p => p.name === r.live.name)) {
     const specialist = r.automation?.needs?.find(n => n.name === r.live.name);
-    groups.now.push({...r.live, active:true, profile:specialist?.skill || r.live.stage,
-      reason:specialist?.reason, deliverable:specialist?.deliverable});
+    const liveSupport = {...r.live, active:true, profile:specialist?.skill || r.live.profile || r.live.role || "Agente",
+                         reason:specialist?.reason, deliverable:specialist?.deliverable};
+    groups.now.push(liveSupport);
+    if (r.live.phase === "advice") people.push(liveSupport);
   }
-  const labels = {project:"Proyecto", task:"Tarea", now:"Ahora"};
-  document.getElementById("teamTabs").innerHTML = Object.keys(labels).map(key =>
-    `<button data-team-view="${key}" aria-pressed="${S.teamView === key}">${labels[key]} · ${groups[key].length}</button>`).join("");
+  const labels = {project:"Todos", task:"En tarea", now:"Ahora"};
+  const titles = {project:"Agentes del proyecto", task:"Agentes en tarea", now:"En turno"};
+  document.getElementById("agentListTitle").textContent = `${titles[S.teamView]} (${groups[S.teamView].length})`;
+  const filter = document.getElementById("teamTabs");
+  filter.innerHTML = Object.keys(labels).map(key =>
+    `<option value="${key}">${labels[key]} (${groups[key].length})</option>`).join("");
+  filter.value = S.teamView;
   const open = new Set(Array.from(memBox.querySelectorAll("details[open]"), el => el.dataset.name));
   const line = (label, value) => value ? `<p><strong>${esc(label)}</strong> · ${esc(value)}</p>` : "";
   memBox.innerHTML = groups[S.teamView].map(p => {
     const editable = roster.find(m => m.name === p.name && m.profile === p.profile);
-    const color = /^#[a-f0-9]{6}$/i.test(p.color || "") ? p.color : "var(--accent)";
+    const facts = agentFacts(r, p);
+    const notes = r.paperclip?.memory?.agent_notes || {};
+    const count = Number(notes[(p.name || "").toLowerCase()] || notes[`specialist:${p.profile}`] || 0);
     return `<details class="team-profile" data-name="${esc(p.name)}" ${open.has(p.name) ? 'open' : ''}>
-      <summary><span class="member-card">
-        <span class="avatar-circle" style="background:${color}">${esc(p.avatar || "✦")}</span>
-        <span class="member-info"><span class="member-name">@${esc(p.name)}
-          ${p.active ? '<span class="team-now">En turno</span>' : ""}
-        </span><span class="member-sub team-role">${esc(roleLabel(p.profile, profiles))}</span>
-        ${p.provider ? `<span class="team-model">${esc(agentConnection(p.provider, p.model))}</span>` : ""}</span>
-      </span></summary>
+      <summary class="member-card">${agentAvatar(p, "avatar-circle")}
+        <span class="member-info"><span class="member-name">${esc(p.name)}
+          <span class="team-role">${esc(p.role_name || roleLabel(p.profile, profiles) || 'Agente')}</span></span>
+          <span class="agent-facts"><span class="agent-state ${facts.tone}">${esc(facts.state)}</span>
+          <span class="team-model" title="${facts.active ? 'Modelo del turno' : 'Modelo configurado'}">${icon('model')}${esc(facts.model)}</span></span>
+          ${p.supportDetail && !facts.active ? `<span class="member-sub team-role">${esc(p.supportDetail)}</span>` : ''}
+        </span>
+      </summary><div class="profile-body">
       ${line("Motivo", p.reason)}${line("Responsabilidad", p.responsibility)}${line("Entrega", p.deliverable)}
       ${line("Cuándo interviene", p.activation)}
-      ${p.active && r.live?.active && r.live.name === p.name ? line("Modelo en uso", [r.live.model, r.live.route_reason].filter(Boolean).join(" · ")) : ""}
-      ${editable ? `<button class="icon-pill" data-id="${esc(editable.id)}" onclick="openEditAgent(this.dataset.id)">Configurar agente</button>` : ""}
-    </details>`;
+      ${count ? line("Memoria privada", `${count} notas de esta sala`) : ''}
+      ${facts.active ? line("Modelo configurado", agentConnection(editable?.provider, editable?.model)) : ""}
+      ${editable ? `<button class="icon-pill" data-id="${esc(editable.id)}" onclick="openEditAgent(this.dataset.id)">${esc(editable.avatar || '')} Configurar agente</button>` : ""}
+      ${p.onDemand && p.profile !== 'review' ? `<button class="icon-pill" data-profile="${esc(p.profile)}" onclick="insertMention(this.dataset.profile)">Consultar</button>` : ""}
+      </div></details>`;
   }).join("") || `<p class="work-note">${({project:"Analiza el proyecto para configurar el equipo.", task:"Sin asignaciones en esta tarea.", now:"Nadie está trabajando ahora."})[S.teamView]}</p>`;
   const needs = r.automation?.needs || [];
   const states = {pending:"Pendiente", active:"En curso", prepared:"Preparada", running:"En curso",
@@ -2026,8 +2179,8 @@ function drawTeam(r) {
   document.getElementById("drawerNeeds").innerHTML = needs.length ? "<strong>Consultas especializadas</strong>" +
     needs.map(n => `<details class="team-profile"><summary>${esc(n.name || n.skill)} · ${esc(states[n.status] || n.status)}</summary>
       ${line("Especialidad", n.skill)}${line("Motivo", n.reason)}${line("Entrega", n.deliverable)}</details>`).join("") : "";
-  const lock = !!(r.kit_status?.task || r.live?.active || r.pending || r.blocked || r.automation?.active || r.job_card);
-  document.getElementById("btnTeamAnalysis").disabled = lock || S.workBusy;
+  const lock = searchUnavailable(r) || r.automation?.active;
+  document.getElementById("btnTeamAnalysis").disabled = !!lock || S.workBusy || S.consultBusy;
   const assessment = r.team_assessment;
   const levels = {low:"bajo",medium:"medio",high:"alto"};
   const complexity = {low:"baja",medium:"media",high:"alta"};
@@ -2035,13 +2188,35 @@ function drawTeam(r) {
   const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const result = setup && setup.revision === assessment?.revision
     ? `${count(setup.total,"ficha")} · ${count(setup.updated,"actualizada")} · ${count(setup.created,"nueva")} · ${setup.preserved} sin cambios`
-    : "Configura las fichas de todos los agentes de esta sala.";
-  document.getElementById("teamAnalysisHelp").textContent = lock ? "Podrás ajustar el equipo entre tareas." :
-    result + (assessment ? `\n${assessment.revision.slice(0,10)} · Complejidad ${complexity[assessment.complexity]} · Riesgo ${levels[assessment.risk]}` : "");
+    : "";
+  document.getElementById("teamAnalysisHelp").textContent = lock ? "Podrás ajustar el equipo entre tareas." : result;
+  document.getElementById("projectAssessment").textContent = assessment ?
+    `Revisión ${assessment.revision.slice(0,10)} · Complejidad ${complexity[assessment.complexity]} · Riesgo ${levels[assessment.risk]}` : "";
+}
+
+function setDetailView(view) {
+  S.detailView = view;
+  const activity = view === "activity";
+  document.getElementById("showTeam").ariaPressed = String(!activity);
+  document.getElementById("showActivity").ariaPressed = String(activity);
+  document.getElementById("detailsTeam").hidden = activity;
+  document.getElementById("detailsActivity").hidden = !activity;
 }
 
 function renderDrawer(r) {
   drawTeam(r);
+  const pendingDecision = r.paperclip?.active_execution?.awaiting_master_approval ? r.paperclip.active_execution.approved_sha :
+    r.paperclip?.proposal?.important ? r.paperclip.proposal.based_on : r.automation?.can_integrate ? r.automation.sha : null;
+  const decisionKey = pendingDecision ? `${r.id}:${pendingDecision}` : null;
+  if (decisionKey && S.decisionPanelKey !== decisionKey && typeof window !== "undefined" && window.matchMedia("(min-width: 960px)").matches) {
+    document.getElementById("infoDrawer").classList.remove("collapsed");
+    document.getElementById("btnToggleDrawer").ariaExpanded = "true";
+  }
+  S.decisionPanelKey = decisionKey;
+  setDetailView(S.detailView);
+  document.getElementById("recentActivity").innerHTML = (r.events || []).slice(-6).reverse().map(e =>
+    `<li><time>${fmtTime(e.at)}</time><strong>${esc(e.author)}</strong><p>${esc(e.text.split("\n")[0].slice(0,110))}</p></li>`
+  ).join("") || `<li class="work-note">Todavía no hay actividad en esta sala.</li>`;
   document.getElementById("delegationHint").hidden = !r.automation?.delegated;
   const t = r.kit_status?.task;
   const a = r.automation || {};
@@ -2049,7 +2224,8 @@ function renderDrawer(r) {
   document.getElementById("kitPhaseBadge").textContent = r.pending ? "Recuperación" :
     r.blocked ? "En pausa" : a.status === "permission" ? "Permiso" :
     a.can_integrate ? "Tu decisión" : r.job_card?.state === "error" ? "Incompleta" :
-    phases[t?.phase] || (a.active ? "En curso" : "Disponible");
+    r.paperclip?.active_execution?.awaiting_master_approval || r.paperclip?.proposal?.important ? "Tu decisión" :
+    phases[r.paperclip?.active_execution?.phase || t?.phase] || (r.paperclip?.proposal ? "Propuesta" : a.active ? "En curso" : "Disponible");
   document.getElementById("drawerWorkBox").innerHTML = workPanel(r, false);
   document.getElementById("btnOpenLimits").disabled = limitsUnavailable(r);
   document.getElementById("btnOpenLimits").title = r.work ? "Amplía las intervenciones o la reserva de salida" : "Configura la ronda";
@@ -2061,7 +2237,7 @@ function renderDrawer(r) {
   const pcPartial = !!(b.partial_coverage || pc.spend?.partial_coverage);
   const mem = pc.memory || {room_notes: 0, agent_notes: {}};
   const agentMemCount = Object.values(mem.agent_notes || {}).reduce((acc, n) => acc + Number(n || 0), 0);
-  const pcCardHtml = `
+  document.getElementById("drawerEngine").innerHTML = `
     <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
       <div style="display:flex;justify-content:space-between;align-items:center;font-weight:700;color:var(--ink);font-size:12.5px;margin-bottom:6px">
         <span>Motor de esta sala</span>
@@ -2076,6 +2252,7 @@ function renderDrawer(r) {
         <button class="icon-pill" onclick="createLocalBackup()">💾 Respaldo</button>
         <button class="icon-pill" onclick="paperclipAction('health')">🩺 Salud</button>
         <button class="icon-pill" onclick="paperclipAction('sync')">${r.engine === "paperclip" ? "Sincronizar equipo" : "Activar Paperclip + Hermes"}</button>
+        ${r.engine === "paperclip" ? `<button class="icon-pill" onclick="paperclipAction('coordinator')">${pc.coordinator?.primary ? 'Volver a seleccionar MASTER IA' : 'Hacer a MASTER IA principal en Paperclip'}</button>` : ''}
         ${(pc.pending_approvals || []).length ? `<button class="icon-pill" onclick="paperclipAction('approve-onboarding')">✅ Aprobar alta</button>` : ""}
         ${pcExec && ["paused", "blocked", "retry_pending"].includes(pcExec.state) ? `<button class="icon-pill" onclick="paperclipAction('resume')">▶ Reanudar</button>` : ""}
         ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>` : ""}
@@ -2085,17 +2262,11 @@ function renderDrawer(r) {
       </div>
     </div>`;
   document.getElementById("drawerUsage").innerHTML = `
-    ${pcCardHtml}
-    <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
-      <div style="display:flex;justify-content:space-between;font-weight:700;color:var(--ink);font-size:12.5px">
-        <span>Gasto total estimado</span>
-        <span>$${Number(b.spent_usd || 0).toFixed(4)}</span>
-      </div>
-      <div style="font-size:11px;display:flex;justify-content:space-between">
-        <span>En caché · <strong>${Number(b.cached_tokens || 0)} tok</strong></span>
-        ${pcPartial ? `<span style="color:#b45309">cobertura parcial</span>` : ""}
-      </div>
-    </div>
+    <div class="spend-card"><span class="metric-icon">${icon('chart')}</span><div class="spend-body">
+      <div><strong>Gasto total estimado</strong><strong>$${Number(b.spent_usd || 0).toFixed(4)}</strong></div>
+      <div><small>En caché · ${Number(b.cached_tokens || 0)} tok</small>${pcPartial ? '<small>Cobertura parcial</small>' : ''}</div>
+    </div></div>`;
+  document.getElementById("roundDetails").innerHTML = `
     <div>Intervenciones en ronda · <strong>${Number(u.count)} / ${Number(lim.calls)}</strong></div>
     ${u.count >= lim.calls ? '<div>Límite de intervenciones alcanzado. Pulsa Ajustar para ampliarlo.</div>' : ''}
     <div>Tokens de la ronda · <strong>${Number(u.tokens || 0)}</strong></div>
@@ -2133,16 +2304,28 @@ async function createLocalBackup() {
 
 async function paperclipAction(action, payload = {}) {
   if (!S.room) return;
+  const roomId = S.room.id;
   try {
-    const res = await api("/api/paperclip/" + action, { room_id: S.room.id, ...payload });
-    if (res.room) {
+    const res = await api("/api/paperclip/" + action, { room_id: roomId, ...payload });
+    if (res.room && S.room?.id === roomId) {
       S.room = res.room;
       renderRoom(false);
     }
     if (res.budget) S.budget = res.budget;
-    toast("Paperclip · " + action + " completado");
+    toast(action === "coordinator" ? "MASTER IA es el agente principal en Paperclip" : "Paperclip · " + action + " completado");
   } catch (e) {
     toast(e.message, true);
+  }
+}
+
+async function startPaperclipProposal(button) {
+  const p = S.room?.paperclip?.proposal;
+  if (!p || button.disabled || searchUnavailable(S.room)) return;
+  button.disabled = true;
+  try {
+    await paperclipAction("start-proposal", { revision:p.revision, event_id:p.based_on });
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -2196,15 +2379,12 @@ function connectSSE() {
     if (S.room && S.room.id === pkt.room_id) {
       const old = S.room.live;
       S.room.live = pkt.live;
-      if (old?.active !== pkt.live?.active || old?.name !== pkt.live?.name) {
-        renderRoom(false);
-        return;
-      }
-      const dot = document.getElementById("headerDot");
-      const sub = document.getElementById("headerSubtitle");
-      if (pkt.live && pkt.live.active) {
-        dot.className = "status-dot typing";
-        sub.textContent = `${pkt.live.name} está ${pkt.live.stage}`;
+      // Token-only streaming should not replace the roster while someone is reading a profile.
+      if (["active","mid","name","stage","provider","model"].some(k => old?.[k] !== pkt.live?.[k]) ||
+          JSON.stringify(old?.queued) !== JSON.stringify(pkt.live?.queued)) {
+        updateRoomHeader(S.room);
+        renderDrawer(S.room);
+        document.getElementById("inlineWorkSlot").innerHTML = workPanel(S.room, true) || "";
       }
       renderLiveBubble(pkt.live);
     }
@@ -2233,6 +2413,7 @@ function connectSSE() {
 async function switchRoom(id) {
   document.getElementById("projectSidebar").classList.remove("show-list");
   S.teamView = "project";
+  S.detailView = "team";
   S.replyTo = null;
   updateReplyBanner();
   await loadBootstrap(id, true);
@@ -2290,7 +2471,8 @@ async function sendMessage() {
 
 function searchUnavailable(r) {
   return !!(r.work || r.job_card || r.live?.active || r.pending || r.blocked ||
-    r.kit_status?.task || r.kit_status?.paused || r.kit_status?.running?.length);
+    r.live?.queued?.length || r.kit_status?.task || r.kit_status?.paused || r.kit_status?.running?.length ||
+    (r.engine === "paperclip" && (r.paperclip?.active_execution || r.paperclip?.chat_run || r.paperclip?.chat_recovering)));
 }
 
 async function doConsult(mode) {
@@ -2298,17 +2480,18 @@ async function doConsult(mode) {
   if (mode !== "team" && searchUnavailable(S.room)) return toast("El equipo está ocupado. Se conserva el turno actual.");
   const id = S.room.id;
   S.consultBusy = true;
-  const button = document.getElementById("btnConsultCode");
-  button.disabled = true;
+  updateRoomHeader(S.room);
+  renderDrawer(S.room);
   try {
     const res = await api("/api/consult", { room_id: id, mode });
     if (S.room?.id !== id) return;
     S.room = res.room; S.rooms = res.rooms;
+    if (res.budget) S.budget = res.budget;
     renderSidebar(); renderRoom(true);
   } catch (e) { toast(e.message, true); }
   finally {
     S.consultBusy = false;
-    button.disabled = !S.room || searchUnavailable(S.room);
+    if (S.room) { updateRoomHeader(S.room); renderDrawer(S.room); }
   }
 }
 
@@ -2365,6 +2548,7 @@ async function workAction(kind, payload = {}) {
 
 function openDecision(kind) {
   if (!S.room || S.workBusy) return;
+  if (kind === "team" && (S.consultBusy || searchUnavailable(S.room))) return;
   if (kind === "withdraw" && !canWithdraw(S.room)) return;
   const a = S.room.automation || {};
   const target = a.target || S.room.kit_status?.target;
@@ -2442,6 +2626,16 @@ function runWorkButton(kind) {
     case "draft": return openWorkModal(true);
     case "manual": return openWorkModal(false);
     case "inspect": return doConsult("search");
+    case "discover": return doConsult("search");
+    case "preparePrototype": {
+      const command = r.paperclip?.next_step?.command;
+      const input = document.getElementById("msgInput");
+      if (!command) return;
+      if (!input.value.trim()) input.value = command;
+      autoGrow(input);
+      input.focus();
+      return;
+    }
     case "refresh": return loadBootstrap(r.id, false).catch(e => toast(e.message, true));
     case "file": return openRepoFile(r.draft.report.path);
     case "diff":
@@ -2534,9 +2728,10 @@ async function openConnectionsModal() {
     S.connections = data.connections;
     S.prefs = data.prefs;
     if (data.budget) S.budget = data.budget;
-    document.getElementById("prefDefaultProvider").value = S.prefs.default_provider || "auto";
+    document.getElementById("prefDefaultProvider").value = S.prefs.default_provider || "openai";
     document.getElementById("prefFreePrimary").value = S.prefs.free_primary || "openrouter";
     document.getElementById("prefMaxHops").value = String(S.prefs.max_hops ?? 3);
+    document.getElementById("prefAutonomousCycles").value = String(S.prefs.autonomous_cycles ?? 3);
     document.getElementById("prefAutoWork").checked = S.prefs.auto_work !== false;
     document.getElementById("prefDelegated").checked = S.prefs.delegated === true;
     renderConnectionsList();
@@ -2901,9 +3096,14 @@ function closeMenus() {
 
 /* Wire DOM Events */
 document.addEventListener("DOMContentLoaded", async () => {
-  const compact = window.matchMedia("(max-width: 1080px)");
-  if (compact.matches) document.getElementById("infoDrawer").classList.add("collapsed");
-  compact.addEventListener("change", e => document.getElementById("infoDrawer").classList.toggle("collapsed", e.matches));
+  const compact = window.matchMedia("(max-width: 959px)");
+  const drawer = document.getElementById("infoDrawer"), toggle = document.getElementById("btnToggleDrawer");
+  function collapseDrawer(collapse) {
+    drawer.classList.toggle("collapsed", collapse);
+    toggle.ariaExpanded = String(!collapse);
+  }
+  collapseDrawer(compact.matches);
+  compact.addEventListener("change", e => collapseDrawer(e.matches));
   // Emoji Grid
   document.getElementById("emojiGrid").innerHTML = EMOJIS.map(em =>
     `<button class="emoji-btn" onclick="const i=document.getElementById('msgInput');i.value+='${em}';i.focus();closeMenus()">${em}</button>`
@@ -2922,19 +3122,22 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("btnConnectionsTop").onclick = openConnectionsModal;
   document.getElementById("btnLinkProject").onclick = openProjectModal;
-  document.getElementById("btnGitHub").onclick = () => openGitHub();
-  document.getElementById("btnRoomGitHub").onclick = () => openGitHub();
+  document.getElementById("btnGitHub").onclick = () => openGitHub("browse");
+  document.getElementById("btnRoomGitHub").onclick = () => openGitHub("current");
   document.getElementById("btnPersonalDot").onclick = () => openPersonalDot();
   document.getElementById("chatSearch").oninput = renderSidebar;
 
-  document.getElementById("headerInfoToggle").onclick = () => {
-    document.getElementById("infoDrawer").classList.toggle("collapsed");
+  toggle.onclick = () => {
+    const opening = drawer.classList.contains("collapsed");
+    collapseDrawer(!opening);
+    if (opening && compact.matches) document.getElementById("btnHideDrawer").focus();
   };
-  document.getElementById("btnToggleDrawer").onclick = () => {
-    document.getElementById("infoDrawer").classList.toggle("collapsed");
-  };
+  document.getElementById("btnHideDrawer").onclick = () => { collapseDrawer(true); toggle.focus(); };
+  document.getElementById("showTeam").onclick = () => setDetailView("team");
+  document.getElementById("showActivity").onclick = () => setDetailView("activity");
   document.getElementById("btnToggleLogs").onclick = () => {
     S.showTechLogs = !S.showTechLogs;
+    document.getElementById("btnToggleLogs").ariaPressed = String(S.showTechLogs);
     renderRoom(false);
     toast(S.showTechLogs ? "Mostrando eventos técnicos del Kit" : "Vista limpia de conversación");
   };
@@ -2944,10 +3147,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnStopResume").onclick = () => runWorkButton(S.room?.blocked ? "resume" : "stop");
   document.getElementById("decisionConfirm").onclick = confirmDecision;
   document.getElementById("btnTeamAnalysis").onclick = () => runWorkButton("team");
-  document.getElementById("teamTabs").onclick = e => {
-    const btn = e.target.closest("button[data-team-view]");
-    if (!btn || !S.room) return;
-    S.teamView = btn.dataset.teamView;
+  document.getElementById("teamTabs").onchange = e => {
+    if (!S.room) return;
+    S.teamView = e.target.value;
     drawTeam(S.room);
   };
   for (const id of ["feedInner", "drawerWorkBox"]) {
@@ -2977,9 +3179,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       const default_provider = document.getElementById("prefDefaultProvider").value;
       const free_primary = document.getElementById("prefFreePrimary").value;
       const max_hops = parseInt(document.getElementById("prefMaxHops").value, 10);
+      const autonomous_cycles = parseInt(document.getElementById("prefAutonomousCycles").value, 10);
       const auto_work = document.getElementById("prefAutoWork").checked;
       const delegated = document.getElementById("prefDelegated").checked;
-      const data = await api("/api/prefs", { default_provider, free_primary, max_hops, auto_handoff: max_hops > 0,
+      const data = await api("/api/prefs", { default_provider, free_primary, max_hops, autonomous_cycles, auto_handoff: max_hops > 0,
         auto_work, delegated, room_id:S.room?.id });
       S.prefs = data.prefs;
       S.preferred_provider = data.preferred_provider;
@@ -3074,8 +3277,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
       S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
       S.teamView = "project";
+      S.detailView = "team";
       document.getElementById("projectSidebar").classList.remove("show-list");
-      if (!compact.matches) document.getElementById("infoDrawer").classList.remove("collapsed");
+      if (!compact.matches) collapseDrawer(false);
       closeModal("modalProject");
       renderSidebar(); renderRoom(true);
       toast("Proyecto vinculado correctamente");
@@ -3208,6 +3412,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 """
 
 HTML_TEMPLATE = (HTML_TEMPLATE
+                 .replace("__DOTCHAT_THEME_NAMES__", json.dumps(_THEME_LABELS))
                  .replace("</style>", GITHUB_CSS + DOT_CSS + "\n</style>", 1)
                  .replace("<script>", GITHUB_HTML + DOT_HTML + "\n<script>", 1)
                  .replace("</script>", GITHUB_JS + DOT_JS + "\n</script>", 1))

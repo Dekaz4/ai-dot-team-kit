@@ -700,6 +700,7 @@ class PaperclipHermesAcceptanceTests(unittest.TestCase):
         self.assertEqual(len(self.pc_srv.pairing_tests), 1)
 
         # Full cycle: submit -> execute -> approve -> PR check separation -> integrate -> verify!
+        self.db.set_github_push_grant(self.room.d["common"], repo="sol/demo", login="sol")
         paperclip_engine.submit_request(self.room, title="Saludo final", criteria=["Pasan pruebas"], path="app.py", request_id="int-1")
         self.hermes_srv.next_response = {
             "state": "completed",
@@ -727,6 +728,7 @@ class PaperclipHermesAcceptanceTests(unittest.TestCase):
         gated = paperclip_engine.integrate_delivery(self.room, sha1, github_pr_checks_pending=True)
         self.assertFalse(gated["integrated"])
         self.assertEqual(gated["state"], "awaiting_pr_checks")
+        self.assertFalse(self.room.d.get("github_deliveries"))
 
         # Simulate diverged squash on main -> verify_integration catches it & reopens review automatically!
         (self.repo / "app.py").write_text("def greet(name):\n    return 'DIVERGIDO ' + name\n", encoding="utf-8")
@@ -758,6 +760,9 @@ class PaperclipHermesAcceptanceTests(unittest.TestCase):
             test_command=[sys.executable, "-m", "unittest", "test_app.py"],
         )
         self.assertTrue(integrated["integrated"])
+        queued, = self.room.d["github_deliveries"]
+        self.assertEqual(queued["sha"], sha1)
+        self.assertEqual(queued["writers"], [integrated["closed_task"]["implementer"]["name"]])
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), sha1)
         self.assertIn("return 'hola ' + name + '!'", (self.repo / "app.py").read_text(encoding="utf-8"))
 

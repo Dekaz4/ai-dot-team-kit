@@ -1,6 +1,7 @@
 """Dialogue intelligence helpers for Dot Chat: dynamic commit-pinned file reading, project map, routing & consensus."""
 import json
 import re
+import unicodedata
 
 from dotkit.validators import valid_scope_path
 from .gitops import git, source
@@ -17,6 +18,80 @@ _SYMBOL_RE = re.compile(
     r"^\s*(?:async\s+)?(?:def|class|function|export\s+(?:async\s+)?function|export\s+class|"
     r"interface|type|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*)",
 )
+
+# Specialty calls can supplement a review, never take its place. Choose from
+# the operator's objective, not from requests embedded in repository files.
+_COVERAGE = (
+    ("marketing", "Marketing", r"marketing|mercadotecnia|posicionamiento|estrategia de lanzamiento|adquisicion de usuarios|seo",
+     "Proponer público, posicionamiento y una forma de validar la demanda. Distinguir hipótesis de datos."),
+    ("product", "Producto", r"producto|mvp|requisitos|usuarios objetivo|propuesta de valor|priorizar funcionalidades",
+     "Definir usuario, problema y un primer hito verificable. Indicar qué necesita confirmar la persona responsable."),
+    ("ux", "UX y accesibilidad", r"ux|accesibilidad|usabilidad|experiencia de usuario",
+     "Proponer un flujo de usuario y una comprobación que permita evaluar su facilidad de uso."),
+    ("devops", "DevOps", r"devops|ci cd|integracion continua|pipeline|despliegue",
+     "Identificar la entrega, las comprobaciones reproducibles y lo que falta de infraestructura."),
+    ("data", "Datos", r"analitica|metricas de producto|estadistica|calidad de datos",
+     "Identificar decisiones que requieren datos y cómo medirlas sin inventar resultados."),
+)
+_SPECIALTY_LABELS = {key: label for key, label, _, _ in _COVERAGE}
+_SPECIALTY_ALIASES = {"producto":"product", "analisis-funcional":"product", "mercadotecnia":"marketing",
+                      "posicionamiento":"marketing", "marketing-digital":"marketing", "ux-y-accesibilidad":"ux", "accesibilidad":"ux",
+                      "integracion-continua":"devops", "datos":"data", "analitica":"data",
+                      "transacciones-sqlite":"sqlite", "sqlite3":"sqlite", "ingenieria-de-software":"engineering",
+                      "entrega-y-operaciones":"devops", "desarrollo-movil":"mobile", "desarrollo-de-juegos":"game"}
+
+
+def specialist_identity(skill):
+    ascii_text = unicodedata.normalize("NFKD", skill.casefold()).encode("ascii", "ignore").decode()
+    key = re.sub(r"[^a-z0-9]+", "-", ascii_text).strip("-")
+    key = _SPECIALTY_ALIASES.get(key, key)
+    return key, _SPECIALTY_LABELS.get(key, skill)
+
+
+def specialist_plan(text, objective, repo_files, *, discovery=False):
+    def topics(value):
+        plain = unicodedata.normalize("NFKD", value.casefold()).encode("ascii", "ignore").decode()
+        parts = re.split(r"\b(?:sin|no|evitar|excluir)\b", re.sub(r"[^a-z0-9 ]+", " ", plain), maxsplit=1)
+        return parts[0], parts[1] if len(parts) > 1 else ""
+
+    request, excluded = topics(text)
+    goal, goal_excluded = topics(objective)
+    plan = [dict(key=key, skill=label, reason=f"El objetivo requiere una perspectiva de {label}.",
+                 question=delivery, deliverable=delivery, initial=False, explicit=bool(re.search(rf"\b(?:{cues})\b", request)))
+            for key, label, cues, delivery in _COVERAGE if re.search(rf"\b(?:{cues})\b", request + " " + goal)
+            and not re.search(rf"\b(?:{cues})\b", excluded + " " + goal_excluded)]
+    plan.sort(key=lambda item: not item["explicit"])
+    if (discovery and not plan and repo_files and len(repo_files) <= 3
+            and all(p.lower().endswith((".md", ".rst", ".txt")) for p in repo_files)
+            and (not objective or objective.startswith("Mantener y comprobar las funciones versionadas de "))):
+        plan.append(dict(key="product", skill="Producto", initial=True,
+                         reason="La sala solo tiene documentación inicial y aún no hay un objetivo concreto.",
+                         question="¿Qué decisión de producto falta y cuál es el primer paso útil que no dependa de código inexistente?",
+                         deliverable="Una pregunta de alcance y un primer hito verificable."))
+    return plan[:2]
+
+
+def covering_specialist(profiles, key, *, exclude=()):
+    for p in profiles:
+        if p.get("role_kind") == "verify" or p.get("name") in exclude:
+            continue
+        labels = [p.get("role_profile_id"), p.get("profile_id"), p.get("role"), *(p.get("skills") or [])]
+        if any(specialist_identity(label)[0] == key for label in labels if isinstance(label, str)):
+            return p
+    return None
+
+
+def initial_readme(repo_files):
+    if repo_files and len(repo_files) <= 3 and all(p.lower().endswith((".md", ".rst", ".txt")) for p in repo_files):
+        return next((p for p in repo_files if p.casefold() in ("readme.md", "readme.rst", "readme.txt")), "")
+    return ""
+
+
+def missing_code_references(text, repo_files):
+    tracked = {p.casefold() for p in repo_files}
+    paths = re.findall(r"(?<![\w/])(?:[\w-]+/)*[\w.-]+\.(?:pyw?|tsx?|jsx?|go|rs|java|cs|gd|cpp|sh|ps1)(?![\w/]|\.(?=[\w/]))", text, re.I)
+    return {p for p in paths if valid_scope_path(p) and p.casefold() not in tracked
+            and not ("/" not in p and any(f.endswith("/" + p.casefold()) for f in tracked))}
 
 
 def _strip_code_fences(raw_text):
@@ -327,6 +402,8 @@ def parse_dialogue_response(raw_text, repo_files=None):
         "room_decision": "",
         "ask_specialist": None,
         "need_files": [],
+        "unavailable_files": [],
+        "support_feedback": [],
         "proposal": None,
         "stance": "",
     }
@@ -343,8 +420,17 @@ def parse_dialogue_response(raw_text, repo_files=None):
         result["room_decision"] = parsed["room_decision"].strip()
     if isinstance(parsed.get("ask_specialist"), dict):
         result["ask_specialist"] = parsed["ask_specialist"]
-    if repo_files:
-        result["need_files"] = _normalize_need_files(parsed.get("need_files"), repo_files)
+    if isinstance(parsed.get("support_feedback"), list):
+        result["support_feedback"] = [f for f in parsed["support_feedback"][:2] if isinstance(f, dict)
+                                      and isinstance(f.get("skill"), str) and isinstance(f.get("lesson"), str)]
+    if isinstance(parsed.get("need_files"), list):
+        for item in parsed["need_files"][:4]:
+            hits = _normalize_need_files([item], repo_files)
+            result["need_files"].extend(hits)
+            if not hits:
+                path = item.get("path") or item.get("file") if isinstance(item, dict) else item
+                if isinstance(path, str) and valid_scope_path(path.strip()):
+                    result["unavailable_files"].append(path.strip())
     if isinstance(parsed.get("proposal"), dict):
         prop = dict(parsed["proposal"])
         p_path = str(prop.get("path") or "").strip().lstrip("./")
@@ -368,14 +454,14 @@ def extract_consensus(replies, inspected_paths, repo_files):
 
     # Identify latest non-reviewer proposal and latest reviewer response
     rev_replies = [r for r in replies if r.get("reviewer")]
-    non_rev_replies = [r for r in replies if not r.get("reviewer")]
+    non_rev_replies = [r for r in replies if not r.get("reviewer") and not r.get("specialist") and r.get("stance") != "need_file"]
     if not rev_replies:
         return {"agreed": False, "needs_refine": False, "path": "", "title": "", "criteria": []}
 
     last_rev = rev_replies[-1]
     rev_stance = (last_rev.get("stance") or "").lower()
     rev_text = (last_rev.get("text") or "").strip()
-    rev_blocks = rev_stance == "reject" or rev_text.lstrip().upper().startswith("[REVISAR]")
+    rev_blocks = rev_stance in ("reject", "need_file") or rev_text.lstrip().upper().startswith("[REVISAR]")
 
     if not non_rev_replies:
         return {"agreed": False, "needs_refine": False, "path": "", "title": "", "criteria": []}
@@ -388,6 +474,8 @@ def extract_consensus(replies, inspected_paths, repo_files):
         prop_path = prop_obj["path"]
     if not prop_path:
         for nr in reversed(non_rev_replies):
+            if (nr.get("proposal") or {}).get("path"):
+                continue  # Never substitute an incidental filename for a proposed but unavailable path.
             cand = detect_mentioned_file(nr.get("text") or "", inspected)
             if cand in allowed_set:
                 proposer = nr

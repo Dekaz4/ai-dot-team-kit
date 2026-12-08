@@ -386,6 +386,81 @@ class AutonomousRoomsTests(unittest.TestCase):
         self.assertTrue(closed["integration"]["integrated"])
 
     # 7. Dynamic file reading between turns, need_files read-only loop, refine->agree multi-turn, auto room_memory
+    def test_owner_conversation_routes_to_master_astra_instead_of_documents(self):
+        backend = webapp.ChatBackend(self.db, auto_shutdown=False)
+        text = "Esto es el comienzo de una aplicación. ¿Necesitamos más agentes?"
+        mid = self.room.human(text)
+        observed = []
+
+        def answer(body):
+            observed.append(body["model"])
+            return {"state": "completed", "model": "hermes-agent",
+                    "text": "Coordino el arranque con Producto. ¿Qué problema quieres resolver primero?"}
+
+        self.hermes_srv.next_response = answer
+        with patch.object(backend, "_enqueue_room_job", side_effect=lambda room_id, work: work()):
+            backend._drive_paperclip_chat_async(self.room, text=text, author="MASTER", origin_channel="master",
+                                                message_id=mid, request_id="coord-question", try_orchestrate=True)
+        event = self.room.events()[-1]
+        self.assertEqual(observed, ["gpt-6.2-astra"])
+        self.assertEqual((event["author"], event["model"], event["reply"]), ("MASTER IA", "gpt-6.2-astra", mid))
+        agent = next(iter(self.room.d["paperclip"]["agent_map"].values()))["name"]
+        self.assertFalse(paperclip_engine.use_master_reply(self.room, f"@{agent} ¿Qué opinas?", None))
+
+    def test_product_ideas_become_a_reviewed_prototype_only_on_explicit_request(self):
+        fields = dict(audience="Talleres de barrio", problem="Se pierden los presupuestos enviados por mensajes.",
+                      difference="Vista cronológica con el siguiente paso por cliente.",
+                      prototype="Añadir un presupuesto de ejemplo y pasarlo a aceptado.",
+                      validation="Cinco talleres completan el flujo sin instrucciones.")
+
+        def discover(body):
+            prompt = " ".join(m.get("content", "") for m in body.get("messages", []))
+            if "exactamente tres objetos" in prompt:
+                text = json.dumps({"ideas": [dict(fields, name=name) for name in ("Envío", "TallerClaro", "Relevo")]})
+            else:
+                self.assertIn("TallerClaro", prompt)
+                text = "Recomiendo la idea 2. Validad si cinco talleres pueden recuperar un presupuesto sin abrir el chat."
+            return {"state": "completed", "text": text}
+
+        self.hermes_srv.next_response = discover
+        request = "Quiero desarrollar algún programa revolucionario"
+        first = self.room.human(request)
+        ideas = paperclip_engine.handle_chat_message(self.room, text=request, message_id=first)["ideas"]
+        self.assertEqual([i["name"] for i in ideas], ["Envío", "TallerClaro", "Relevo"])
+        self.assertEqual(self.room.events()[-1]["author"], "MASTER IA")
+        self.assertIn("**2. TallerClaro**", self.room.events()[-1]["text"])
+        self.assertEqual(len(self.room.events()[-1]["specialist_sources"]), 2)
+        self.assertEqual(len([e for e in self.room.events() if e.get("internal_coordination") and e.get("specialist")]), 2)
+        follow = "¿Y qué quieres que te diga?"
+        answer = paperclip_engine.reply_as_master(self.room, text=follow, message_id=self.room.human(follow))
+        self.assertIn("Dime 1, 2 o 3", answer["result"])
+        self.assertTrue(any(n["kind"] == "owner_preference" and request in n["text"] for n in memory.get_room_memory(self.db, self.room.id)))
+        self.assertIsNone(self.room.d["paperclip"]["active_task"])
+        self.assertEqual(paperclip_engine.orchestrate_from_chat(self.room, text="Me gusta la 2")["action"], "idea_selected")
+        action = "Crea el prototipo de la idea 2"
+        msg = self.room.human(action)
+        result = paperclip_engine.orchestrate_from_chat(self.room, text=action, message_id=msg)
+        task = result["result"]["task"]
+        self.assertTrue(task["create_path"])
+        self.assertEqual(task["implementer"]["name"], "Vega Web")
+        self.assertNotEqual(task["implementer"]["agent_id"], task["reviewer"]["agent_id"])
+
+        self.hermes_srv.next_response = {"state": "completed", "text": json.dumps({
+            "path": "prototype.html", "base_sha": self.base_sha, "text": "Prototipo listo para revisión.",
+            "content": "<!doctype html><title>TallerClaro</title><button>Aceptar presupuesto</button>",
+        })}
+        delivered = paperclip_engine.run_next_turn(self.room)
+        self.assertTrue(delivered.get("accepted"), delivered.get("error") or delivered.get("reason"))
+        delivery = delivered["delivery"]
+        self.assertFalse((self.repo / "prototype.html").exists())
+        self.hermes_srv.next_response = {"state": "completed", "text": json.dumps({
+            "decision": "approve", "sha": delivery["sha"], "text": "Revisé el archivo separado.",
+        })}
+        paperclip_engine.run_next_turn(self.room)
+        response = paperclip_engine.orchestrator_auto_close(self.room)
+        self.assertTrue(response["integration"]["integrated"])
+        self.assertIn("TallerClaro", (self.repo / "prototype.html").read_text(encoding="utf-8"))
+
     def test_7_dynamic_file_reading_need_files_refine_loop_and_auto_memory(self):
         from dotchat.gitops import git as run_git
 

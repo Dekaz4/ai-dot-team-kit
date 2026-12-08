@@ -130,6 +130,7 @@ class ChatBackend:
         self._room_queues = {}
         self._room_workers = set()
         self._room_queue_lock = threading.Lock()
+        self._checked_pending_ideas = set()
         self._services_next_check = time.monotonic() + 30
         self._maybe_autostart_services()
         for room in db.rooms.values():
@@ -160,6 +161,12 @@ class ChatBackend:
         """Show 'working' strictly when a real Paperclip/Hermes run or supervisor job is active."""
         if room.engine() == "paperclip":
             pc = room.d.get("paperclip") or {}
+            if pc.get("specialist_run"):
+                support = pc["specialist_run"]
+                coordinator = support.get("coordinator")
+                return {**support, "agent": support["name"], "active": True, "phase": "chat" if coordinator else "advice",
+                        "stage": "preparando respuesta…" if coordinator else "aportando diagnóstico…",
+                        "avatar": "🤖" if coordinator else "🧠", "color": "#d97706" if coordinator else "#19786b", "provider": "hermes"}
             def _member_meta(name):
                 for mid in room.d.get("members") or []:
                     m = self.db.members.get(mid)
@@ -185,13 +192,14 @@ class ChatBackend:
                         "active": True,
                         "agent": agent_name,
                         "name": agent_name,
+                        "role": chat_run.get("role") or "Agente",
                         "phase": "chat",
                         "stage": "escribiendo…",
                         "avatar": av,
                         "color": col,
                         "reply": chat_run.get("reply"),
                         "provider": "hermes",
-                        "model": "hermes-agent",
+                        "model": chat_run.get("route_model") or "",
                         "text": "",
                         "run_id": chat_run.get("run_id", ""),
                     }
@@ -210,18 +218,28 @@ class ChatBackend:
                     "active": True,
                     "agent": agent_name,
                     "name": agent_name,
+                    "profile": (task.get("reviewer" if phase == "verify" else "implementer") or {}).get("routing_profile", ""),
                     "phase": phase,
                     "stage": stage_map.get(phase, "trabajando…"),
                     "avatar": av,
                     "color": col,
                     "reply": None,
                     "provider": "hermes",
-                    "model": "hermes-agent",
+                    "model": active_run.get("route_model") or "",
                     "text": "",
                     "run_id": active_run.get("run_id", ""),
                 }
             return {"active": False}
         return self.sv.live_state(room)
+
+    def check_project_action(self, room):
+        """A pending Hermes reply is not an idle interval between tasks."""
+        if room.engine() == "paperclip":
+            pc = room.d.get("paperclip") or {}
+            with self._room_queue_lock:
+                chatting = room.id in self._room_workers
+            check(not (chatting or pc.get("specialist_run") or pc.get("chat_run") or pc.get("active_task")),
+                  "Espera a que termine la conversación o la tarea antes de continuar.")
 
     def _enqueue_room_job(self, room_id, fn):
         """Run chat/orchestration tasks sequentially per room outside backend.lock so rooms never block each other."""
@@ -264,7 +282,11 @@ class ChatBackend:
                         request_id=request_id,
                         on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
                     )
-                if orch is None:
+                if orch is None and try_orchestrate and origin_channel == "master" and paperclip_engine.use_master_reply(room, text, message_id):
+                    paperclip_engine.reply_as_master(room, text=text, message_id=message_id,
+                                                    on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}))
+                elif orch is None:
+                    proceed_followup = bool(try_orchestrate and paperclip_engine.is_proceed_command(text))
                     paperclip_engine.handle_chat_message(
                         room,
                         text=text,
@@ -272,8 +294,8 @@ class ChatBackend:
                         origin_channel=origin_channel,
                         message_id=message_id,
                         request_id=request_id,
-                        team_discussion=team_discussion,
-                        allow_auto_execute=allow_auto_execute,
+                        team_discussion=team_discussion or proceed_followup,
+                        allow_auto_execute=(automation.delegated(room) if (allow_auto_execute is None and proceed_followup) else allow_auto_execute),
                         max_hops=max_hops,
                         on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
                     )
@@ -281,6 +303,13 @@ class ChatBackend:
                 try:
                     with self.lock:
                         room.event("Sistema", f"Hermes no pudo responder: {str(exc)[:240]}", technical=True, engine="paperclip")
+                        if origin_channel == "master":
+                            paperclip_engine.orchestrator_announce(
+                                room,
+                                f"No pude completar este turno: {str(exc)[:200]}",
+                                reply=message_id,
+                                evidence={"kind": "turn_error"},
+                            )
                 except Exception:
                     pass
             finally:
@@ -303,7 +332,29 @@ class ChatBackend:
                     time.sleep(5.0)
                     paperclip_engine.reconcile_chat_run(room)
                 elif mode == "close":
-                    paperclip_engine.orchestrator_auto_close(room)
+                    result = paperclip_engine.orchestrator_auto_close(room)
+                    if (result.get("integration") or {}).get("integrated"):
+                        event = paperclip_engine.reserve_project_discovery(room)
+                        if event:
+                            self._drive_paperclip_chat_async(room, text="Busca ideas para empezar este proyecto desde cero",
+                                                             author="MASTER IA", origin_channel="master", message_id=event,
+                                                             request_id=f"next-project-stage-{event}", allow_auto_execute=False)
+                        else:
+                            followup = paperclip_engine.reserve_autonomous_followup(
+                                room,
+                                (result.get("integration") or {}).get("closed_task"),
+                            )
+                            if followup:
+                                self._drive_paperclip_chat_async(
+                                    room,
+                                    text=followup["prompt"],
+                                    author="MASTER IA",
+                                    origin_channel="master",
+                                    message_id=followup["event_id"],
+                                    request_id=f"auto-chain-{followup['event_id']}",
+                                    team_discussion=True,
+                                    allow_auto_execute=True,
+                                )
                 elif mode == "sync":
                     if room.engine() == "paperclip" and room.engine_idle_check()[0]:
                         paperclip_engine.sync_team(room)
@@ -321,6 +372,63 @@ class ChatBackend:
                 self.broadcast("room_update", {"room_id": room.id})
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _push_reviewed_delivery(self, room):
+        """Run a previously closed delivery outside the chat lock, one GitHub write at a time."""
+        waiting = room.d.get("github_deliveries") or []
+        if not waiting or not self.github_write.acquire(blocking=False):
+            return
+        delivery = waiting[0]
+        grant = delivery["grant"]
+
+        def authorized():
+            with self.lock:
+                current = self.db.github_push_grant(room.d["common"]) if self.running else None
+                if not current or current["id"] != grant["id"]:
+                    raise ValueError("El permiso para publicar esta entrega ya no está activo.")
+                return current
+
+        def merge_authorized():
+            check(authorized().get("merge"), "El permiso de merge del equipo ya no está activo.")
+
+        def worker():
+            sha = delivery["sha"]
+            try:
+                result = github.publish_delivery(room.root, repo=grant["repo"], login=grant["login"],
+                                                 sha=sha, base=delivery["base"], source_branch=delivery["source_branch"],
+                                                 authorized=authorized)
+                receipt = {"repo": result["repo"], "branch": result["branch"], "sha": sha, "ok": True}
+                receipt.update(base=delivery["base"], source_branch=delivery["source_branch"], grant_id=grant["id"])
+                detail = f"{', '.join(delivery['writers'])}: entrega {sha[:10]} publicada en {result['branch']}."
+                try:
+                    if authorized().get("merge"):
+                        merged = github.merge_reviewed_delivery(room.root, repo=grant["repo"], login=grant["login"],
+                                                                sha=sha, base=delivery["base"], source_branch=delivery["source_branch"],
+                                                                authorized=merge_authorized)
+                        receipt["merge"] = merged
+                        detail += f" PR #{merged['number']} {'integrado en GitHub.' if merged['merged'] else 'pendiente: ' + merged['detail']}"
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                    why = str(exc)[:210] if isinstance(exc, ValueError) else "GitHub no confirmó el merge."
+                    receipt["merge"] = {"merged": False, "detail": why}
+                    detail += " Merge pendiente: " + why
+            except Exception as exc:
+                detail = str(exc)[:260] if isinstance(exc, ValueError) else "No se pudo completar la publicación."
+                receipt = {"repo": grant["repo"], "branch": github.delivery_branch(sha), "sha": sha,
+                           "ok": False, "detail": detail}
+                detail = f"La entrega {sha[:10]} sigue guardada localmente. {detail}"
+            finally:
+                try:
+                    with self.lock:
+                        if self.running:
+                            room.d["github_deliveries"].remove(delivery)
+                            room.d["github_last_push"] = receipt
+                            room.event("GitHub", detail, key=f"github-delivery-{room.id}-{sha}", coordination=True,
+                                       revision=sha, task=delivery["task"], github_delivery=receipt)
+                            self.broadcast("room_update", {"room_id": room.id})
+                finally:
+                    self.github_write.release()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def github_request(self, action, body):
         # Never hold the chat supervisor's lock while running network requests.
@@ -341,7 +449,88 @@ class ChatBackend:
                     project = github.project(room.root)
                 except (ValueError, OSError, subprocess.TimeoutExpired):
                     project = {"detail": "No pude comprobar el origen de esta sala. Revisa origin y el acceso de tu cuenta."}
-            return {"account": account, "project": project}
+            response = {"account": account, "project": project}
+            if room:
+                with self.lock:
+                    grant = self.db.github_push_grant(room.d["common"])
+                    last = room.d.get("github_last_push")
+                response["team_push"] = {"enabled": bool(grant), "repo": (grant or {}).get("repo", ""),
+                                         "login": (grant or {}).get("login", ""),
+                                         "merge": bool((grant or {}).get("merge")),
+                                         "last": last if project and last and last["repo"] == project.get("repo") else None}
+            return response
+
+        if action == "team-push":
+            enabled = body.get("enabled")
+            check(type(enabled) is bool, "Indica si quieres permitir el push del equipo.")
+            with self.lock:
+                room = self.db.rooms.get(body.get("room_id"))
+                check(room, "Elige el proyecto al que vas a dar acceso.")
+                common = room.d["common"]
+                if not enabled:
+                    self.db.set_github_push_grant(common)
+                    return {"enabled": False}
+                before = self.db.github_push_grant(common)
+            project = github.project(room.root)
+            if not project or not project["can_push"]:
+                raise ValueError("Tu cuenta conectada necesita permiso de escritura en el repositorio.")
+            check(project["repo"] == body.get("repo") and project["login"] == body.get("login"),
+                  "Cambió el repositorio o la cuenta. Vuelve a comprobar la conexión.")
+            with self.lock:
+                check(self.running and before == self.db.github_push_grant(common), "El permiso cambió. Vuelve a comprobarlo.")
+                if not before or (before["repo"], before["login"]) != (project["repo"], project["login"]):
+                    self.db.set_github_push_grant(common, repo=project["repo"], login=project["login"])
+            return {"enabled": True}
+
+        if action == "team-merge":
+            enabled = body.get("enabled")
+            check(type(enabled) is bool, "Indica si quieres permitir el merge del equipo.")
+            with self.lock:
+                room = self.db.rooms.get(body.get("room_id"))
+                check(room, "Selecciona el proyecto de GitHub.")
+                common = room.d["common"]
+                grant = self.db.github_push_grant(common)
+                check(grant, "Primero permite que el equipo publique entregas en GitHub.")
+                if not enabled:
+                    self.db.set_github_push_grant(common, repo=grant["repo"], login=grant["login"], grant_id=grant["id"])
+                    return {"merge": False}
+            project = github.project(room.root)
+            check(project and project["can_push"] and (project["repo"], project["login"]) == (grant["repo"], grant["login"]),
+                  "Vuelve a comprobar la cuenta y el repositorio de GitHub.")
+            with self.lock:
+                check(self.running and self.db.github_push_grant(common) == grant, "El permiso cambió. Vuelve a comprobarlo.")
+                self.db.set_github_push_grant(common, repo=grant["repo"], login=grant["login"], grant_id=grant["id"], merge=True)
+            return {"merge": True}
+
+        if action == "retry-merge":
+            if not self.github_write.acquire(blocking=False):
+                raise ValueError("Hay otra operación de GitHub en curso.")
+            try:
+                with self.lock:
+                    room = self.db.rooms.get(body.get("room_id"))
+                    check(room, "Selecciona el proyecto de GitHub.")
+                    last = room.d.get("github_last_push") or {}
+                    grant = self.db.github_push_grant(room.d["common"]) or {}
+                    check(grant.get("merge") and last.get("ok") and last.get("sha") == body.get("sha")
+                          and last.get("grant_id") == grant["id"], "El permiso o la entrega cambió. Abre GitHub de nuevo.")
+
+                def recheck():
+                    with self.lock:
+                        check(self.running and self.db.github_push_grant(room.d["common"]) == grant,
+                              "Se revocó el permiso de merge del equipo.")
+
+                result = github.merge_reviewed_delivery(room.root, repo=grant["repo"], login=grant["login"],
+                                                        sha=last["sha"], base=last["base"], source_branch=last["source_branch"],
+                                                        authorized=recheck)
+                with self.lock:
+                    if self.running:
+                        last["merge"] = result
+                        room.event("GitHub", f"PR #{result['number']} " + ("integrado." if result["merged"] else result["detail"]),
+                                   coordination=True, revision=last["sha"])
+                        self.broadcast("room_update", {"room_id": room.id})
+                return {"merge": result}
+            finally:
+                self.github_write.release()
 
         check(action in ("clone", "publish"), "Acción de GitHub desconocida")
         login = body.get("login")
@@ -506,7 +695,7 @@ class ChatBackend:
                 m = self.db.members[e["member"]]
                 item["avatar"] = m.get("avatar", "✨")
                 item["color"] = m.get("color", "#8b5cf6")
-                item["profile"] = m.get("profile", "")
+                item.setdefault("profile", m.get("profile", ""))
             if e.get("human"):
                 readers = agent_replies.get(e["id"], [])
                 if e["id"] in failed_msgs and not readers:
@@ -613,7 +802,9 @@ class ChatBackend:
         return {
             "automation": info,
             "engine": room.engine(),
-            "paperclip": paperclip_engine.status_view(room),
+            "paperclip": paperclip_engine.status_view(room, config=conf,
+                                                      files=[f["path"] for f in (tracked_files if tracked_files is not None
+                                                                                else (self._files_cache.get(room.id) or (None, None, []))[2])]),
             "personal_dot_enabled": room.id in self.dot_channels,
             "team": team,
             "agent_setup": d.get("agent_setup"),
@@ -651,6 +842,8 @@ class ChatBackend:
         live = self._live_state(room)
         enriched_events = self._enrich_events(evs, live)
         payload = self._room_runtime_meta(room, include_files=True)
+        # Resolve origin on a full room load, not on every streamed update.
+        payload["github_repo"] = github.linked_repository(room.root)
         payload["events"] = enriched_events
         payload["live"] = live
         return payload
@@ -711,10 +904,30 @@ class ChatBackend:
                     self._maybe_autostart_services()
                 for room in list(self.db.rooms.values()):
                     finished = self.sv.tick(room)
+                    self._push_reviewed_delivery(room)
                     channel = self.dot_channels.get(room.id)
                     if channel and channel.poll(self.sv):
                         finished = True
                     if room.engine() == "paperclip":
+                        if self.client_seen and room.id == self.active_room_id and room.id not in self._checked_pending_ideas:
+                            with self._room_queue_lock:
+                                idle = room.id not in self._room_workers
+                            if idle:
+                                self._checked_pending_ideas.add(room.id)
+                                owner = paperclip_engine.reserve_pending_idea(room)
+                                if owner:
+                                    self._drive_paperclip_chat_async(room, text=owner["text"], author="MASTER", origin_channel="master",
+                                                                     message_id=owner["id"], request_id=f"resume-idea-{owner['id']}",
+                                                                     try_orchestrate=True)
+                        with self._room_queue_lock:
+                            room_idle = room.id not in self._room_workers
+                        if room_idle and paperclip_engine.retry_blocked_prototype_due(room):
+                            self._enqueue_room_job(
+                                room.id,
+                                lambda r=room: paperclip_engine.retry_blocked_prototype(
+                                    r, on_progress=lambda rid=r.id: self.broadcast("room_update", {"room_id": rid})
+                                ),
+                            )
                         pc_block = room.d.get("paperclip") or {}
                         pc_chat = pc_block.get("chat_run")
                         if isinstance(pc_chat, dict) and pc_chat.get("state") == "pending_recovery":
@@ -1130,6 +1343,10 @@ def make_handler(backend, html_renderer):
                         if room.adopt_preferred_engine():
                             backend._maybe_autostart_services()
                         if room.engine() == "paperclip":
+                            chain = (room.d.get("paperclip") or {}).get("auto_chain")
+                            if isinstance(chain, dict):
+                                chain["completed"] = 0
+                                room.save()
                             req_id = body.get("request_id")
                             msg_id = room.human(text, body.get("reply"), request_id=req_id)
                             backend._drive_paperclip_chat_async(
@@ -1145,16 +1362,23 @@ def make_handler(backend, html_renderer):
                             backend.sv.send(room, text, body.get("reply"))
                     elif p == "/api/consult":
                         mode = body.get("mode", "inspect")
+                        check(mode in ("team", "search", "inspect"), "Consulta desconocida.")
                         if room.adopt_preferred_engine():
                             backend._maybe_autostart_services()
                         prompt_text = (
                             "@equipo Revisemos juntos el estado actual y propongamos mejoras concretas."
                             if mode == "team"
-                            else "Busca mejoras concretas en este proyecto y contrastadlas entre vosotros."
+                            else "Busca mejoras"
                             if mode == "search"
-                            else "Revisa el código actual y comentad los puntos clave."
+                            else "Revisa el código"
                         )
                         if room.engine() == "paperclip":
+                            chain = (room.d.get("paperclip") or {}).get("auto_chain")
+                            if isinstance(chain, dict):
+                                chain["completed"] = 0
+                                room.save()
+                            if mode != "team":
+                                backend.check_project_action(room)
                             msg_id = room.human(prompt_text)
                             backend._drive_paperclip_chat_async(
                                 room,
@@ -1164,7 +1388,7 @@ def make_handler(backend, html_renderer):
                                 message_id=msg_id,
                                 request_id=None,
                                 team_discussion=True,
-                                allow_auto_execute=mode == "search",
+                                allow_auto_execute=mode == "search" and automation.delegated(room),
                             )
                         else:
                             backend.sv.send(room, prompt_text)
@@ -1188,6 +1412,7 @@ def make_handler(backend, html_renderer):
                     elif p == "/api/work/auto":
                         automation.start(room, authorize=body.get("authorize") is True, sha=body.get("sha"), path=body.get("path"))
                     elif p == "/api/work/team":
+                        backend.check_project_action(room)
                         objective = (body.get("objective") or "").strip()[:1600]
                         try:
                             teams.reassess(room, objective, capacity=body.get("capacity"), configure_agents=True)
@@ -1253,6 +1478,14 @@ def make_handler(backend, html_renderer):
                         res = paperclip_engine.sync_team(room, write_team_md=body.get("write_team_md") is True)
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"sync": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/coordinator":
+                        res = paperclip_engine.configure_coordinator(room)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"coordinator": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/start-proposal":
+                        res = paperclip_engine.start_chat_proposal(room, body.get("revision"), body.get("event_id"))
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/approve-onboarding":
                         res = paperclip_engine.approve_pending_onboarding(room)
                         backend.broadcast("room_update", {"room_id": room.id})

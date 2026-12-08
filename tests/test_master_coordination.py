@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from demo import fixture, git
+from dotchat import memory, professional_team
 from dotchat import paperclip_engine as engine
 from dotchat.store import StoreDB
 from dotkit.cli import dispatch
@@ -78,3 +79,198 @@ class MasterCoordination(unittest.TestCase):
             self.send(propose, review)
             self.assertEqual(submit.call_count, 1)
             self.assertEqual(submit.call_args.kwargs["path"], "Spawner.cs")
+
+    def test_initial_readme_gets_product_help_and_a_version_pinned_step_instead_of_a_loop(self):
+        repo = self.repo.parent / "pruebas"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "README.md").write_text("# pruebas\n", encoding="utf-8")
+        git(repo, "add", "README.md")
+        git(repo, "commit", "-qm", "README inicial")
+        room = self.db.register_or_adopt(repo, attach_starter_team=False, engine="paperclip")
+        room.d["paperclip"].update(team_synced=True, roster_versions={}, agent_map={
+            "docs": {"agent_id": "docs", "name": "Nico", "profile_id": "docs", "role_kind": "execute"},
+            "review": {"agent_id": "review", "name": "Brais", "profile_id": "review", "role_kind": "verify"},
+        })
+        revision = git(repo, "rev-parse", "HEAD")
+        gateway = Mock()
+        calls = []
+
+        def model(_run, _model, messages, policy, **kwargs):
+            payload = json.loads(messages[1]["content"])
+            calls.append(kwargs["metadata"])
+            if kwargs["metadata"]["kind"] == "specialist":
+                self.assertEqual(kwargs["metadata"]["skill"], "Producto")
+                self.assertTrue(policy["read_only"])
+                reply = "Falta confirmar a quién le sirve el proyecto antes de elegir el primer hito."
+            elif kwargs["metadata"]["agent"] == "Nico":
+                self.assertEqual(payload["specialist_findings"][0]["skill"], "Producto")
+                reply = "Documentaría en README.md el resultado de ejecutar src/main.py."
+            else:
+                self.assertIn("src/main.py", payload["unavailable_files"])
+                reply = json.dumps({"stance": "need_file", "text": "Consultando archivo src/main.py", "need_files": [{"path": "src/main.py"}]})
+            return {"state": "completed", "text": reply}
+
+        gateway.start_run.side_effect = model
+        kwargs = dict(text="Busca mejoras", team_discussion=True, hermes_client=gateway, paperclip_client=Mock())
+        with patch.object(engine, "submit_request", wraps=engine.submit_request) as submit:
+            engine.handle_chat_message(room, **kwargs)
+            submit.assert_not_called()
+        draft = room.d["paperclip"]["last_proposal"]
+        self.assertEqual((draft["kind"], draft["path"], draft["revision"]), ("readme_start", "README.md", revision))
+        self.assertEqual([c.get("agent", c.get("skill")) for c in calls], ["Producto", "Nico", "Brais"])
+        self.assertFalse(any(e["text"].startswith("Consultando archivo") for e in room.events()))
+        self.assertEqual(engine.status_view(room)["specialist_profiles"][0]["role"], "Producto")
+        self.assertEqual(engine.status_view(room)["proposal"]["revision"], revision)
+        self.assertEqual(memory.get_room_memory(self.db, room.id)[-1]["kind"], "advice")
+        gateway.start_run.reset_mock()
+        self.assertEqual(engine.handle_chat_message(room, **kwargs)["proposal"], draft)
+        gateway.start_run.assert_not_called()
+        self.db.set_prefs(delegated=True, auto_work=True)
+        with patch.object(engine, "submit_request", return_value={"duplicate": False, "task": {
+            "implementer": {"name": "Nico"}, "reviewer": {"name": "Brais"},
+        }}) as submit:
+            engine.handle_chat_message(room, **kwargs)
+            self.assertEqual(submit.call_args.kwargs["path"], "README.md")
+            self.assertEqual(submit.call_args.kwargs["expected_base"], revision)
+            self.assertIsNone(engine.status_view(room)["proposal"])
+        gateway.start_run.assert_not_called()
+        room.d["paperclip"]["last_proposal"] = draft  # An older panel/draft survives until a new repository revision.
+        git(repo, "commit", "--allow-empty", "-qm", "Nueva versión")
+        with self.assertRaisesRegex(ValueError, "cambió desde la propuesta"):
+            engine.start_chat_proposal(room, revision, draft["based_on"], hermes_client=gateway, paperclip_client=Mock())
+
+    def test_marketing_is_called_once_and_reuses_reviewer_feedback(self):
+        request = "@equipo Buscad mejoras de marketing y posicionamiento"
+        seen = []
+        gateway = Mock()
+
+        def model(_run, _model, messages, policy, **kwargs):
+            payload = json.loads(messages[1]["content"])
+            if kwargs["metadata"]["kind"] == "specialist":
+                seen.append(payload["private_agent_memory"])
+                reply = "Comparar dos mensajes entre usuarios que ya completaron la primera partida."
+            elif kwargs["metadata"]["agent"] == "Brais":
+                self.assertEqual(len(payload["specialist_findings"]), 1)
+                reply = json.dumps({"stance": "agree", "text": "De acuerdo en documentar el público en README.md.",
+                                    "support_feedback": [{"skill": "Marketing", "lesson": "Mide usuarios distintos, no sesiones."}]})
+            else:
+                reply = json.dumps({"text": "Describir el público en README.md antes de publicar.",
+                                    "proposal": {"path": "README.md", "goal": "Describir el público"},
+                                    "ask_specialist": {"skill": "mercadotecnia", "reason": "Otra opinión", "question": "¿Qué medir?"}})
+            return {"state": "completed", "text": reply}
+
+        gateway.start_run.side_effect = model
+        for i in range(2):
+            engine.handle_chat_message(self.room, text=request, request_id=f"marketing-{i}", allow_auto_execute=False,
+                                       paperclip_client=Mock(), hermes_client=gateway)
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(seen[0])
+        self.assertTrue(any(n["kind"] == "review_feedback" and "usuarios distintos" in n["text"] for n in seen[1]))
+        self.assertEqual(len(engine.status_view(self.room)["specialist_profiles"]), 1)
+
+    def test_specialist_remains_visible_after_provider_rejects_for_insufficient_credit(self):
+        gateway = Mock()
+        gateway.start_run.return_value = {"state": "failed", "error": {"code": 402, "message": "Insufficient credits"}}
+        pc = self.room.d["paperclip"]
+        states = []
+        with self.assertRaisesRegex(ValueError, "saldo insuficiente"):
+            engine.consult_specialist(self.room, skill="Producto", reason="Es un proyecto inicial",
+                                      question="¿A quién va dirigido?", evidence_text="Solo hay README.md",
+                                      on_progress=lambda: states.append(pc["specialist_profiles"]["product"]["status"]),
+                                      paperclip_client=Mock(), hermes_client=gateway)
+        self.assertEqual(states, ["running", "error"])
+        self.assertIsNone(pc.get("specialist_run"))
+        card, = engine.status_view(self.room)["specialist_profiles"]
+        self.assertIn("HTTP 402", card["detail"])
+        gateway.start_run.assert_called_once()
+
+    def test_prepared_team_covers_project_stage_and_assigns_the_actual_file(self):
+        docs = {"profile": "docs", "name": "Nico", "role_kind": "execute"}
+        qa = {"profile": "review", "name": "Brais", "role_kind": "verify"}
+        brief = {"objective": "Crear una aplicación para talleres", "needs": ["docs", "review"]}
+        profiles = professional_team.reserve_profiles(brief, [docs, qa], [])
+        self.assertEqual({p["profile_id"] for p in profiles}, {"product", "ux", "engineering", "devops", "marketing"})
+        self.assertTrue(all(p["planned"] for p in profiles))
+        backend_brief = {"objective": "Mantener la API de pedidos", "needs": ["backend", "data", "review"], "risk": "high"}
+        self.assertEqual({p["key"] for p in professional_team.coverage(backend_brief)},
+                         {"product", "engineering", "review", "devops", "data", "security"})
+        frontend = {"profile_id": "frontend", "name": "Sofía", "role_kind": "execute"}
+        self.assertIs(professional_team.implementer_for([docs, frontend], "src/view.html", "Construir el primer flujo"), frontend)
+
+    def test_after_initial_readme_master_pivots_to_discovery_instead_of_another_readme_task(self):
+        repo = self.repo.parent / "empezar"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "README.md").write_text("# Aplicación\n\nAlcance por definir.\n", encoding="utf-8")
+        git(repo, "add", "README.md")
+        git(repo, "commit", "-qm", "Documentación inicial")
+        room = self.db.register_or_adopt(repo, attach_starter_team=False, engine="paperclip")
+        rev = git(repo, "rev-parse", "HEAD")
+        room.d["paperclip"]["history"] = [{"path": "README.md", "integrated_sha": rev, "state": "closed"}]
+        self.db.set_prefs(auto_work=True, delegated=True)
+        event = engine.reserve_project_discovery(room)
+        self.assertIsNotNone(event)
+        self.assertIsNone(engine.reserve_project_discovery(room))
+        with patch.object(engine, "_discover_products", return_value=[{"name": "Un proyecto"}]) as discovery, \
+                patch.object(engine, "submit_request") as submit:
+            question = "¿Qué sigue?"
+            self.assertFalse(engine.use_master_reply(room, question, None))
+            result = engine.handle_chat_message(room, text=question, message_id=event, paperclip_client=Mock(), hermes_client=Mock())
+            self.assertEqual(result["ideas"], [{"name": "Un proyecto"}])
+            self.assertTrue(discovery.call_args.kwargs["engineering"])
+            submit.assert_not_called()
+        config = room.state()[1]["config"]
+        status = engine.status_view(room, config=config, files=["README.md"])
+        self.assertEqual(status["next_step"]["kind"], "discovery")
+        self.assertIn("engineering", {p["profile_id"] for p in status["specialist_profiles"]})
+
+    def test_pending_elige_tu_is_resumed_once_and_launches_the_confirmed_choice(self):
+        initial = self.room.event("MASTER IA", "Comparé dos opciones para el primer prototipo.", coordination=True)
+        pc = self.room.d["paperclip"]
+        template = dict(audience="Diseñadores", problem="No pueden comprobar el contraste rápidamente.",
+                        prototype="Introducir dos colores y comprobar su contraste.", difference="Funciona localmente.",
+                        validation="Verificar un par que cumple y otro que no cumple.")
+        pc["idea_board"] = dict(ideas=[dict(template, name="Otra idea"), dict(template, name="ClickCheck")],
+                                selected=None, event_id=initial, next_question="¿Qué idea prefieres?")
+        instruction = "Elige tú la que quieras"
+        owner = self.room.human(instruction)
+        self.room.event("MASTER IA", "Elijo la opción 2: ClickCheck. El flujo se puede probar en local.", reply=owner, member="master-ia")
+        self.db.set_prefs(delegated=True, auto_work=True)
+        self.assertEqual(engine.reserve_pending_idea(self.room)["id"], owner)
+        self.assertIsNone(engine.reserve_pending_idea(self.room))
+
+        hermes = Mock()
+        hermes.start_run.return_value = {"state": "completed", "text": "ClickCheck es viable con dos entradas de color y una comprobación local."}
+        result_task = {"issue_id": "DEK-1", "implementer": {"name": "Vega Web"}, "reviewer": {"name": "Brais"}}
+        with patch.object(engine, "submit_request", return_value={"duplicate": False, "task": result_task}) as submit:
+            result = engine.orchestrate_from_chat(self.room, text=instruction, message_id=owner,
+                                                  paperclip_client=Mock(), hermes_client=hermes)
+            self.assertEqual(result["action"], "prototype_submitted")
+            self.assertEqual(pc["idea_board"]["selected"], 2)
+            self.assertEqual(pc["idea_board"]["next_question"], "")
+            self.assertEqual(pc["idea_board"]["prototype_issue"], "DEK-1")
+            self.assertIn("ClickCheck", submit.call_args.kwargs["title"])
+            self.assertEqual(submit.call_args.kwargs["path"], "prototype.html")
+            self.assertTrue(submit.call_args.kwargs["prototype"])
+            hermes.start_run.assert_called_once()
+            self.assertEqual(hermes.start_run.call_args.kwargs["metadata"]["skill"], "Ingeniería de software")
+            self.assertEqual(engine.orchestrate_from_chat(self.room, text=instruction, message_id=owner)["action"], "prototype_already_planned")
+            submit.assert_called_once()
+
+    def test_master_can_resolve_a_noncritical_unknown_by_calling_one_agent(self):
+        self.db.set_prefs(delegated=True, auto_work=True)
+        msg = self.room.human("¿Qué dato inicial medirías sin molestarme?")
+        gateway = Mock()
+        gateway.start_run.side_effect = [{"state": "completed", "text": json.dumps({"ask_specialist": {
+            "skill": "Datos", "reason": "Hace falta una señal medible.", "question": "¿Qué dato local mide el primer uso?"}})},
+            {"state": "completed", "text": "Mediría si se completa el primer flujo con datos de muestra."},
+            {"state": "completed", "text": "He contrastado la medida con Datos. Usaremos la finalización del primer flujo."}]
+        answer = engine.reply_as_master(self.room, text="¿Qué dato inicial medirías sin molestarme?", message_id=msg,
+                                        paperclip_client=Mock(), hermes_client=gateway)
+        self.assertIn("primer flujo", answer["result"])
+        self.assertEqual(gateway.start_run.call_count, 3)
+        self.assertIn("datos de muestra", gateway.start_run.call_args.args[2][1]["content"])
+        visible = [e for e in self.room.events() if e.get("reply") == msg and not e.get("internal_coordination")]
+        self.assertEqual([e["author"] for e in visible], ["MASTER IA"])
+        self.assertEqual(visible[0]["specialist_sources"][0]["name"], "Especialista · Datos")

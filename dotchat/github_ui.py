@@ -30,6 +30,7 @@ GITHUB_HTML = r"""
         <button type="button" id="ghCurrent" aria-controls="ghContents">Proyecto de esta sala</button>
       </nav>
       <div id="ghStatus" role="status" aria-live="polite" tabindex="-1"></div>
+      <section id="ghTeamPushPanel" class="gh-commit" hidden aria-label="Push del equipo"></section>
       <div id="ghContents"></div>
     </div>
   </section>
@@ -57,8 +58,10 @@ GITHUB_CSS = r"""
 #ghContents .gh-repo:first-child { padding-top: 4px; }
 #ghContents .gh-visibility { display: inline-block; margin-left: 6px; font-weight: 600; font-size: 11px; padding: 2px 7px; background: var(--accent-soft); border-radius: 9px; }
 #ghContents .gh-actions { margin-top: 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-#ghContents .gh-commit { border: 1px solid var(--border); border-radius: 14px; padding: 13px; }
-#ghContents .gh-commit p { margin: 8px 0 0; }
+#modalGitHub .gh-commit { border: 1px solid var(--border); border-radius: 14px; padding: 13px; }
+#modalGitHub .gh-commit p { margin: 8px 0 0; }
+#ghTeamPushPanel { margin-bottom: 12px; background: var(--input-bg); }
+#ghTeamPushPanel > button { margin-top: 8px; }
 #ghFiles { margin: 12px 0; }
 #ghFiles summary { cursor: pointer; font-weight: 600; padding: 5px 0; }
 #ghFileList { max-height: 25vh; overflow-y: auto; padding: 3px; }
@@ -73,11 +76,12 @@ GITHUB_CSS = r"""
 """
 
 GITHUB_JS = r"""
-async function openGitHub() {
+async function openGitHub(initialView = "auto") {
   const el = id => document.getElementById(id);
   const modal = el("modalGitHub"), content = el("ghContents"), status = el("ghStatus");
   const opener = document.activeElement, roomId = S.room?.id ?? null;
-  let account, project, busy = false, writing = false, closed = false, query = "", page = 1;
+  let account, project, teamPush, busy = false, writing = false, closed = false, query = "", page = 1;
+  const pushPanel = el("ghTeamPushPanel");
   const message = (text, error = false) => {
     status.textContent = text;
     status.dataset.error = String(error);
@@ -106,6 +110,7 @@ async function openGitHub() {
     el("ghClose").disabled = writing;
     el("ghLogin").disabled = el("ghRefresh").disabled = el("ghBrowse").disabled = el("ghCurrent").disabled = on;
     content.inert = on;
+    pushPanel.inert = on;
     content.setAttribute("aria-busy", String(on));
   }
   async function request(path, body, notice, write = false) {
@@ -142,6 +147,52 @@ async function openGitHub() {
     el("ghBrowse").setAttribute("aria-pressed", String(browse));
     el("ghCurrent").setAttribute("aria-pressed", String(!browse));
     el("ghBody").scrollTop = 0;
+    pushPanel.hidden = browse;
+  }
+  function showTeamPush() {
+    const enabled = !!teamPush?.enabled;
+    pushPanel.hidden = !S.room;
+    if (pushPanel.hidden) return;
+    const matching = enabled && teamPush.repo === project?.repo && teamPush.login === account.login;
+    const last = teamPush?.last;
+    const block = enabled ? '' : !account.connected ? 'Conecta GitHub para activar este permiso.' :
+      !project?.repo ? 'Esta sala es local. Usa «Explorar repositorios» para vincular una copia de GitHub.' :
+      !project.can_push ? 'Tu cuenta no tiene permiso de escritura en este repositorio.' : '';
+    pushPanel.innerHTML = `<h3>Push del equipo</h3>
+      <p>Los agentes que implementan pueden publicar sus entregas al terminar la revisión. Dot Chat sube el commit aprobado a una rama <code>dotchat/entrega-…</code>.</p>
+      ${enabled ? `<p class="work-note">Permitido en ${esc(teamPush.repo)} con @${esc(teamPush.login)}${matching ? '' : ' · la conexión actual es distinta o no está disponible'}.</p>` : ''}
+      ${block ? `<p class="work-note">${esc(block)}</p>` : ''}
+      ${last?.ok ? `<p>Última entrega: ${repoLink(last.repo, last.branch, last.branch)}</p>` : last ? `<p class="work-note">Último push: ${esc(last.detail)}</p>` : ''}
+      ${last?.merge ? `<p>${last.merge.merged ? 'Entrega integrada en GitHub.' : esc(last.merge.detail)} ${Number.isSafeInteger(last.merge.number) ?
+        `<a href="https://github.com/${esc(project.repo)}/pull/${last.merge.number}" target="_blank" rel="noopener noreferrer">Abrir PR #${last.merge.number} ↗</a>` : ''}</p>` : ''}
+      <button class="btn-secondary" id="ghAllowTeamPush" type="button" ${!enabled && !project?.can_push ? 'disabled' : ''}>${enabled ? 'Revocar push del equipo' : 'Permitir push al equipo'}</button>
+      ${enabled ? `<button class="btn-secondary" id="ghTeamMerge" type="button" ${!teamPush.merge && !matching ? 'disabled' : ''}>${teamPush.merge ? 'Revocar merge del equipo' : 'Permitir merge al equipo'}</button>
+      ${matching && teamPush.merge && last?.ok && last.grant_id && !last.merge?.merged ? '<button class="btn-secondary" id="ghRetryTeamMerge" type="button">Comprobar y hacer merge</button>' : ''}
+      <p class="work-note">El merge del equipo integra las entregas revisadas mediante PR si GitHub permite unirlas.</p>` : ''}`;
+    if (enabled) el("ghTeamMerge").onclick = async () => {
+      const next = await request("/api/github/team-merge", {room_id:roomId, enabled:!teamPush.merge}, "Guardando permiso de merge…", true);
+      if (!next) return;
+      teamPush.merge = next.merge;
+      showTeamPush();
+      message(next.merge ? "Merge del equipo activado en este repositorio." : "Merge del equipo revocado.");
+      el("ghTeamMerge").focus();
+    };
+    if (matching && teamPush.merge && last?.ok && last.grant_id && !last.merge?.merged) el("ghRetryTeamMerge").onclick = async () => {
+      const next = await request("/api/github/retry-merge", {room_id:roomId, sha:last.sha}, "Comprobando el pull request…", true);
+      if (!next) return;
+      last.merge = next.merge;
+      showTeamPush();
+      message(next.merge.merged ? "Entrega integrada en GitHub." : next.merge.detail);
+    };
+    el("ghAllowTeamPush").onclick = async () => {
+      const next = await request("/api/github/team-push", {room_id:roomId, enabled:!enabled, repo:project?.repo,
+        login:account.login}, enabled ? "Revocando permiso…" : "Comprobando permiso de escritura…", true);
+      if (!next) return;
+      teamPush = {...teamPush, enabled:next.enabled, merge:false, ...(next.enabled ? {repo:project.repo, login:account.login} : {})};
+      showTeamPush();
+      message(next.enabled ? "Los agentes que implementan ya tienen permiso de push en este proyecto." : "Se ha revocado el permiso de push del equipo.");
+      el("ghAllowTeamPush").focus();
+    };
   }
   function selectRepo(repo) {
     message("");
@@ -171,6 +222,7 @@ async function openGitHub() {
       S.catalog_profiles = data.catalog_profiles;
       S.replyTo = null;
       S.teamView = "project";
+      S.detailView = "team";
       el("projectSidebar").classList.remove("show-list");
       updateReplyBanner();
       renderSidebar();
@@ -220,6 +272,7 @@ async function openGitHub() {
   }
   function current() {
     selectView(false);
+    showTeamPush();
     const files = S.room?.id === roomId ? S.room.files || [] : [];
     const filePanel = files.length ? `<details id="ghFiles">
       <summary>Archivos de texto disponibles (${files.length})</summary>
@@ -287,12 +340,13 @@ async function openGitHub() {
   async function refresh() {
     if (busy) return;
     el("ghViews").hidden = el("ghHelp").hidden = true;
+    pushPanel.hidden = true;
     el("ghIdentity").textContent = "GitHub CLI";
     el("ghDetail").textContent = "";
     content.innerHTML = "";
     const data = await request("/api/github/status", {room_id: roomId}, "Comprobando la conexión…");
     if (!data) return;
-    ({account, project} = data);
+    ({account, project, team_push:teamPush} = data);
     const connected = !!(account.connected && account.login);
     el("ghIdentity").textContent = connected ? `@${account.login}` : "GitHub sin conectar";
     el("ghDetail").textContent = account.detail || (connected ? "Cuenta conectada desde este equipo" : "");
@@ -301,7 +355,9 @@ async function openGitHub() {
     el("ghManual").hidden = !!account.can_login;
     el("ghHelp").hidden = connected;
     el("ghViews").hidden = !connected;
-    if (connected) return project?.repo || project?.detail ? current() : browse();
+    if (connected) return initialView === "browse" ? browse() :
+      initialView === "current" || project?.repo || project?.detail ? current() : browse();
+    if (initialView !== "browse") showTeamPush();
   }
   el("ghLogin").onclick = async () => {
     if (!account?.can_login || account.connected || busy) return;

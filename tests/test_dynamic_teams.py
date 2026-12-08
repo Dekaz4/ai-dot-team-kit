@@ -110,7 +110,7 @@ class AutomaticTeams(unittest.TestCase):
         second = self.db.register_or_adopt(self.project("second", {"guide.md": "Texto"}),
                                            attach_starter_team=False)
         template = next(t for t in AGENT_TEMPLATES if t["profile"] == "frontend")
-        shared = self.db.member("Sofia", "invitado", instructions=template["instructions"],
+        shared = self.db.member("Sofia", "invitado", provider="free", instructions=template["instructions"],
                                 avatar="🌻", color="#124578")
         first.attach(shared)
         second.attach(shared)
@@ -222,7 +222,7 @@ class AutomaticTeams(unittest.TestCase):
         before = list(room.d["members"])
         self.assertIs(self.db.register_or_adopt(repo), room)
         self.assertEqual(before, room.d["members"])
-        self.assertTrue(all(self.db.members[k]["provider"] == "free" for k in before))
+        self.assertTrue(all(self.db.members[k]["provider"] == "openai" for k in before))
         b = state["config"]["brief"]
         self.assertIn("module/zz.py", b["work"]["transacciones-sqlite"]["reason"])
         self.assertTrue(any("parcial" in t for t in b["evidence"]))

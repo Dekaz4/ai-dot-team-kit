@@ -26,6 +26,7 @@ api = async (path, body) => {
   calls.push({path, body});
   switch(path) {
     case "/api/github/status": return {account, project};
+    case "/api/github/team-push": return {enabled:body.enabled};
     case "/api/github/login": return {ok:true};
     case "/api/github/repos": return {repos:[repo], page:body.page, has_more:body.page < 2};
     case "/api/github/clone": return {rooms:[{id:"new"}], active_room:{id:"new"}, roster:[], catalog_profiles:{}};
@@ -40,6 +41,19 @@ api = async (path, body) => {
 class GitHubUI(unittest.TestCase):
     def run_ui(self, assertions):
         test_ui_auto.WorkInterface.run_ui(self, _SETUP + assertions)
+
+    def test_project_push_permission_is_explicit_and_independent_from_manual_publish(self):
+        self.run_ui(r"""
+await openGitHub('current');
+assert.match(el('ghTeamPushPanel').innerHTML, /Permitir push al equipo/);
+assert.equal(calls.length, 1);
+await el('ghAllowTeamPush').onclick();
+assert.deepEqual(calls.at(-1), {path:'/api/github/team-push', body:{room_id:'demo',enabled:true,repo:project.repo,login:account.login}});
+assert.match(el('ghTeamPushPanel').innerHTML, /Revocar push/);
+await el('ghAllowTeamPush').onclick();
+assert.equal(calls.at(-1).body.enabled, false);
+assert.ok(calls.every(c=>c.path !== '/api/github/publish'));
+""")
 
     def test_windows_setup_then_reconnect(self):
         self.run_ui(r"""
@@ -127,6 +141,18 @@ assert.doesNotMatch(el("ghContents").innerHTML, /ghPublish/);
 await el("ghChoose").onclick();
 assert.equal(calls.at(-1).path, "/api/github/repos");
 assert.match(el("ghList").innerHTML, /diego\/demo/);
+""")
+
+    def test_sidebar_browses_even_when_room_is_linked_and_local_title_is_not_a_remote(self):
+        self.run_ui(r"""
+S.room.name = 'Nombre de sala'; S.room.github_repo = project.repo; S.room.kit_status.target = 'release';
+assert.match(repoIdentity(S.room), /https:\/\/github.com\/diego\/demo/);
+assert.match(repoIdentity(S.room), /release/);
+await openGitHub('browse'); assert.equal(calls.at(-1).path,'/api/github/repos');
+el('ghClose').onclick();
+S.room = {id:'other',name:'otra/copia'}; project = null;
+assert.match(repoIdentity(S.room), /Proyecto local/); assert.doesNotMatch(repoIdentity(S.room), /href="https:/);
+await openGitHub('current'); assert.match(el('ghContents').innerHTML,/no tiene un repositorio/);
 """)
 
     def test_search_page_and_clone_private_repo_only_on_click(self):
