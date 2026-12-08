@@ -123,7 +123,7 @@ DEFAULT_PREFS = {
     "auto_work": True,
     "delegated": None,  # Unset until a local operator chooses a policy.
     "max_hops": 3,
-    "autonomous_cycles": 3,
+    "autonomous_cycles": -1,
 }
 
 

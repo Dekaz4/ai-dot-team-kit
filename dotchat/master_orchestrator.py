@@ -343,6 +343,13 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
                            or not _AUTONOMOUS_ACTION_RE.search(clean) or _PURE_QUESTION_RE.search(clean)):
         return None  # Regular chat / team dialogue -> handle_chat_message
 
+    if is_proceed and isinstance(pc.get("auto_chain"), dict):
+        pc["auto_chain"]["paused"] = False
+        pc["auto_chain"]["consecutive_inconclusive"] = 0
+        if room.d.get("blocked"):
+            room.d["blocked"] = False
+        room.save()
+
     active = pc.get("active_task")
     # 1. If task is awaiting MASTER approval and MASTER says 'dale'/'sigue'/'aprueba'
     if active and active.get("state") == "awaiting_master_approval" and is_proceed and origin_channel == "master":
@@ -475,25 +482,34 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
 
 
 def reserve_autonomous_followup(room, closed_task=None):
-    """After verified integration, reserve one visible autonomous team follow-up cycle within configured budget."""
+    """After verified integration, reserve the next learning-driven autonomous cycle until paused or limit reached."""
     from . import paperclip_engine as engine
     from .automation import delegated
 
     with engine._repo_lock(room.d["common"]):
         pc = engine._pc(room)
-        if (not delegated(room) or room.d.get("blocked") or pc.get("pending_approvals")
+        chain = pc.setdefault(
+            "auto_chain",
+            {"completed": 0, "limit": -1, "last_sha": "", "active": False, "paused": False, "consecutive_inconclusive": 0},
+        )
+        if (not delegated(room) or room.d.get("blocked") or chain.get("paused")
+                or int(chain.get("consecutive_inconclusive") or 0) >= 2
+                or pc.get("pending_approvals")
                 or engine._active_repo_task(room)[1] or pc.get("chat_run") or pc.get("specialist_run")):
+            chain["active"] = False
+            room.save()
             return None
 
         prefs = room.store.get_prefs()
         try:
-            limit = int(prefs.get("autonomous_cycles", 3))
+            limit = int(prefs.get("autonomous_cycles", -1))
         except (TypeError, ValueError):
-            limit = 3
+            limit = -1
         if limit == 0:
+            chain["active"] = False
+            room.save()
             return None
 
-        chain = pc.setdefault("auto_chain", {"completed": 0, "limit": limit, "last_sha": ""})
         sha = str((closed_task or {}).get("integrated_sha") or (closed_task or {}).get("head_sha") or "")
         path = str((closed_task or {}).get("path") or "el proyecto")
         if sha and chain.get("last_sha") == sha:
@@ -507,6 +523,7 @@ def reserve_autonomous_followup(room, closed_task=None):
 
         if limit > 0 and completed >= limit:
             chain["completed"] = 0
+            chain["active"] = False
             room.save()
             engine.orchestrator_announce(
                 room,
@@ -517,18 +534,36 @@ def reserve_autonomous_followup(room, closed_task=None):
             )
             return None
 
+        chain["active"] = True
+        chain["paused"] = False
         next_idx = completed + 1
-        budget_label = f"{next_idx}/{limit}" if limit > 0 else f"{next_idx}/continuo"
+        budget_label = f"{next_idx}/{limit}" if limit > 0 else f"{next_idx} · continuo"
+
+        notes = [
+            n.get("text", "")
+            for n in memory.get_room_memory(room.store, room.id, limit=8)
+            if n.get("kind") in ("learned_cycle", "integration", "owner_preference", "review_feedback")
+        ][-3:]
+        recent_titles = [
+            f"{h.get('path', '')}: {(h.get('title') or '')[:80]}"
+            for h in (pc.get("history") or [])[-3:]
+            if h.get("integrated_sha") or h.get("state") == "closed"
+        ]
+        learned_bits = " | ".join(notes)[:360] if notes else " | ".join(recent_titles)[:240]
+
         room.save()
         ev_id = engine.orchestrator_announce(
             room,
             f"Integrado `{path}`" + (f" (`{sha[:10]}`)" if sha else "")
-            + f". Abro automáticamente la ronda {budget_label} con el equipo para revisar el estado real y proponer la siguiente mejora.",
+            + f". Abro automáticamente la ronda {budget_label} con el equipo para aprender del resultado y proponer la siguiente mejora.",
             evidence={"kind": "auto_chain_next", "cycle": next_idx, "limit": limit, "file": path},
             key=f"pc-autochain-next-{sha or next_idx}",
         )
         prompt = (
-            f"@equipo Hemos integrado `{path}`. Analizad juntos el código actual, "
-            "contrastad la siguiente mejora concreta y segura sobre un archivo versionado y acordad criterios de prueba."
+            f"@equipo Hemos integrado `{path}`"
+            + (f" (aprendizajes recientes: {learned_bits}). " if learned_bits else ". ")
+            + "Aprended de lo que ya funciona en el proyecto y de vuestros comentarios previos, "
+            "no repitáis cambios ya integrados, contrastad entre vosotros la siguiente mejora de mayor valor "
+            "sobre un archivo versionado y acordad criterios de prueba."
         )
         return {"event_id": ev_id, "prompt": prompt, "cycle": next_idx, "limit": limit}

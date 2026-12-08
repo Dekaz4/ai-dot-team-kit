@@ -1106,8 +1106,8 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
           <div class="field" style="margin:0;grid-column:1/-1">
             <label>Encadenamiento autónomo tras cada mejora integrada (MASTER IA)</label>
             <select id="prefAutonomousCycles">
-              <option value="3">Encadenar hasta 3 mejoras seguidas (Recomendado)</option>
-              <option value="-1">Continuo hasta pausar</option>
+              <option value="-1">Continuo hasta pausar (Recomendado)</option>
+              <option value="3">Encadenar hasta 3 mejoras seguidas</option>
               <option value="0">Pausar tras cada entrega (1 ciclo)</option>
             </select>
           </div>
@@ -1795,9 +1795,11 @@ function updateRoomHeader(r) {
   document.getElementById("btnToggleDrawer").className = `hdr-btn${decision ? ' needs-decision' : ''}`;
   document.getElementById("detailsButtonLabel").textContent = decision ? "Tu decisión" : "Detalles";
   const btnStop = document.getElementById("btnStopResume");
-  btnStop.style.display = (r.blocked && (a.can_resume !== false || a.confirm_stop)) ||
+  const pcChain = r.paperclip?.auto_chain;
+  const pcStopVisible = r.engine === "paperclip" && (r.paperclip?.active_execution || pcChain?.active || pcChain?.paused || r.live?.active || r.blocked);
+  btnStop.style.display = pcStopVisible || (r.blocked && (a.can_resume !== false || a.confirm_stop)) ||
     (!r.blocked && !a.can_integrate && (r.live?.active || a.active || r.job_card?.state === "error")) ? "inline-flex" : "none";
-  btnStop.textContent = r.blocked ? "Reanudar" : "Pausar";
+  btnStop.textContent = (r.blocked || pcChain?.paused) ? "Reanudar" : "Pausar";
   const retry = document.getElementById("btnRetryTop");
   retry.style.display = r.retry && !r.job_card && !a.active && !r.blocked && !a.can_retry && !r.pending ? "inline-flex" : "none";
   if (r.retry) retry.onclick = () => doRetry(r.retry.message_id);
@@ -2731,7 +2733,7 @@ async function openConnectionsModal() {
     document.getElementById("prefDefaultProvider").value = S.prefs.default_provider || "openai";
     document.getElementById("prefFreePrimary").value = S.prefs.free_primary || "openrouter";
     document.getElementById("prefMaxHops").value = String(S.prefs.max_hops ?? 3);
-    document.getElementById("prefAutonomousCycles").value = String(S.prefs.autonomous_cycles ?? 3);
+    document.getElementById("prefAutonomousCycles").value = String(S.prefs.autonomous_cycles ?? -1);
     document.getElementById("prefAutoWork").checked = S.prefs.auto_work !== false;
     document.getElementById("prefDelegated").checked = S.prefs.delegated === true;
     renderConnectionsList();

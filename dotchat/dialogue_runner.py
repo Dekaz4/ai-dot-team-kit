@@ -475,6 +475,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                                 f"Respondes a {prompt_author} (canal: {origin_channel}).{peer_hint} "
                                 f"Tu ficha dice: {instructions}. "
                                 "MASTER IA coordina el trabajo y lanzará el encargo en Paperclip en cuanto haya acuerdo. "
+                                "Usa room_memory, private_agent_memory y recent_closed_tasks para aprender de rondas anteriores, retroalimentar a tus compañeros y no repetir cambios ya integrados. "
                                 "Durante este debate eres de solo lectura y no puedes declarar tareas ejecutadas. "
                                 "Distingue hechos e hipótesis. Un archivo nuevo es una propuesta, nunca evidencia. Si solo hay un README, "
                                 "trabaja con él y di qué falta definir. La mejora de esta ronda admite un único archivo ya versionado; "
@@ -757,6 +758,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 if not sub.get("duplicate") and not sub.get("queued"):
                     task = sub["task"]
                     pc["last_proposal"] = None
+                    if isinstance(pc.get("auto_chain"), dict):
+                        pc["auto_chain"]["consecutive_inconclusive"] = 0
                     room.save()
                     engine.orchestrator_announce(
                         room,
@@ -768,6 +771,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     )
             elif is_important:
                 pc["last_proposal"].update(important=True, detail=" ".join(imp_reasons))
+                if isinstance(pc.get("auto_chain"), dict):
+                    pc["auto_chain"]["active"] = False
                 room.save()
                 engine.orchestrator_announce(
                     room,
@@ -818,6 +823,14 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 )
             engine._notify(on_progress)
         else:
+            chain = pc.setdefault("auto_chain", {})
+            misses = int(chain.get("consecutive_inconclusive") or 0) + 1
+            chain["consecutive_inconclusive"] = misses
+            paused_loop = misses >= 2
+            if paused_loop:
+                chain["active"] = False
+                chain["paused"] = True
+            room.save()
             engine.orchestrator_announce(
                 room,
                 "Cierro la revisión sin encargo: "
@@ -826,8 +839,9 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     if missing_files
                     else "aún falta contrastar la misma mejora sobre un archivo y una versión comprobados."
                 )
-                + (" El diagnóstico de apoyo queda en la memoria de esta sala." if support else ""),
+                + (" El diagnóstico de apoyo queda en la memoria de esta sala." if support else "")
+                + (" Pauso el encadenamiento automático tras 2 rondas sin acuerdo concreto; escribe una indicación o «Sigue» para retomarlo." if paused_loop else ""),
                 reply=replies[-1]["event_id"],
-                evidence={"kind": "review_inconclusive", "revision": revision},
+                evidence={"kind": "review_inconclusive", "revision": revision, "paused": paused_loop},
             )
     return {"duplicate": False, "replies": replies}

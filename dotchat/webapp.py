@@ -1343,9 +1343,17 @@ def make_handler(backend, html_renderer):
                         if room.adopt_preferred_engine():
                             backend._maybe_autostart_services()
                         if room.engine() == "paperclip":
-                            chain = (room.d.get("paperclip") or {}).get("auto_chain")
+                            pc_d = room.d.setdefault("paperclip", {})
+                            chain = pc_d.get("auto_chain")
                             if isinstance(chain, dict):
                                 chain["completed"] = 0
+                                chain["consecutive_inconclusive"] = 0
+                                if paperclip_engine.is_proceed_command(text):
+                                    chain["paused"] = False
+                                    room.d["blocked"] = False
+                                room.save()
+                            elif paperclip_engine.is_proceed_command(text) and room.d.get("blocked"):
+                                room.d["blocked"] = False
                                 room.save()
                             req_id = body.get("request_id")
                             msg_id = room.human(text, body.get("reply"), request_id=req_id)
@@ -1373,10 +1381,13 @@ def make_handler(backend, html_renderer):
                             else "Revisa el código"
                         )
                         if room.engine() == "paperclip":
-                            chain = (room.d.get("paperclip") or {}).get("auto_chain")
-                            if isinstance(chain, dict):
-                                chain["completed"] = 0
-                                room.save()
+                            pc_d = room.d.setdefault("paperclip", {})
+                            chain = pc_d.setdefault("auto_chain", {})
+                            chain["completed"] = 0
+                            chain["consecutive_inconclusive"] = 0
+                            chain["paused"] = False
+                            room.d["blocked"] = False
+                            room.save()
                             if mode != "team":
                                 backend.check_project_action(room)
                             msg_id = room.human(prompt_text)
@@ -1395,11 +1406,54 @@ def make_handler(backend, html_renderer):
                     elif p == "/api/retry":
                         backend.sv.retry(room, int(body["message_id"]))
                     elif p == "/api/stop":
-                        action = body.get("action") or ("resume" if room.d["blocked"] else "stop")
-                        if action == "resume" and room.d["blocked"]:
-                            backend.sv.resume(room, confirmed=body.get("confirmed") is True)
-                        elif action == "stop" and not room.d["blocked"]:
-                            backend.sv.stop(room)
+                        action = body.get("action") or ("resume" if room.d.get("blocked") else "stop")
+                        if room.engine() == "paperclip":
+                            pc_d = room.d.setdefault("paperclip", {})
+                            chain = pc_d.setdefault("auto_chain", {})
+                            task = pc_d.get("active_task")
+                            if action == "stop":
+                                room.d["blocked"] = True
+                                chain["paused"] = True
+                                chain["active"] = False
+                                if task and task.get("state") in ("running", "ready", "retry_pending"):
+                                    paperclip_engine.pause_task(room, reason="Pausado por MASTER")
+                                else:
+                                    room.save()
+                                paperclip_engine.orchestrator_announce(
+                                    room,
+                                    "Ciclo autónomo pausado. Pulsa «Reanudar» o escribe «Sigue» cuando quieras que el equipo continúe.",
+                                    evidence={"kind": "auto_chain_paused"},
+                                )
+                            elif action == "resume":
+                                room.d["blocked"] = False
+                                chain["paused"] = False
+                                chain["consecutive_inconclusive"] = 0
+                                room.save()
+                                if task and task.get("state") in ("paused", "blocked", "retry_pending"):
+                                    paperclip_engine.resume_task(room)
+                                elif not task and automation.delegated(room):
+                                    chain["active"] = True
+                                    room.save()
+                                    ev_id = paperclip_engine.orchestrator_announce(
+                                        room,
+                                        "Reanudo el ciclo continuo con el equipo para revisar lo aprendido y proponer la siguiente mejora.",
+                                        evidence={"kind": "auto_chain_resumed"},
+                                    )
+                                    backend._drive_paperclip_chat_async(
+                                        room,
+                                        text="@equipo Reanudamos el ciclo continuo. Revisad los aprendizajes previos del chat y proponed la siguiente mejora concreta sobre el código.",
+                                        author="MASTER IA",
+                                        origin_channel="master",
+                                        message_id=ev_id,
+                                        request_id=f"auto-resume-{ev_id}",
+                                        team_discussion=True,
+                                        allow_auto_execute=True,
+                                    )
+                        else:
+                            if action == "resume" and room.d["blocked"]:
+                                backend.sv.resume(room, confirmed=body.get("confirmed") is True)
+                            elif action == "stop" and not room.d["blocked"]:
+                                backend.sv.stop(room)
                     elif p == "/api/new-discussion":
                         room.new_discussion()
                     elif p == "/api/limits":
@@ -1513,6 +1567,12 @@ def make_handler(backend, html_renderer):
                         return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/pause":
                         res = paperclip_engine.pause_task(room, reason=body.get("reason", "Pausado desde Dot Chat"))
+                        pc_d = room.d.setdefault("paperclip", {})
+                        chain = pc_d.setdefault("auto_chain", {})
+                        chain["paused"] = True
+                        chain["active"] = False
+                        room.d["blocked"] = True
+                        room.save()
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/resume":

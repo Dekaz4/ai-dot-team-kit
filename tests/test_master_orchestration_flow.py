@@ -1,15 +1,17 @@
-"""Tests for MASTER IA real orchestration, visible agent dialogue, anti-silence & auto-retry."""
+"""Tests for MASTER IA real orchestration, visible agent dialogue, anti-silence & continuous learning."""
 import json
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+import urllib.request
 
-from dotchat import memory, paperclip_engine as engine
+from dotchat import memory, paperclip_engine as engine, web_assets, webapp
 from dotchat.hermes import HermesClient, profile_policy
 from dotchat.paperclip import PaperclipClient, PaperclipError
-from dotchat.store import StoreDB
+from dotchat.store import DEFAULT_PREFS, StoreDB
 from tests.test_paperclip_hermes import MockHermesServer, MockPaperclipServer, _init_git_repo
 
 
@@ -23,7 +25,7 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         self.hermes_srv = MockHermesServer()
         self.pc_srv = MockPaperclipServer()
         self.db = StoreDB(self.home)
-        self.db.set_prefs(delegated=True, auto_work=True, autonomous_cycles=3)
+        self.db.set_prefs(delegated=True, auto_work=True)
         self.room = self.db.register_or_adopt(self.repo, project_name="orch-flow", attach_starter_team=True)
         self.db.set_api_key("paperclip", "", custom_url=self.pc_srv.url)
         self.db.set_api_key("hermes", self.hermes_srv.api_key, custom_url=self.hermes_srv.url)
@@ -60,18 +62,13 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         for cmd in ("Sigue", "Continúa", "Reintenta", "avanza"):
             self.assertFalse(engine.use_master_reply(self.room, cmd, None), f"{cmd} must not go to reply_as_master")
 
-        # Simulate initial Paperclip disconnect during advance_idea_board
         board = self.room.d["paperclip"]["idea_board"]
-        failing_pc = Mock()
-        failing_pc.base_url = "http://127.0.0.1:3100"
-        failing_pc.find_issue_by_key.side_effect = PaperclipError("connection", "No se pudo conectar con Paperclip.")
         with patch.object(engine, "submit_request", side_effect=PaperclipError("connection", "No se pudo conectar con Paperclip.")):
             res_block = engine.orchestrate_from_chat(self.room, text="Sigue", message_id=self.room.human("Sigue"))
         self.assertEqual(res_block["action"], "prototype_blocked")
         self.assertTrue(board["prototype_retry_pending"])
         self.assertEqual(engine.room_phase(self.room), "prototype_retry_pending")
 
-        # Now Paperclip works again -> typing "Sigue" launches prototype directly without reply_as_master!
         msg_id = self.room.human("Sigue")
         with patch.object(engine, "reply_as_master", side_effect=AssertionError("Must not call reply_as_master")):
             res_ok = engine.orchestrate_from_chat(self.room, text="Sigue", message_id=msg_id)
@@ -89,7 +86,6 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         self.room.save()
         self.assertTrue(engine.retry_blocked_prototype_due(self.room))
 
-        # Recover cleanly once healthy Paperclip client is reachable
         res = engine.retry_blocked_prototype(self.room)
         self.assertTrue(res["retried"])
         self.assertEqual(res["result"]["action"], "prototype_submitted")
@@ -98,13 +94,11 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
 
     def test_busca_mejoras_respects_selected_idea_and_visible_debate_after_prototype_exists(self):
         board = self._seed_ideas(selected=1)
-        # Case 1: Selected idea without prototype_issue yet -> starts prototype directly WITHOUT re-comparing ideas!
         with patch.object(engine, "consult_specialist", side_effect=AssertionError("Must not re-compare ideas")):
             res = engine.handle_chat_message(self.room, text="Busca mejoras", author="MASTER", message_id=self.room.human("Busca mejoras"))
         self.assertEqual(res["action"], "prototype_submitted")
         self.assertIsNotNone(board.get("prototype_issue"))
 
-        # Complete and commit prototype.html cleanly in repo
         self.room.d["paperclip"]["active_task"] = None
         (self.repo / "prototype.html").write_text("<!doctype html><h1>SwipeMicro</h1>\n", encoding="utf-8")
         from dotchat.gitops import git
@@ -112,8 +106,8 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         git(self.repo, "-c", "user.name=Demo", "-c", "user.email=demo@localhost", "commit", "-qm", "Add prototype")
         self.room.save()
 
-        # Case 2: prototype.html now exists -> "Busca mejoras" runs VISIBLE agent-to-agent debate & launches task!
         turns = {"n": 0}
+
         def debate_proto(body):
             turns["n"] += 1
             if turns["n"] == 1:
@@ -151,29 +145,92 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         self.assertIn("coverage_unavailable", kinds)
         self.assertEqual(kinds[-1], "idea_selected")
 
-    def test_autonomous_followup_respects_budget_0_3_and_continuous(self):
-        closed = {"path": "app.py", "integrated_sha": "abc1234567890"}
-        # Budget 0 -> never chains
-        self.db.set_prefs(autonomous_cycles=0)
-        self.assertIsNone(engine.reserve_autonomous_followup(self.room, closed))
+    def test_continuous_default_feedback_learning_and_two_inconclusive_stop(self):
+        self.assertEqual(DEFAULT_PREFS["autonomous_cycles"], -1)
+        self.assertEqual(self.db.get_prefs()["autonomous_cycles"], -1)
 
-        # Budget 3 -> initial (1) + 2 followups -> stops on 3rd integration with summary
-        self.db.set_prefs(autonomous_cycles=3)
-        f1 = engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha111"})
+        memory.remember_room(
+            self.db,
+            self.room.id,
+            "Aprendizaje en prototype.html: usar botones claros y atajos de teclado.",
+            author="Brais",
+            kind="learned_cycle",
+            ref="sha001",
+        )
+        # Continuous (-1) chains indefinitely while not paused and injects learned feedback into team prompt
+        f1 = engine.reserve_autonomous_followup(self.room, {"path": "prototype.html", "integrated_sha": "sha111"})
         self.assertIsNotNone(f1)
         self.assertEqual(f1["cycle"], 2)
-        f2 = engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha222"})
-        self.assertIsNotNone(f2)
-        self.assertEqual(f2["cycle"], 3)
-        f3 = engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha333"})
-        self.assertIsNone(f3)
+        self.assertIn("Aprendizaje en prototype.html", f1["prompt"])
+        self.assertTrue(self.room.d["paperclip"]["auto_chain"]["active"])
+
+        # Pausing stops further chaining cleanly
+        self.room.d["paperclip"]["auto_chain"]["paused"] = True
+        self.room.d["blocked"] = True
+        self.room.save()
+        self.assertIsNone(engine.reserve_autonomous_followup(self.room, {"path": "prototype.html", "integrated_sha": "sha222"}))
+
+        # Resume and verify 2 consecutive inconclusive discussions auto-pause empty loops
+        self.room.d["paperclip"]["auto_chain"]["paused"] = False
+        self.room.d["blocked"] = False
+        self.room.save()
+        self.hermes_srv.next_response = {"state": "completed", "text": "No veo cambios concretos todavía."}
+        engine.handle_chat_message(self.room, text="@equipo Busca mejoras", author="MASTER", message_id=self.room.human("Busca mejoras 1"), team_discussion=True)
+        self.assertEqual(self.room.d["paperclip"]["auto_chain"]["consecutive_inconclusive"], 1)
+        self.assertFalse(self.room.d["paperclip"]["auto_chain"].get("paused"))
+        engine.handle_chat_message(self.room, text="@equipo Busca mejoras", author="MASTER", message_id=self.room.human("Busca mejoras 2"), team_discussion=True)
+        self.assertTrue(self.room.d["paperclip"]["auto_chain"]["paused"])
+        self.assertIsNone(engine.reserve_autonomous_followup(self.room, {"path": "prototype.html", "integrated_sha": "sha333"}))
+
+        # Budget 0 stops after 1 cycle; budget 3 stops with summary on 3rd integration
+        self.room.d["paperclip"]["auto_chain"] = {"completed": 0, "limit": 3, "last_sha": "", "paused": False, "consecutive_inconclusive": 0}
+        self.room.save()
+        self.db.set_prefs(autonomous_cycles=0)
+        self.assertIsNone(engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "shaz0"}))
+
+        self.db.set_prefs(autonomous_cycles=3)
+        b1 = engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha_b1"})
+        b2 = engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha_b2"})
+        b3 = engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha_b3"})
+        self.assertEqual((b1["cycle"], b2["cycle"], b3), (2, 3, None))
         self.assertTrue(any((e.get("evidence") or {}).get("kind") == "auto_chain_completed" for e in self.room.events(10)))
 
-        # Continuous (-1) keeps going across SHAs cleanly starting a new series
-        self.db.set_prefs(autonomous_cycles=-1)
-        f4 = engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha444"})
-        self.assertIsNotNone(f4)
-        self.assertEqual(f4["cycle"], 2)
+    def test_api_stop_pauses_and_resumes_continuous_paperclip_room(self):
+        backend = webapp.ChatBackend(self.db, initial_repo=self.repo, auto_shutdown=False)
+        srv = webapp._DesktopHTTPServer(("127.0.0.1", 0), webapp.make_handler(backend, web_assets.render_html))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            def call_api(method, path, payload=None):
+                data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                req = urllib.request.Request(
+                    base_url + path,
+                    data=data,
+                    headers={"Content-Type": "application/json", "X-DotChat-Token": backend.token},
+                    method=method,
+                )
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            self.room.d["paperclip"]["auto_chain"] = {"completed": 1, "limit": -1, "active": True, "paused": False}
+            self.room.save()
+
+            paused = call_api("POST", "/api/stop", {"room_id": self.room.id, "action": "stop"})
+            self.assertTrue(paused["room"]["blocked"])
+            self.assertTrue(self.room.d["paperclip"]["auto_chain"]["paused"])
+            self.assertFalse(self.room.d["paperclip"]["auto_chain"]["active"])
+            self.assertTrue(any((e.get("evidence") or {}).get("kind") == "auto_chain_paused" for e in self.room.events(10)))
+
+            with patch.object(backend, "_drive_paperclip_chat_async") as drive:
+                resumed = call_api("POST", "/api/stop", {"room_id": self.room.id, "action": "resume"})
+            self.assertFalse(resumed["room"]["blocked"])
+            self.assertFalse(self.room.d["paperclip"]["auto_chain"]["paused"])
+            drive.assert_called_once()
+        finally:
+            backend.shutdown()
+            srv.shutdown()
+            srv.server_close()
 
     def test_hermes_payload_disables_exec_approval_and_paperclip_skips_noop_patch(self):
         pol = profile_policy("developer", "execute", ["app.py"])
@@ -192,7 +249,6 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         self.assertFalse(run_calls[0]["allow_exec"])
         self.assertTrue(run_calls[0]["disable_shell"])
 
-        # PaperclipClient skips PATCH when existing agent already matches material fields
         import hashlib
         cid = "00000000-0000-4000-8000-000000000001"
         room_id = "room-noop"
@@ -220,11 +276,13 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         }
         pc = PaperclipClient("http://127.0.0.1:3100")
         calls = []
+
         def fake_req(method, path, body=None, **_):
             calls.append((method, path))
             if (method, path) == ("GET", f"/api/companies/{cid}/agents"):
                 return {"items": [existing]}
             self.fail(f"Should not issue {method} {path}")
+
         with patch.object(pc, "_request_json", side_effect=fake_req):
             pc.sync_agent(cid, {
                 "profile_id": "review",

@@ -1846,6 +1846,18 @@ def cancel_task(room, *, reason="Cancelada por el operador", paperclip_client=No
                 kind="integration",
                 ref=verified_sha[:10],
             )
+            review_note = str(((task.get("approvals") or [{}])[-1]).get("text") or "").strip()[:220]
+            learned = f"Aprendizaje en {task['path']}: completado «{task['title'][:140]}»"
+            if review_note:
+                learned += f". Observación de revisión: {review_note}"
+            memory.remember_room(
+                room.store,
+                room.id,
+                learned,
+                author=task["reviewer"]["name"],
+                kind="learned_cycle",
+                ref=verified_sha[:10],
+            )
         except Exception:
             pass
         room.event(
