@@ -526,7 +526,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 .work-status { line-height: 1.5; font-size: 13px; overflow-wrap: anywhere; min-width: 0; }
 .work-status .rich-card-head { flex-wrap: wrap; }
 .work-status .rich-card-title { display: block; }
-.work-note { margin: 6px 0; font-size: 12px; color: var(--muted); white-space: pre-wrap; }
+.work-note { margin: 6px 0; font-size: 12px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
 .work-status summary, .team-profile summary { cursor: pointer; font-weight: 600; color: var(--accent); }
 .work-status details, .team-profile { margin: 8px 0; }
 .work-status[data-tone="error"] { border-color: #e5a139; }
@@ -585,12 +585,13 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 #agInstructions { line-height: 1.5; resize: vertical; min-height: 90px; }
 .team-now { color: var(--accent); font-weight: 700; font-size: 11.5px; }
 #drawerMembers { max-height: max(260px, 42vh); overflow: auto; }
-#drawerWorkBox .card-actions button { width: 100%; }
+#drawerWorkBox .card-actions button { width: 100%; max-width: 100%; white-space: normal; text-align: center; }
 #drawerWorkBox .work-status { margin: 0; }
 #drawerWorkBox .work-status[data-tone="error"] { border-left: 3px solid #e5a139; padding-left: 9px; }
 .work-card {
   background: var(--card-bg); border: 1px solid var(--border); border-radius: 16px;
   padding: 13px 15px; box-shadow: var(--shadow-bubble); display: flex; flex-direction: column; gap: 6px;
+  min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word;
 }
 .work-card.inline { max-width: 78%; margin: 6px 0 4px 44px; }
 .work-card.approved { border-color: #16a34a; }
@@ -699,13 +700,13 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 
 /* Right Info Drawer (Group Contact Info, Team Roster & Governed Improvements) */
 .info-drawer {
-  width: clamp(254px, 26.5vw, 330px); flex-shrink: 0; background: var(--card-bg); border-left: 1px solid var(--border);
-  display: flex; flex-direction: column; overflow-y: auto;
+  width: clamp(254px, 26.5vw, 330px); max-width: 100%; min-width: 0; flex-shrink: 0; background: var(--card-bg); border-left: 1px solid var(--border);
+  display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden;
   transition: margin-right 0.22s ease;
 }
 .info-drawer.collapsed { display: none; }
 .drawer-section {
-  margin: 0 16px; padding: 14px 0; border-bottom: 1px solid var(--border);
+  margin: 0 14px; padding: 14px 0; border-bottom: 1px solid var(--border); min-width: 0; max-width: calc(100% - 28px);
 }
 .drawer-label {
   font-size: 13px; font-weight: 700; color: var(--ink);

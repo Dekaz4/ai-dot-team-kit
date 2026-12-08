@@ -452,7 +452,9 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 if agent.get("role_kind") == "verify" and is_team_ask:
                     review_cue = (
                         "Si una propuesta tiene un bloqueo real, empieza con [REVISAR] y explica qué falta; "
-                        "si solo requiere un matiz del proponente, usa stance='refine'. "
+                        "si el archivo y el cambio están claros y solo queda un detalle menor o criterio operativo, "
+                        "acuérdalo directamente con tu compañero y responde con stance='agree' (sin pedir confirmación a @MASTER IA). "
+                        "Solo usa stance='refine' si el proponente debe corregir el alcance del archivo. "
                     )
                     if support:
                         review_cue += (
@@ -475,6 +477,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                                 f"Respondes a {prompt_author} (canal: {origin_channel}).{peer_hint} "
                                 f"Tu ficha dice: {instructions}. "
                                 "MASTER IA coordina el trabajo y lanzará el encargo en Paperclip en cuanto haya acuerdo. "
+                                "No te quedes esperando confirmación de @MASTER IA para decisiones pequeñas o reversibles (umbrales de prueba, redacción, botones o datos de ejemplo): acuérdalas directamente con tu compañero y cierra con stance:'agree'. "
                                 "Usa room_memory, private_agent_memory y recent_closed_tasks para aprender de rondas anteriores, retroalimentar a tus compañeros y no repetir cambios ya integrados. "
                                 "Durante este debate eres de solo lectura y no puedes declarar tareas ejecutadas. "
                                 "Distingue hechos e hipótesis. Un archivo nuevo es una propuesta, nunca evidencia. Si solo hay un README, "

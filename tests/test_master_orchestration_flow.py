@@ -297,6 +297,56 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
             })
         self.assertEqual(calls, [("GET", f"/api/companies/{cid}/agents")])
 
+    def test_cancelled_prototype_and_stale_block_are_cleared_and_integrate_saves_learned_cycle(self):
+        board = self._seed_ideas(selected=1)
+        # Simulate cancelled prototype leaving legacy pointer + stale offline message + closed README in history
+        board["prototype_issue"] = "cancelled-proto-1"
+        board["prototype_block"] = "No se pudo conectar con Paperclip."
+        pc = self.room.d["paperclip"]
+        pc["history"].append({"issue_id": "cancelled-proto-1", "path": "prototype.html", "state": "cancelled"})
+        pc["history"].append({"issue_id": "readme-1", "path": "README.md", "state": "closed", "integrated_sha": self.base_sha})
+        self.room.save()
+
+        # status_view & room_phase reconcile stale pointers cleanly
+        sv = engine.status_view(self.room, config=self.room.state()[1]["config"], files=["README.md"])
+        self.assertIsNone(board.get("prototype_issue"))
+        self.assertIsNone(board.get("prototype_block"))
+        self.assertEqual(sv["room_phase"], "idea_selected_unstarted")
+        self.assertNotIn("No se pudo conectar con Paperclip", sv["next_step"]["detail"])
+
+        # Launch real prototype and cancel it -> cancel_task must also clear prototype_issue
+        res = engine.orchestrate_from_chat(self.room, text="Sigue", message_id=self.room.human("Sigue"))
+        self.assertEqual(res["action"], "prototype_submitted")
+        self.assertIsNotNone(board.get("prototype_issue"))
+        engine.cancel_task(self.room, reason="Prueba de cancelación")
+        self.assertIsNone(board.get("prototype_issue"))
+        self.assertIsNone(board.get("prototype_block"))
+        self.assertEqual(engine.room_phase(self.room), "idea_selected_unstarted")
+
+        # Integrate an improvement -> verify learned_cycle memory is persisted
+        sub = engine.submit_request(self.room, title="Mejorar saludo", criteria=["Ok"], path="app.py")
+        self.assertFalse(sub["duplicate"])
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "text": json.dumps({
+                "text": "Saludo mejorado.",
+                "path": "app.py",
+                "base_sha": self.base_sha,
+                "edits": [{"search": "return 'hola ' + name", "replace": "return 'hola ' + name + '!'"}],
+            }),
+        }
+        d1 = engine.run_next_turn(self.room)
+        sha = d1["delivery"]["sha"]
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "text": json.dumps({"decision": "approve", "sha": sha, "text": "Verificar casos nulos."}),
+        }
+        engine.run_next_turn(self.room)
+        closed = engine.orchestrator_auto_close(self.room)
+        self.assertTrue(closed["integration"]["integrated"])
+        learned = [n for n in memory.get_room_memory(self.db, self.room.id, limit=20) if n.get("kind") == "learned_cycle"]
+        self.assertTrue(any("app.py" in n["text"] and "Verificar casos nulos" in n["text"] for n in learned))
+
 
 if __name__ == "__main__":
     unittest.main()

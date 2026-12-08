@@ -6,10 +6,42 @@ from .paperclip import PaperclipError
 from .store import check
 
 
+def reconcile_idea_board(room):
+    """Clear stale prototype_issue/prototype_block pointers from cancelled or recovered Paperclip tasks."""
+    from . import paperclip_engine as engine
+
+    pc = engine._pc(room)
+    board = pc.get("idea_board")
+    if not isinstance(board, dict):
+        return board or {}
+    changed = False
+    active = pc.get("active_task")
+    active_id = (active or {}).get("issue_id")
+    proto_id = board.get("prototype_issue")
+    history = pc.get("history") or []
+    if proto_id and proto_id != active_id:
+        matched = next((h for h in reversed(history) if h.get("issue_id") == proto_id), None)
+        if matched and matched.get("state") == "cancelled":
+            board.pop("prototype_issue", None)
+            board.pop("prototype_block", None)
+            board.pop("prototype_retry_pending", None)
+            changed = True
+    if board.get("prototype_block") and not board.get("prototype_retry_pending"):
+        has_closed = any(h.get("state") == "closed" or h.get("integrated_sha") for h in history)
+        pc_ok = bool((pc.get("last_health") or {}).get("paperclip", {}).get("ok"))
+        if active or has_closed or pc_ok or proto_id:
+            board.pop("prototype_block", None)
+            changed = True
+    if changed:
+        room.save()
+    return board
+
+
 def room_phase(room):
     """Return the unified workflow phase for a Paperclip room."""
     from . import paperclip_engine as engine
 
+    reconcile_idea_board(room)
     pc = engine._pc(room)
     task = pc.get("active_task")
     if task and task.get("state") == "awaiting_master_approval":
@@ -142,7 +174,7 @@ def advance_idea_board(room, *, message_id, request_id=None, choose_only=False, 
     from .automation import delegated
 
     pc = engine._pc(room)
-    board = pc.get("idea_board") or {}
+    board = reconcile_idea_board(room) or {}
     ideas = board.get("ideas") or []
     check(ideas, "Todavía no hay ideas que comparar en esta sala.")
     if "prototype.html" in engine._repo_tracked_files(room) and not engine._active_repo_task(room)[1]:

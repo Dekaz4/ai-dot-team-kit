@@ -1834,6 +1834,17 @@ def cancel_task(room, *, reason="Cancelada por el operador", paperclip_client=No
             pclient.update_issue(task["issue_id"], {"state": "cancelled", "reason": reason})
         except PaperclipError:
             pass
+        board = pc.get("idea_board")
+        if isinstance(board, dict) and (board.get("prototype_issue") == task["issue_id"] or task.get("create_path")):
+            board.pop("prototype_issue", None)
+            board.pop("prototype_block", None)
+            board.pop("prototype_retry_pending", None)
+            board.pop("prototype_retry_count", None)
+            board.pop("prototype_retry_after", None)
+        board = pc.get("idea_board")
+        if isinstance(board, dict):
+            board.pop("prototype_block", None)
+            board.pop("prototype_retry_pending", None)
         pc.setdefault("history", []).append(dict(task))
         pc["active_task"] = None
         room.save()
@@ -1841,22 +1852,10 @@ def cancel_task(room, *, reason="Cancelada por el operador", paperclip_client=No
             memory.remember_room(
                 room.store,
                 room.id,
-                f"Integrado en {target} ({verified_sha[:10]}) sobre {task['path']}: {task['title'][:220]}",
+                f"Encargo cancelado sobre {task['path']}: {task['title'][:180]} ({reason[:100]})",
                 author="MASTER IA",
-                kind="integration",
-                ref=verified_sha[:10],
-            )
-            review_note = str(((task.get("approvals") or [{}])[-1]).get("text") or "").strip()[:220]
-            learned = f"Aprendizaje en {task['path']}: completado «{task['title'][:140]}»"
-            if review_note:
-                learned += f". Observación de revisión: {review_note}"
-            memory.remember_room(
-                room.store,
-                room.id,
-                learned,
-                author=task["reviewer"]["name"],
-                kind="learned_cycle",
-                ref=verified_sha[:10],
+                kind="cancelled",
+                ref=task["issue_id"][:16],
             )
         except Exception:
             pass
@@ -2410,6 +2409,10 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
             {"state": "closed", "integrated_sha": verified_sha, "integration_mode": verification["mode"]},
             idempotency_key=f"close:{verified_sha}",
         )
+        board = pc.get("idea_board")
+        if isinstance(board, dict):
+            board.pop("prototype_block", None)
+            board.pop("prototype_retry_pending", None)
         pc.setdefault("history", []).append(dict(task))
         pc["active_task"] = None
         room.save()
@@ -2420,6 +2423,18 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
                 f"Integrado en {target} ({verified_sha[:10]}) sobre {task['path']}: {task['title'][:220]}",
                 author="MASTER IA",
                 kind="integration",
+                ref=verified_sha[:10],
+            )
+            review_note = str(((task.get("approvals") or [{}])[-1]).get("text") or "").strip()[:220]
+            learned = f"Aprendizaje en {task['path']}: completado «{task['title'][:140]}»"
+            if review_note:
+                learned += f". Observación de revisión: {review_note}"
+            memory.remember_room(
+                room.store,
+                room.id,
+                learned,
+                author=task["reviewer"]["name"],
+                kind="learned_cycle",
                 ref=verified_sha[:10],
             )
             if task["implementer"]["agent_id"] != task["reviewer"]["agent_id"]:
@@ -2461,6 +2476,7 @@ def status_view(room, *, config=None, files=None):
     from .automation import delegated
 
     pc = _pc(room)
+    ideation_flow.reconcile_idea_board(room)
     task = pc.get("active_task")
     available_profiles = list((pc.get("agent_map") or {}).values())
     learned_profiles = list((pc.get("specialist_profiles") or {}).values())
