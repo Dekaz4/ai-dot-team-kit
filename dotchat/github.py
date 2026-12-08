@@ -389,8 +389,58 @@ def merge_reviewed_delivery(root, *, repo, sha, base, source_branch, login, auth
         return {**report, "detail": "La rama de destino avanzó desde la revisión. Actualiza la base y vuelve a revisar."}
     recheck()
     result = _write_api("PUT", path + "/merge", {"sha": sha, "merge_method": "merge"})
-    return {**report, "merged": bool(result.get("merged")),
-            **({} if result.get("merged") else {"detail": "GitHub no confirmó el merge de este PR."})}
+    merged = bool(result.get("merged"))
+    merge_sha = result.get("sha") or pr.get("merge_commit_sha") or ""
+    out = {**report, "merged": merged}
+    if merged and _SHA.fullmatch(str(merge_sha)):
+        out["merge_commit_sha"] = str(merge_sha)
+    if not merged:
+        out["detail"] = "GitHub no confirmó el merge de este PR."
+    return out
+
+
+def sync_merged_branch(root, *, repo, login, branch, expected_sha, merge_commit_sha):
+    """Advance local checked-out branch via ff-only to GitHub's verified merge commit when trees match."""
+    if not (_SHA.fullmatch(str(expected_sha or "")) and _SHA.fullmatch(str(merge_commit_sha or ""))):
+        return {"synced": False, "reason": "SHA de merge no válido."}
+    if not branch or branch.casefold() == "team-state" or branch.casefold().startswith(("chat/", "dotchat/")):
+        return {"synced": False, "reason": "Rama local no apta para sincronización automática."}
+    try:
+        local = _local(root)
+    except ValueError as exc:
+        return {"synced": False, "reason": str(exc)}
+    if not local or local["repo"].casefold() != _name(repo).casefold():
+        return {"synced": False, "reason": "El repositorio remoto no coincide."}
+    if local["branch"] != branch:
+        return {"synced": False, "reason": "La rama activa cambió."}
+    if local["dirty"]:
+        return {"synced": False, "reason": "Hay cambios locales sin guardar."}
+    if local["sha"] == merge_commit_sha:
+        return {"synced": True, "sha": merge_commit_sha}
+    info = metadata(repo)
+    objects = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects")).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="dotchat-sync-") as tmp:
+        _transport(tmp, login, "init", "--quiet", "--bare", "--template=")
+        alternates = Path(tmp) / "objects" / "info" / "alternates"
+        alternates.parent.mkdir(exist_ok=True)
+        alternates.write_bytes(os.fsencode(objects.as_posix()) + b"\n")
+        _transport(tmp, login, "fetch", "--no-tags", "--", info["url"] + ".git",
+                   f"refs/heads/{branch}:refs/heads/synced-remote")
+        git(root, "fetch", "--quiet", "--no-tags", "--", tmp,
+            f"refs/heads/synced-remote:refs/remotes/origin/{branch}")
+    try:
+        git(root, "merge-base", "--is-ancestor", local["sha"], merge_commit_sha)
+        merged_tree = git(root, "rev-parse", f"{merge_commit_sha}^{{tree}}")
+        expected_tree = git(root, "rev-parse", f"{expected_sha}^{{tree}}")
+    except ValueError:
+        return {"synced": False, "reason": "El merge remoto contiene cambios fuera de la entrega revisada."}
+    if merged_tree != expected_tree:
+        return {"synced": False, "reason": "El árbol remoto del merge no coincide con la versión revisada."}
+    try:
+        git(root, "merge", "--ff-only", "--no-edit", merge_commit_sha)
+    except ValueError:
+        return {"synced": False, "reason": "No se pudo avanzar fast-forward localmente."}
+    return {"synced": True, "sha": merge_commit_sha}
 
 
 def _publish(root, info, sha, branch, login, *, recheck, reviewed_base=None):

@@ -238,7 +238,7 @@ class GitHubGitTests(unittest.TestCase):
             return real(path, fields)
 
         args = dict(repo="sol/demo", sha=self.sha, base=self.base, source_branch="main", login="sol", authorized=lambda: None)
-        with patch.object(github, "_api", side_effect=api), patch.object(github, "_write_api", return_value={"merged": True}) as mutate:
+        with patch.object(github, "_api", side_effect=api), patch.object(github, "_write_api", return_value={"merged": True, "sha": "f" * 40}) as mutate:
             self.assertFalse(github.merge_reviewed_delivery(self.local, **args)["merged"])
             pr["mergeable_state"] = "clean"
             head = self.sha
@@ -249,7 +249,9 @@ class GitHubGitTests(unittest.TestCase):
                 github.merge_reviewed_delivery(self.local, **args)
             mutate.assert_not_called()
             pr["head"]["sha"] = self.sha
-            self.assertTrue(github.merge_reviewed_delivery(self.local, **args)["merged"])
+            merged_res = github.merge_reviewed_delivery(self.local, **args)
+            self.assertTrue(merged_res["merged"])
+            self.assertEqual(merged_res["merge_commit_sha"], "f" * 40)
             mutate.assert_called_once_with("PUT", endpoint + "/merge", {"sha": self.sha, "merge_method": "merge"})
 
     def test_revalidate_identity_origin_worktree_and_permissions(self):
@@ -292,3 +294,30 @@ class GitHubGitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "credencial"):
             github.publish(self.local, **self.params)
         self.assertFalse(any("push" in call for call in self.calls))
+
+    def test_sync_merged_branch_advances_local_main_only_when_trees_match(self):
+        # Publish sha, create a GitHub-like merge commit on remote main with identical tree, and sync local main
+        args = dict(repo="sol/demo", source_branch="main", login="sol", authorized=lambda: None)
+        github.publish_delivery(self.local, sha=self.sha, base=self.base, **args)
+        tree_sha = git(self.server, "rev-parse", f"{self.sha}^{{tree}}")
+        merge_sha = git(self.server, "-c", "user.name=GitHub", "-c", "user.email=noreply@github.com",
+                        "commit-tree", tree_sha, "-p", self.base, "-p", self.sha, "-m", "Merge PR #1")
+        git(self.server, "update-ref", "refs/heads/main", merge_sha)
+
+        synced = github.sync_merged_branch(self.local, repo="sol/demo", login="sol", branch="main",
+                                           expected_sha=self.sha, merge_commit_sha=merge_sha)
+        self.assertTrue(synced["synced"], synced)
+        self.assertEqual(git(self.local, "rev-parse", "HEAD"), merge_sha)
+
+        # If remote merge commit has an unexpected tree (unreviewed extra content), refuse to fast-forward
+        rogue_work = self.root / "rogue"
+        git(self.root, "clone", "-q", str(self.server), str(rogue_work))
+        (rogue_work / "rogue.txt").write_text("extra", encoding="utf-8")
+        git(rogue_work, "add", "rogue.txt")
+        git(rogue_work, "-c", "user.name=R", "-c", "user.email=r@x", "commit", "-qm", "Extra")
+        rogue_sha = git(rogue_work, "rev-parse", "HEAD")
+        git(rogue_work, "push", "-q", str(self.server), f"{rogue_sha}:refs/heads/main")
+        bad = github.sync_merged_branch(self.local, repo="sol/demo", login="sol", branch="main",
+                                        expected_sha=self.sha, merge_commit_sha=rogue_sha)
+        self.assertFalse(bad["synced"])
+        self.assertEqual(git(self.local, "rev-parse", "HEAD"), merge_sha)

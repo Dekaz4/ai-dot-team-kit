@@ -334,6 +334,8 @@ class ChatBackend:
                 elif mode == "close":
                     result = paperclip_engine.orchestrator_auto_close(room)
                     if (result.get("integration") or {}).get("integrated"):
+                        if room.d.get("github_deliveries"):
+                            self._flush_github_deliveries_sync(room)
                         event = paperclip_engine.reserve_project_discovery(room)
                         if event:
                             self._drive_paperclip_chat_async(room, text="Busca ideas para empezar este proyecto desde cero",
@@ -373,13 +375,10 @@ class ChatBackend:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _push_reviewed_delivery(self, room):
-        """Run a previously closed delivery outside the chat lock, one GitHub write at a time."""
-        waiting = room.d.get("github_deliveries") or []
-        if not waiting or not self.github_write.acquire(blocking=False):
-            return
-        delivery = waiting[0]
+    def _run_one_github_delivery(self, room, delivery):
+        """Publish, optionally merge, and sync local branch under self.github_write."""
         grant = delivery["grant"]
+        sha = delivery["sha"]
 
         def authorized():
             with self.lock:
@@ -391,42 +390,83 @@ class ChatBackend:
         def merge_authorized():
             check(authorized().get("merge"), "El permiso de merge del equipo ya no está activo.")
 
-        def worker():
-            sha = delivery["sha"]
+        try:
+            result = github.publish_delivery(room.root, repo=grant["repo"], login=grant["login"],
+                                             sha=sha, base=delivery["base"], source_branch=delivery["source_branch"],
+                                             authorized=authorized)
+            receipt = {"repo": result["repo"], "branch": result["branch"], "sha": sha, "ok": True}
+            receipt.update(base=delivery["base"], source_branch=delivery["source_branch"], grant_id=grant["id"])
+            detail = f"{', '.join(delivery['writers'])}: entrega {sha[:10]} publicada en {result['branch']}."
             try:
-                result = github.publish_delivery(room.root, repo=grant["repo"], login=grant["login"],
-                                                 sha=sha, base=delivery["base"], source_branch=delivery["source_branch"],
-                                                 authorized=authorized)
-                receipt = {"repo": result["repo"], "branch": result["branch"], "sha": sha, "ok": True}
-                receipt.update(base=delivery["base"], source_branch=delivery["source_branch"], grant_id=grant["id"])
-                detail = f"{', '.join(delivery['writers'])}: entrega {sha[:10]} publicada en {result['branch']}."
-                try:
-                    if authorized().get("merge"):
-                        merged = github.merge_reviewed_delivery(room.root, repo=grant["repo"], login=grant["login"],
-                                                                sha=sha, base=delivery["base"], source_branch=delivery["source_branch"],
-                                                                authorized=merge_authorized)
-                        receipt["merge"] = merged
-                        detail += f" PR #{merged['number']} {'integrado en GitHub.' if merged['merged'] else 'pendiente: ' + merged['detail']}"
-                except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                    why = str(exc)[:210] if isinstance(exc, ValueError) else "GitHub no confirmó el merge."
-                    receipt["merge"] = {"merged": False, "detail": why}
-                    detail += " Merge pendiente: " + why
-            except Exception as exc:
-                detail = str(exc)[:260] if isinstance(exc, ValueError) else "No se pudo completar la publicación."
-                receipt = {"repo": grant["repo"], "branch": github.delivery_branch(sha), "sha": sha,
-                           "ok": False, "detail": detail}
-                detail = f"La entrega {sha[:10]} sigue guardada localmente. {detail}"
+                if authorized().get("merge"):
+                    merged = github.merge_reviewed_delivery(room.root, repo=grant["repo"], login=grant["login"],
+                                                            sha=sha, base=delivery["base"], source_branch=delivery["source_branch"],
+                                                            authorized=merge_authorized)
+                    receipt["merge"] = merged
+                    detail += f" PR #{merged['number']} {'integrado en GitHub.' if merged['merged'] else 'pendiente: ' + merged['detail']}"
+                    merge_sha = merged.get("merge_commit_sha") if merged.get("merged") else ""
+                    if merge_sha:
+                        try:
+                            with paperclip_engine._repo_lock(room.d["common"]):
+                                if not (room.d.get("paperclip") or {}).get("active_task"):
+                                    synced = github.sync_merged_branch(
+                                        room.root,
+                                        repo=grant["repo"],
+                                        login=grant["login"],
+                                        branch=delivery["source_branch"],
+                                        expected_sha=sha,
+                                        merge_commit_sha=merge_sha,
+                                    )
+                                    if synced.get("synced"):
+                                        receipt["local_synced_sha"] = synced["sha"]
+                        except (ValueError, OSError, subprocess.SubprocessError):
+                            pass
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                why = str(exc)[:210] if isinstance(exc, ValueError) else "GitHub no confirmó el merge."
+                receipt["merge"] = {"merged": False, "detail": why}
+                detail += " Merge pendiente: " + why
+        except Exception as exc:
+            detail = str(exc)[:260] if isinstance(exc, ValueError) else "No se pudo completar la publicación."
+            receipt = {"repo": grant["repo"], "branch": github.delivery_branch(sha), "sha": sha,
+                       "ok": False, "detail": detail}
+            detail = f"La entrega {sha[:10]} sigue guardada localmente. {detail}"
+        finally:
+            with self.lock:
+                if self.running:
+                    deliveries = room.d.get("github_deliveries") or []
+                    if delivery in deliveries:
+                        deliveries.remove(delivery)
+                    room.d["github_last_push"] = receipt
+                    room.event("GitHub", detail, key=f"github-delivery-{room.id}-{sha}", coordination=True,
+                               revision=sha, task=delivery["task"], github_delivery=receipt)
+                    self.broadcast("room_update", {"room_id": room.id})
+
+    def _flush_github_deliveries_sync(self, room):
+        """Synchronously drain pending GitHub deliveries before starting the next continuous round."""
+        if not self.github_write.acquire(timeout=60):
+            return
+        try:
+            while self.running:
+                with self.lock:
+                    waiting = list(room.d.get("github_deliveries") or [])
+                if not waiting:
+                    break
+                self._run_one_github_delivery(room, waiting[0])
+        finally:
+            self.github_write.release()
+
+    def _push_reviewed_delivery(self, room):
+        """Run a previously closed delivery outside the chat lock, one GitHub write at a time."""
+        waiting = room.d.get("github_deliveries") or []
+        if not waiting or not self.github_write.acquire(blocking=False):
+            return
+        delivery = waiting[0]
+
+        def worker():
+            try:
+                self._run_one_github_delivery(room, delivery)
             finally:
-                try:
-                    with self.lock:
-                        if self.running:
-                            room.d["github_deliveries"].remove(delivery)
-                            room.d["github_last_push"] = receipt
-                            room.event("GitHub", detail, key=f"github-delivery-{room.id}-{sha}", coordination=True,
-                                       revision=sha, task=delivery["task"], github_delivery=receipt)
-                            self.broadcast("room_update", {"room_id": room.id})
-                finally:
-                    self.github_write.release()
+                self.github_write.release()
 
         threading.Thread(target=worker, daemon=True).start()
 

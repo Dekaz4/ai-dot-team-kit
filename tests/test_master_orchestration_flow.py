@@ -347,6 +347,19 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         learned = [n for n in memory.get_room_memory(self.db, self.room.id, limit=20) if n.get("kind") == "learned_cycle"]
         self.assertTrue(any("app.py" in n["text"] and "Verificar casos nulos" in n["text"] for n in learned))
 
+    def test_close_worker_flushes_github_deliveries_before_chaining_next_round(self):
+        backend = webapp.ChatBackend(self.db, initial_repo=self.repo, auto_shutdown=False)
+        try:
+            self.room.d["github_deliveries"] = [{"sha": "a" * 40, "base": "b" * 40, "source_branch": "main",
+                                                 "task": "T1", "writers": ["Sofia"], "grant": {"id": "g1", "repo": "sol/demo", "login": "sol"}}]
+            order = []
+            with patch.object(engine, "orchestrator_auto_close", return_value={"acted": True, "integration": {"integrated": True, "closed_task": {"path": "prototype.html", "integrated_sha": "a" * 40}}}),                  patch.object(backend, "_flush_github_deliveries_sync", side_effect=lambda r: order.append("flush")),                  patch.object(engine, "reserve_project_discovery", return_value=None),                  patch.object(engine, "reserve_autonomous_followup", side_effect=lambda r, ct: (order.append("followup") or None)):
+                with patch.object(webapp.threading, "Thread", side_effect=lambda target, daemon=True: Mock(start=lambda: target())):
+                    backend._drive_paperclip_async(self.room, mode="close")
+            self.assertEqual(order, ["flush", "followup"])
+        finally:
+            backend.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
