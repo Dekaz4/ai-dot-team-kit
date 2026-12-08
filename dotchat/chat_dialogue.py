@@ -1,0 +1,438 @@
+"""Dialogue intelligence helpers for Dot Chat: dynamic commit-pinned file reading, project map, routing & consensus."""
+import json
+import re
+
+from dotkit.validators import valid_scope_path
+from .gitops import git, source
+from .store import safe
+
+_STOPWORDS = {
+    "master", "busca", "mejoras", "concretas", "este", "proyecto", "equipo",
+    "contrastadlas", "contrástalas", "entre", "vosotros", "revisa", "revisad",
+    "codigo", "código", "actual", "comentad", "puntos", "clave", "archivo",
+    "archivos", "cambio", "cambios", "mejora", "mejorar", "propuesta",
+}
+
+_SYMBOL_RE = re.compile(
+    r"^\s*(?:async\s+)?(?:def|class|function|export\s+(?:async\s+)?function|export\s+class|"
+    r"interface|type|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*)",
+)
+
+
+def _strip_code_fences(raw_text):
+    raw = (raw_text or "").strip()
+    if raw.startswith("```"):
+        lines = raw.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        raw = "\n".join(lines).strip()
+    return raw
+
+
+def _parse_json_lenient(raw_text):
+    raw = _strip_code_fences(raw_text)
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        pass
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(raw[start:end + 1])
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def _normalize_range(start_val, end_val=None):
+    try:
+        s = int(start_val) if start_val is not None else None
+    except (TypeError, ValueError):
+        s = None
+    try:
+        e = int(end_val) if end_val is not None else None
+    except (TypeError, ValueError):
+        e = None
+    if s is not None and s < 1:
+        s = 1
+    if e is not None and s is not None and e < s:
+        e = s
+    return s, e
+
+
+def extract_file_requests(text, repo_files):
+    """Extract authorized repo file paths and optional line ranges referenced in text."""
+    if not text or not repo_files:
+        return []
+    valid_files = [f for f in repo_files if valid_scope_path(f)]
+    if not valid_files:
+        return []
+
+    by_case = {f.casefold(): f for f in valid_files}
+    basenames = [f.rsplit("/", 1)[-1].casefold() for f in valid_files]
+    unique_bases = {
+        f.rsplit("/", 1)[-1].casefold(): f
+        for f in valid_files
+        if basenames.count(f.rsplit("/", 1)[-1].casefold()) == 1
+    }
+
+    hits = []
+    seen = set()
+
+    def _add(path, start=None, end=None):
+        s, e = _normalize_range(start, end)
+        key = (path, s, e)
+        if key not in seen:
+            seen.add(key)
+            hits.append({"path": path, "start": s, "end": e})
+
+    # 1. Explicit #path[:start[-end]] mentions
+    for m in re.finditer(r"#([^\s#,;:()\[\]`\"']+?)(?::(\d+)(?:[-–](\d+))?)?(?=[.\s,;:)\]`\"']|$)", text):
+        cand = m.group(1).strip().rstrip(".").lstrip("./")
+        real = by_case.get(cand.casefold()) or unique_bases.get(cand.casefold())
+        if real:
+            _add(real, m.group(2), m.group(3))
+
+    # 2. Direct path or unique basename mentions with optional line range suffix
+    # Matches patterns like: dotchat/paperclip_engine.py:2179-2268 or app.py, línea 12
+    for f in sorted(valid_files, key=len, reverse=True):
+        base = f.rsplit("/", 1)[-1]
+        candidates = [f] if f.casefold() not in unique_bases else [f]
+        if unique_bases.get(base.casefold()) == f and base not in candidates:
+            candidates.append(base)
+        for token in candidates:
+            pat = re.compile(
+                r"(?<![\w./-])"
+                + re.escape(token)
+                + r"(?![\w/-]|\.(?=[\w/]))"
+                + r"(?:\s*(?::|\(|,?\s*l[ií]neas?)\s*(\d+)(?:\s*[-–a]\s*(\d+))?)?",
+                re.I,
+            )
+            for m in pat.finditer(text):
+                _add(f, m.group(1), m.group(2))
+
+    # Collapse un-ranged duplicates if a ranged request already exists for the same file
+    ranged_paths = {h["path"] for h in hits if h["start"] is not None}
+    cleaned = [h for h in hits if h["start"] is not None or h["path"] not in ranged_paths]
+    return cleaned
+
+
+def detect_mentioned_file(text, repo_files):
+    """Return the first authorized repo file mentioned in text (or '')."""
+    reqs = extract_file_requests(text, repo_files)
+    return reqs[0]["path"] if reqs else ""
+
+
+def rank_repo_files(request, repo_files, *, mentioned=None):
+    """Order tracked repository files by relevance to request without touching working tree."""
+    words = set(re.findall(r"[\w]{4,}", (request or "").casefold())) - _STOPWORDS
+    mentioned_set = set(mentioned or ())
+
+    def priority(path):
+        lower = path.casefold()
+        is_code = not lower.endswith((".md", ".rst", ".txt"))
+        word_hits = sum(w in lower for w in words)
+        is_test = bool(re.search(r"(^|[/_])tests?[/_.]", lower))
+        return (path in mentioned_set, word_hits, is_code, not is_test, -len(path))
+
+    return sorted([p for p in (repo_files or []) if valid_scope_path(p)], key=priority, reverse=True)
+
+
+def build_project_index(repo_root, revision, repo_files, *, max_chars=2400):
+    """Build a compact commit-pinned map of files, recent commits, and top symbols."""
+    if not revision or not repo_files:
+        return {}
+    commits = []
+    try:
+        log_out = git(repo_root, "log", "-n", "5", "--oneline", revision)
+        commits = [ln.strip() for ln in log_out.splitlines() if ln.strip()][:5]
+    except Exception:
+        commits = []
+
+    ordered = rank_repo_files("", repo_files)
+    symbols_by_file = {}
+    budget = max_chars
+    for path in ordered[:14]:
+        if budget <= 200:
+            break
+        if path.endswith((".md", ".txt", ".json")):
+            continue
+        try:
+            body = safe(source(repo_root, revision, path), max_len=96000)
+        except Exception:
+            continue
+        found = []
+        for idx, line in enumerate(body.splitlines(), 1):
+            m = _SYMBOL_RE.match(line)
+            if m:
+                found.append(f"{m.group(1)}:{idx}")
+                if len(found) >= 8:
+                    break
+        if found:
+            summary = ", ".join(found)
+            symbols_by_file[path] = summary
+            budget -= len(path) + len(summary) + 4
+
+    return {
+        "revision": revision[:12],
+        "file_count": len(repo_files),
+        "files": repo_files[:60],
+        "recent_commits": commits,
+        "key_symbols": symbols_by_file,
+    }
+
+
+def load_evidence_snippets(repo_root, revision, requests, *, existing_snippets=None, words=None,
+                           max_snippets=6, window=55):
+    """Load line-numbered read-only snippets strictly from the verified Git revision."""
+    snippets = list(existing_snippets or [])
+    if not revision:
+        return snippets, sorted({s["path"] for s in snippets if s.get("path")})
+
+    loaded_ranges = {
+        (s["path"], int(s.get("line", 1)), int(s.get("end_line", s.get("line", 1))))
+        for s in snippets if s.get("path")
+    }
+    words_set = set(words or ()) - _STOPWORDS
+
+    for req in (requests or []):
+        if len(snippets) >= max_snippets:
+            break
+        path = req.get("path") if isinstance(req, dict) else str(req)
+        if not path or not valid_scope_path(path):
+            continue
+        req_start = req.get("start") if isinstance(req, dict) else None
+        req_end = req.get("end") if isinstance(req, dict) else None
+        try:
+            body = safe(source(repo_root, revision, path), max_len=96000)
+        except Exception:
+            continue
+        lines = body.splitlines()
+        if not lines:
+            continue
+        if req_start is not None:
+            first = max(0, int(req_start) - 4)
+            span = max(window, (int(req_end) - first + 5) if req_end else window)
+            span = min(span, 90)
+        else:
+            match = next((i for i, ln in enumerate(lines) if words_set and any(w in ln.casefold() for w in words_set)), 0)
+            first = max(0, match - 5)
+            span = window
+        end_idx = min(len(lines), first + span)
+        range_key = (path, first + 1, end_idx)
+        # Skip if already fully covered by an existing snippet
+        if any(p == path and a <= range_key[1] and b >= range_key[2] for (p, a, b) in loaded_ranges):
+            continue
+        sample = "\n".join(f"{i + 1}: {ln[:250]}" for i, ln in enumerate(lines[first:end_idx], first))
+        snippets.append({
+            "path": path,
+            "line": first + 1,
+            "end_line": end_idx,
+            "content": sample[:2600],
+        })
+        loaded_ranges.add(range_key)
+
+    inspected_paths = []
+    for s in snippets:
+        p = s.get("path")
+        if p and p not in inspected_paths:
+            inspected_paths.append(p)
+    return snippets, inspected_paths
+
+
+def pick_opening_agent(profiles, text, mentioned_files=None):
+    """Choose the best execute-capable agent for the topic/files instead of defaulting blindly to profiles[0]."""
+    if not profiles:
+        return None
+    execs = [p for p in profiles if p.get("role_kind") == "execute"]
+    pool = execs or profiles
+    if len(pool) == 1:
+        return pool[0]
+
+    low = (text or "").casefold()
+    files_low = " ".join(f.casefold() for f in (mentioned_files or ()))
+    context = low + " " + files_low
+
+    hints = {
+        "frontend": ("frontend", "ui", "ux", "css", "html", "dom", "modal", "tema", "web_assets", "boton", "interfaz"),
+        "ux": ("frontend", "ui", "ux", "css", "html", "interfaz", "diseno", "diseño", "tema", "web_assets"),
+        "backend": ("backend", "api", "http", "sse", "webapp", "server", "endpoint", "engine", "cola", "lock"),
+        "data": ("sqlite", "sql", "db", "store", "memory", "tabla", "datos", "migracion", "wal"),
+        "docs": ("readme", "doc", "docs", "markdown", ".md", "guia", "manual"),
+        "security": ("auth", "seguridad", "permiso", "token", "clave", "dpapi", "secret"),
+        "game": ("oleada", "wave", "hud", "combate", "spawner", "escena", "juego", ".cs", "godot", "unity"),
+        "systems": ("sistema", "arquitectura", "rendimiento", "concurrencia", "proceso", "subproceso"),
+        "software": ("codigo", "código", "refactor", "test", "bug", "funcion"),
+    }
+
+    best = pool[0]
+    best_score = -1
+    for prof in pool:
+        pid = str(prof.get("role_profile_id") or prof.get("profile_id") or "").casefold()
+        role_txt = " ".join([
+            pid,
+            str(prof.get("role") or ""),
+            " ".join(str(s) for s in (prof.get("skills") or [])),
+            str(prof.get("instructions") or ""),
+        ]).casefold()
+        score = 0
+        for kw_group, kws in hints.items():
+            if kw_group in pid or kw_group in role_txt:
+                score += sum(3 for kw in kws if kw in context)
+        for token in re.findall(r"[a-zA-Záéíóúñ]{4,}", low):
+            if token in role_txt:
+                score += 2
+        if score > best_score:
+            best_score = score
+            best = prof
+    return best
+
+
+def _normalize_need_files(raw_list, repo_files):
+    if not isinstance(raw_list, list):
+        return []
+    valid = {f.casefold(): f for f in (repo_files or []) if valid_scope_path(f)}
+    out = []
+    for item in raw_list[:4]:
+        if isinstance(item, str):
+            for req in extract_file_requests(item, repo_files):
+                out.append(req)
+        elif isinstance(item, dict):
+            raw_path = str(item.get("path") or item.get("file") or "").strip().lstrip("./")
+            real = valid.get(raw_path.casefold())
+            if not real:
+                # Try basename match if unique
+                reqs = extract_file_requests(raw_path, repo_files)
+                real = reqs[0]["path"] if reqs else ""
+            if real:
+                s, e = _normalize_range(item.get("start") or item.get("line"), item.get("end"))
+                out.append({"path": real, "start": s, "end": e})
+    return out
+
+
+def parse_dialogue_response(raw_text, repo_files=None):
+    """Parse plain or JSON agent dialogue output cleanly, supporting need_files, proposal & stance."""
+    clean_raw = (raw_text or "").strip()
+    parsed = _parse_json_lenient(clean_raw)
+    result = {
+        "text": clean_raw,
+        "memory_note": "",
+        "room_decision": "",
+        "ask_specialist": None,
+        "need_files": [],
+        "proposal": None,
+        "stance": "",
+    }
+    if not isinstance(parsed, dict):
+        return result
+
+    if isinstance(parsed.get("text"), str) and parsed["text"].strip():
+        result["text"] = parsed["text"].strip()
+    elif isinstance(parsed.get("reply"), str) and parsed["reply"].strip():
+        result["text"] = parsed["reply"].strip()
+    if isinstance(parsed.get("memory_note"), str):
+        result["memory_note"] = parsed["memory_note"].strip()
+    if isinstance(parsed.get("room_decision"), str):
+        result["room_decision"] = parsed["room_decision"].strip()
+    if isinstance(parsed.get("ask_specialist"), dict):
+        result["ask_specialist"] = parsed["ask_specialist"]
+    if repo_files:
+        result["need_files"] = _normalize_need_files(parsed.get("need_files"), repo_files)
+    if isinstance(parsed.get("proposal"), dict):
+        prop = dict(parsed["proposal"])
+        p_path = str(prop.get("path") or "").strip().lstrip("./")
+        if repo_files and p_path:
+            matched = detect_mentioned_file(p_path, repo_files)
+            prop["path"] = matched or p_path
+        result["proposal"] = prop
+    stance = str(parsed.get("stance") or "").strip().lower()
+    if stance in ("agree", "refine", "need_file", "reject"):
+        result["stance"] = stance
+    return result
+
+
+def extract_consensus(replies, inspected_paths, repo_files):
+    """Determine if a proposal has grounded consensus between an author and a reviewer on a verified file."""
+    if not replies or len(replies) < 2:
+        return {"agreed": False, "needs_refine": False, "path": "", "title": "", "criteria": []}
+
+    inspected = [p for p in (inspected_paths or []) if valid_scope_path(p)]
+    allowed_set = set(inspected)
+
+    # Identify latest non-reviewer proposal and latest reviewer response
+    rev_replies = [r for r in replies if r.get("reviewer")]
+    non_rev_replies = [r for r in replies if not r.get("reviewer")]
+    if not rev_replies:
+        return {"agreed": False, "needs_refine": False, "path": "", "title": "", "criteria": []}
+
+    last_rev = rev_replies[-1]
+    rev_stance = (last_rev.get("stance") or "").lower()
+    rev_text = (last_rev.get("text") or "").strip()
+    rev_blocks = rev_stance == "reject" or rev_text.lstrip().upper().startswith("[REVISAR]")
+
+    if not non_rev_replies:
+        return {"agreed": False, "needs_refine": False, "path": "", "title": "", "criteria": []}
+
+    # Check proposals from latest non-reviewer reply backwards
+    proposer = non_rev_replies[-1]
+    prop_obj = proposer.get("proposal") or {}
+    prop_path = ""
+    if isinstance(prop_obj, dict) and prop_obj.get("path") in allowed_set:
+        prop_path = prop_obj["path"]
+    if not prop_path:
+        for nr in reversed(non_rev_replies):
+            cand = detect_mentioned_file(nr.get("text") or "", inspected)
+            if cand in allowed_set:
+                proposer = nr
+                prop_path = cand
+                prop_obj = nr.get("proposal") or {}
+                break
+
+    if not prop_path:
+        return {"agreed": False, "needs_refine": False, "path": "", "title": "", "criteria": []}
+
+    rev_mentions_prop = detect_mentioned_file(rev_text, inspected) == prop_path
+    rev_structured_agree = rev_stance == "agree" and not rev_blocks
+    needs_refine = rev_stance == "refine" or (
+        rev_blocks and any(kw in rev_text.casefold() for kw in ("aclar", "concret", "ajusta", "propuesta", "detalla"))
+        and bool(detect_mentioned_file(rev_text, repo_files))
+    )
+
+    if rev_stance != "refine" and not rev_blocks and (rev_mentions_prop or rev_structured_agree):
+        summary_line = (prop_obj.get("goal") if isinstance(prop_obj, dict) else "") or (
+            proposer.get("text", "").splitlines()[0][:200]
+        )
+        prop_title = f"Aplicar mejora prioritaria acordada en {prop_path}: {str(summary_line)[:200]}"
+        raw_crit = prop_obj.get("criteria") if isinstance(prop_obj, dict) else None
+        if isinstance(raw_crit, list) and any(isinstance(c, str) and c.strip() for c in raw_crit):
+            criteria = [c.strip()[:280] for c in raw_crit if isinstance(c, str) and c.strip()][:5]
+        else:
+            criteria = [
+                f"Aplicar los cambios prioritarios acordados sobre {prop_path}",
+                "Mantener intacto el contenido ajeno al encargo y pasar validación independiente",
+            ]
+        return {
+            "agreed": True,
+            "needs_refine": False,
+            "path": prop_path,
+            "title": prop_title,
+            "criteria": criteria,
+            "based_on": last_rev.get("event_id"),
+            "proposer": proposer.get("agent"),
+            "reviewer": last_rev.get("agent"),
+        }
+
+    return {
+        "agreed": False,
+        "needs_refine": bool(needs_refine),
+        "path": prop_path if needs_refine else "",
+        "title": "",
+        "criteria": [],
+    }

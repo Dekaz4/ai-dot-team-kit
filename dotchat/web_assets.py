@@ -1553,149 +1553,12 @@ function renderRoom(scrollBottom = false) {
       if (seenEventIds.has(e.id)) continue;
       seenEventIds.add(e.id);
     }
-    const isTechnical = Boolean(e.technical || e.author === "Sistema");
-    const isMaster = Boolean(e.human && !e.personal_dot);
-    const isDekaz = Boolean(e.personal_dot && !isTechnical);
-    const isMine = isMaster || isDekaz;
-    const isAgent = Boolean(e.member || e.specialist || (e.evidence && !isTechnical && !isMine && !e.diff_card));
-
-    if (!isMine && !isAgent) {
-      if (e.diff_card) {
-        const lines = e.text.split("\n");
-        const headLine = lines[0] || "";
-        const checkLine = lines[1] || "";
-        const diffBody = lines.slice(2).join("\n");
-        itemsHtml.push(`
-          <div class="rich-card work-status" id="ev-${Number(e.id)}">
-            <strong>Cambio guardado en la rama de trabajo</strong>
-            <div class="work-note">${esc(checkLine)}</div>
-            <details><summary>Ver cambios</summary><code>${esc(headLine)}</code>
-              <div class="diff-box">${renderDiffHtml(diffBody)}</div>
-            </details>
-          </div>`);
-        continue;
-      }
-      if (e.inspection) {
-        if (e.options?.length) {
-          itemsHtml.push(inspectionCard(e));
-          continue;
-        }
-        itemsHtml.push(`
-          <div class="rich-card">
-            <div class="rich-card-head">
-              <div class="rich-card-title">🔎 ${esc(e.author)}</div>
-              ${e.path ? `<button class="icon-pill" data-path="${esc(e.path)}" onclick="openRepoFile(this.dataset.path)">Ver ${esc(e.path)}</button>` : ""}
-            </div>
-            <div style="font-size:13px;color:var(--ink);white-space:pre-wrap">${esc(e.text)}</div>
-          </div>`);
-        continue;
-      }
-      if (e.notice) {
-        const needsReset = e.text.includes("Nuevo debate");
-        const btnReset = needsReset ? ` <button class="icon-pill" style="margin-left:6px" onclick="resetDebateNow()">🔄 Nuevo debate</button>` : "";
-        itemsHtml.push(`<div class="sys-pill-row"><div class="sys-pill notice">⚠️ ${esc(e.text)}${btnReset}</div></div>`);
-        continue;
-      }
-      if (["Pruebas", "Validación estática"].includes(e.author) && e.revision && Number.isInteger(e.exit_code)) {
-        itemsHtml.push(`<div class="sys-pill-row" id="ev-${Number(e.id)}">
-          <div class="sys-pill ${e.exit_code ? "notice" : ""}">${esc(e.author)} · ${esc(e.text)}
-            <code>${esc(e.revision.slice(0, 10))}</code>
-          </div></div>`);
-        continue;
-      }
-      if (isTechnical) {
-        const ev = e.evidence || null;
-        const tag = ev && (ev.sha || ev.revision || ev.verified_sha) ? ` <code>${esc((ev.verified_sha || ev.sha || ev.revision).slice(0, 10))}</code>` : "";
-        itemsHtml.push(`<div class="sys-pill-row" id="ev-${Number(e.id)}"><div class="sys-pill">${esc(e.text.split("\n")[0])}${tag}</div></div>`);
-        continue;
-      }
-      if (e.author === "Dekaz" || e.coordination || e.consultation) {
-        itemsHtml.push(`<div class="sys-pill-row" id="ev-${Number(e.id)}"><div class="sys-pill">⚙️ ${esc(e.text.split("\n")[0])}</div></div>`);
-        continue;
-      }
-      if (S.showTechLogs) {
-        itemsHtml.push(`<div class="sys-pill-row"><div class="sys-pill">${esc(e.author)} · ${esc(e.text.split("\n")[0])}</div></div>`);
-      }
-      continue;
-    }
-
-    const rowCls = isDekaz ? "mine dekaz-mine" : isMine ? "mine" : "theirs";
-    const avStyle = isDekaz ? "background:linear-gradient(135deg,#0f766e,#0ea5e9)" : isMaster ? "background:linear-gradient(135deg,#4f46e5,#2563eb)" : `background:${esc(e.color || "#8b5cf6")}`;
-    const quoteHtml = e.quote ? `
-      <div class="quote-block" onclick="scrollToEvent(${e.quote.id})">
-        <div class="quote-author">↩ ${esc(e.quote.author)}</div>
-        <div class="quote-text">${esc(e.quote.text)}</div>
-      </div>` : "";
-
-    let headerHtml = "";
-    if (isMine) {
-      const who = isDekaz ? "Dekaz" : "MASTER";
-      const badge = isDekaz ? "Dot personal" : "Propietario";
-      headerHtml = `
-        <div class="bubble-header">
-          <span class="sender-name">${who}</span>
-          <span class="sender-badge">${badge}</span>
-        </div>`;
-    } else {
-      const stageTxt = e.specialist ? " · Especialista puntual" : e.stage ? ` · ${e.stage}` : "";
-      const roleTxt = S.catalog_profiles[e.profile] || e.profile || (e.evidence?.role) || "agente";
-      headerHtml = `
-        <div class="bubble-header">
-          <span class="sender-name" style="color:${esc(e.color || 'var(--accent)')}" data-id="${esc(e.member || '')}" onclick="${e.member ? 'openEditAgent(this.dataset.id)' : ''}">${esc(e.author)}</span>
-          <span class="sender-badge">${esc(roleTxt + stageTxt)}</span>
-          <span class="sender-model">${esc(providerShortBadge(e.provider || "", e.model || "", e.route_reason || ""))}</span>
-        </div>`;
-    }
-
-    const ev = e.evidence || null;
-    const evParts = (!isMine && ev) ? [
-      ev.kind && ev.kind !== "chat_reply" ? ev.kind : "",
-      ev.file || "",
-      ev.sha ? ev.sha.slice(0, 10) : (ev.revision ? ev.revision.slice(0, 10) : ""),
-      ev.run_id ? ev.run_id.slice(0, 16) : "",
-      ev.duration ? `duración: ${ev.duration}` : "",
-      ev.decision || "",
-    ].filter(Boolean) : [];
-    const evBar = evParts.length ? `<div style="margin-top:6px;font-size:11px;color:var(--muted);background:var(--input-bg);padding:4px 8px;border-radius:8px">${esc(evParts.join(" · "))}</div>` : "";
-
-    let checkHtml = "";
-    if (isMaster) {
-      if (e.receipt === "failed") checkHtml = `<span class="checks failed">Error !</span>`;
-      else if (e.receipt === "local") checkHtml = `<span>Revisado localmente</span> <span class="checks read">✓</span>`;
-      else if (e.receipt === "read" && e.read_by?.length) checkHtml = `<span>Respondido</span> <span class="checks read">✓✓</span>`;
-      else if (e.receipt === "typing") checkHtml = `<span>Trabajando…</span> <span class="checks read">✓✓</span>`;
-      else checkHtml = `<span>Enviado</span> <span class="checks">✓</span>`;
-    } else if (isDekaz) {
-      checkHtml = `<span>Canal Dekaz</span> <span class="checks read">✓</span>`;
-    }
-
-    const avatarNode = isMine
-      ? `<div class="msg-avatar" style="${avStyle}" title="${isDekaz ? 'Dekaz (Dot personal)' : 'MASTER'}">${isDekaz ? '✦' : '👑'}</div>`
-      : `<div class="msg-avatar" style="${avStyle}" data-id="${esc(e.member || '')}" onclick="${e.member ? 'openEditAgent(this.dataset.id)' : ''}" title="Configurar a ${esc(e.author)}">${esc(e.avatar || "✨")}</div>`;
-
-    itemsHtml.push(`
-      <div class="msg-row ${rowCls}" id="ev-${e.id}">
-        ${avatarNode}
-        <div class="msg-col">
-          <div class="bubble">
-            ${headerHtml}
-            ${quoteHtml}
-            <div class="bubble-text">${renderMarkdown(e.text)}</div>
-            ${evBar}
-          </div>
-          <div class="bubble-foot">
-            <span>${fmtTime(e.at)}</span>
-            ${checkHtml}
-            <button class="reply-btn-inline" data-author="${esc(isMaster ? 'MASTER' : isDekaz ? 'Dekaz' : e.author)}" data-preview="${esc(e.text.split("\n")[0].slice(0, 60))}" onclick="setReply(${e.id}, this.dataset.author, this.dataset.preview)">↩ Responder</button>
-          </div>
-        </div>
-      </div>`);
+    const html = renderEventHtml(e);
+    if (html) itemsHtml.push(html);
   }
 
   const card = workPanel(r, true);
-  if (card) itemsHtml.push(card);
-
-  // Live Streaming / Typing Agent Bubble!
+  itemsHtml.push(`<div id="inlineWorkSlot">${card || ""}</div>`);
   itemsHtml.push(`<div id="liveStreamSlot"></div>`);
   feed.innerHTML = itemsHtml.join("");
   renderLiveBubble(r.live);
@@ -1706,6 +1569,217 @@ function renderRoom(scrollBottom = false) {
   }
 
   renderDrawer(r);
+}
+
+function receiptBadgeHtml(receipt, readBy) {
+  if (receipt === "failed") return `<span class="checks failed">Error !</span>`;
+  if (receipt === "local") return `<span>Revisado localmente</span> <span class="checks read">✓</span>`;
+  if (receipt === "read" && readBy?.length) return `<span>Respondido</span> <span class="checks read">✓✓</span>`;
+  if (receipt === "read") return `<span>Respondido</span> <span class="checks read">✓✓</span>`;
+  if (receipt === "typing") return `<span>Trabajando…</span> <span class="checks read">✓✓</span>`;
+  return `<span>Enviado</span> <span class="checks">✓</span>`;
+}
+
+function renderEventHtml(e) {
+  const evAttr = e.id != null ? ` id="ev-${Number(e.id)}"` : "";
+  const isTechnical = Boolean(e.technical || e.author === "Sistema");
+  const isMaster = Boolean(e.human && !e.personal_dot);
+  const isDekaz = Boolean(e.personal_dot && !isTechnical);
+  const isMine = isMaster || isDekaz;
+  const isAgent = Boolean(e.member || e.specialist || (e.evidence && !isTechnical && !isMine && !e.diff_card));
+
+  if (!isMine && !isAgent) {
+    if (e.diff_card) {
+      const lines = e.text.split("\n");
+      const headLine = lines[0] || "";
+      const checkLine = lines[1] || "";
+      const diffBody = lines.slice(2).join("\n");
+      return `
+        <div class="rich-card work-status"${evAttr}>
+          <strong>Cambio guardado en la rama de trabajo</strong>
+          <div class="work-note">${esc(checkLine)}</div>
+          <details><summary>Ver cambios</summary><code>${esc(headLine)}</code>
+            <div class="diff-box">${renderDiffHtml(diffBody)}</div>
+          </details>
+        </div>`;
+    }
+    if (e.inspection) {
+      if (e.options?.length) return inspectionCard(e);
+      return `
+        <div class="rich-card"${evAttr}>
+          <div class="rich-card-head">
+            <div class="rich-card-title">🔎 ${esc(e.author)}</div>
+            ${e.path ? `<button class="icon-pill" data-path="${esc(e.path)}" onclick="openRepoFile(this.dataset.path)">Ver ${esc(e.path)}</button>` : ""}
+          </div>
+          <div style="font-size:13px;color:var(--ink);white-space:pre-wrap">${esc(e.text)}</div>
+        </div>`;
+    }
+    if (e.notice) {
+      const needsReset = e.text.includes("Nuevo debate");
+      const btnReset = needsReset ? ` <button class="icon-pill" style="margin-left:6px" onclick="resetDebateNow()">🔄 Nuevo debate</button>` : "";
+      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill notice">⚠️ ${esc(e.text)}${btnReset}</div></div>`;
+    }
+    if (["Pruebas", "Validación estática"].includes(e.author) && e.revision && Number.isInteger(e.exit_code)) {
+      return `<div class="sys-pill-row"${evAttr}>
+        <div class="sys-pill ${e.exit_code ? "notice" : ""}">${esc(e.author)} · ${esc(e.text)}
+          <code>${esc(e.revision.slice(0, 10))}</code>
+        </div></div>`;
+    }
+    if (isTechnical) {
+      const ev = e.evidence || null;
+      const tag = ev && (ev.sha || ev.revision || ev.verified_sha) ? ` <code>${esc((ev.verified_sha || ev.sha || ev.revision).slice(0, 10))}</code>` : "";
+      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill">${esc(e.text.split("\n")[0])}${tag}</div></div>`;
+    }
+    if (e.author === "Dekaz" || e.coordination || e.consultation) {
+      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill">⚙️ ${esc(e.text.split("\n")[0])}</div></div>`;
+    }
+    if (S.showTechLogs) {
+      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill">${esc(e.author)} · ${esc(e.text.split("\n")[0])}</div></div>`;
+    }
+    return "";
+  }
+
+  const rowCls = isDekaz ? "mine dekaz-mine" : isMine ? "mine" : "theirs";
+  const avStyle = isDekaz ? "background:linear-gradient(135deg,#0f766e,#0ea5e9)" : isMaster ? "background:linear-gradient(135deg,#4f46e5,#2563eb)" : `background:${esc(e.color || "#8b5cf6")}`;
+  const quoteHtml = e.quote ? `
+    <div class="quote-block" onclick="scrollToEvent(${e.quote.id})">
+      <div class="quote-author">↩ ${esc(e.quote.author)}</div>
+      <div class="quote-text">${esc(e.quote.text)}</div>
+    </div>` : "";
+
+  let headerHtml = "";
+  if (isMine) {
+    const who = isDekaz ? "Dekaz" : "MASTER";
+    const badge = isDekaz ? "Dot personal" : "Propietario";
+    headerHtml = `
+      <div class="bubble-header">
+        <span class="sender-name">${who}</span>
+        <span class="sender-badge">${badge}</span>
+      </div>`;
+  } else {
+    const stageTxt = e.specialist ? " · Especialista puntual" : e.stage ? ` · ${e.stage}` : "";
+    const roleTxt = S.catalog_profiles[e.profile] || e.profile || (e.evidence?.role) || "agente";
+    headerHtml = `
+      <div class="bubble-header">
+        <span class="sender-name" style="color:${esc(e.color || 'var(--accent)')}" data-id="${esc(e.member || '')}" onclick="${e.member ? 'openEditAgent(this.dataset.id)' : ''}">${esc(e.author)}</span>
+        <span class="sender-badge">${esc(roleTxt + stageTxt)}</span>
+        <span class="sender-model">${esc(providerShortBadge(e.provider || "", e.model || "", e.route_reason || ""))}</span>
+      </div>`;
+  }
+
+  const ev = e.evidence || null;
+  const evParts = (!isMine && ev) ? [
+    ev.kind && ev.kind !== "chat_reply" ? ev.kind : "",
+    ev.file || "",
+    ev.sha ? ev.sha.slice(0, 10) : (ev.revision ? ev.revision.slice(0, 10) : ""),
+    ev.run_id ? ev.run_id.slice(0, 16) : "",
+    ev.duration ? `duración: ${ev.duration}` : "",
+    ev.decision || "",
+  ].filter(Boolean) : [];
+  const evBar = evParts.length ? `<div style="margin-top:6px;font-size:11px;color:var(--muted);background:var(--input-bg);padding:4px 8px;border-radius:8px">${esc(evParts.join(" · "))}</div>` : "";
+
+  let checkHtml = "";
+  if (isMaster) {
+    checkHtml = `<span data-receipt-for="${Number(e.id)}">${receiptBadgeHtml(e.receipt, e.read_by)}</span>`;
+  } else if (isDekaz) {
+    checkHtml = `<span>Canal Dekaz</span> <span class="checks read">✓</span>`;
+  }
+
+  const avatarNode = isMine
+    ? `<div class="msg-avatar" style="${avStyle}" title="${isDekaz ? 'Dekaz (Dot personal)' : 'MASTER'}">${isDekaz ? '✦' : '👑'}</div>`
+    : `<div class="msg-avatar" style="${avStyle}" data-id="${esc(e.member || '')}" onclick="${e.member ? 'openEditAgent(this.dataset.id)' : ''}" title="Configurar a ${esc(e.author)}">${esc(e.avatar || "✨")}</div>`;
+
+  return `
+    <div class="msg-row ${rowCls}"${evAttr}>
+      ${avatarNode}
+      <div class="msg-col">
+        <div class="bubble">
+          ${headerHtml}
+          ${quoteHtml}
+          <div class="bubble-text">${renderMarkdown(e.text)}</div>
+          ${evBar}
+        </div>
+        <div class="bubble-foot">
+          <span>${fmtTime(e.at)}</span>
+          ${checkHtml}
+          <button class="reply-btn-inline" data-author="${esc(isMaster ? 'MASTER' : isDekaz ? 'Dekaz' : e.author)}" data-preview="${esc(e.text.split("\n")[0].slice(0, 60))}" onclick="setReply(${e.id}, this.dataset.author, this.dataset.preview)">↩ Responder</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+function updateRoomHeader(r) {
+  const dot = document.getElementById("headerDot");
+  const sub = document.getElementById("headerSubtitle");
+  const a = r.automation || {};
+  if (r.blocked) {
+    dot.className = "status-dot paused";
+    sub.textContent = a.detail || "Grupo en pausa";
+  } else if (r.live && r.live.active) {
+    dot.className = "status-dot typing";
+    const qTxt = r.live.queued && r.live.queued.length ? ` (después: @${r.live.queued.join(", @")})` : "";
+    sub.textContent = `${r.live.name} está ${r.live.stage}${qTxt}`;
+  } else {
+    dot.className = "status-dot";
+    sub.textContent = a.can_integrate ? "Pendiente de tu decisión" :
+      a.status === "permission" ? "Permiso pendiente" :
+      a.active ? (a.detail || "Coordinación automática") :
+      r.job_card?.state === "error" ? "Intervención incompleta" :
+      r.members.length ? `${r.members.length} en el equipo · Sin actividad` : "Configura el equipo del proyecto";
+  }
+}
+
+function applyRoomDelta(delta, scrollBottom = false) {
+  if (!S.room || S.room.id !== delta.room_id) return false;
+  const slot = document.getElementById("inlineWorkSlot");
+  if (!slot) return false;
+
+  // Merge updated metadata cleanly into active room
+  for (const k of ["automation", "engine", "paperclip", "team", "agent_setup", "blocked", "pending",
+                   "limits", "usage", "members", "default_recipient", "kit_status", "work", "draft",
+                   "job_card", "retry", "live"]) {
+    if (k in delta) S.room[k] = delta[k];
+  }
+  if (delta.budget) S.budget = delta.budget;
+  if (delta.room_summary) {
+    const idx = S.rooms.findIndex(x => x.id === delta.room_id);
+    if (idx >= 0) S.rooms[idx] = delta.room_summary;
+  }
+
+  // Append only brand-new events directly to DOM without touching existing nodes
+  const existingIds = new Set((S.room.events || []).map(x => x.id));
+  for (const e of (delta.events || [])) {
+    if (!existingIds.has(e.id)) {
+      S.room.events.push(e);
+      existingIds.add(e.id);
+      if (e.id == null || !document.getElementById(`ev-${e.id}`)) {
+        const html = renderEventHtml(e);
+        if (html) slot.insertAdjacentHTML("beforebegin", html);
+      }
+    }
+  }
+  if (S.room.events.length > 220) S.room.events = S.room.events.slice(-180);
+
+  // Update existing human message receipts in-place
+  for (const [idStr, rec] of Object.entries(delta.receipts || {})) {
+    const el = document.querySelector(`[data-receipt-for="${idStr}"]`);
+    if (el && el.dataset.lastReceipt !== rec) {
+      el.dataset.lastReceipt = rec;
+      el.innerHTML = receiptBadgeHtml(rec, rec === "read" ? ["agent"] : null);
+    }
+  }
+
+  slot.innerHTML = workPanel(S.room, true) || "";
+  renderLiveBubble(S.room.live);
+  updateRoomHeader(S.room);
+  renderSidebar();
+  renderDrawer(S.room);
+
+  if (scrollBottom) {
+    const fc = document.getElementById("feedContainer");
+    fc.scrollTop = fc.scrollHeight;
+  }
+  return true;
 }
 
 function renderLiveBubble(live) {
@@ -2139,6 +2213,13 @@ function connectSSE() {
     const pkt = JSON.parse(ev.data);
     const feed = document.getElementById("feedContainer");
     const readingLatest = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140;
+    if (S.room && S.room.id === pkt.room_id && S.room.events?.length) {
+      const lastId = S.room.events.reduce((mx, x) => Math.max(mx, Number(x.id || 0)), 0);
+      try {
+        const delta = await api(`/api/room/delta?room_id=${encodeURIComponent(S.room.id)}&after_id=${lastId}`);
+        if (applyRoomDelta(delta, readingLatest)) return;
+      } catch (_) {}
+    }
     await loadBootstrap(S.room ? S.room.id : pkt.room_id, readingLatest).catch(() => {});
   });
   es.onerror = () => {

@@ -1,14 +1,19 @@
 """Private Hermes Agent Gateway client with strict per-run isolation and local DotKit validation."""
+import hashlib
 from http.client import HTTPException
 import json
 import re
 import socket
+import time
 import urllib.error
 from urllib.parse import quote, urlparse
 import urllib.request
 
 from dotkit.validators import apply_isolated_patch, run_isolated_tests, valid_scope_path
 from .providers import NoRedirect, validate_service_url
+
+_MODELS_CACHE = {}
+_MODELS_CACHE_TTL = 60.0
 
 
 class HermesError(ValueError):
@@ -193,7 +198,12 @@ class HermesClient:
     def capabilities(self):
         return self._request_json("GET", "/v1/capabilities")
 
-    def models(self):
+    def models(self, *, force=False):
+        cache_key = (self.base_url, hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:12])
+        now = time.monotonic()
+        cached = _MODELS_CACHE.get(cache_key)
+        if not force and cached and (now - cached[0]) < _MODELS_CACHE_TTL:
+            return list(cached[1])
         data = self._request_json("GET", "/v1/models")
         raw = data.get("data") if isinstance(data.get("data"), list) else data.get("models", [])
         names = []
@@ -202,13 +212,14 @@ class HermesClient:
                 names.append(item)
             elif isinstance(item, dict) and isinstance(item.get("id"), str):
                 names.append(item["id"])
-        return names
+        _MODELS_CACHE[cache_key] = (now, names)
+        return list(names)
 
     def verify(self, *, required_model=None, required_tools=None):
         """Verify health, authentication, capabilities, tools and target model before sending code."""
         health_data = self.health()
         caps = self.capabilities()
-        model_list = self.models()
+        model_list = self.models(force=True)
         avail_tools = set(caps.get("tools") or [])
         if required_tools:
             missing = [t for t in required_tools if t not in avail_tools]

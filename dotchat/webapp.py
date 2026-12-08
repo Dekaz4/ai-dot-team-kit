@@ -123,9 +123,13 @@ class ChatBackend:
         self.server = None
         self._last_live_sig = {}
         self._status_cache = {}
+        self._state_cache = {}
         self._files_cache = {}
         self._pc_workers = set()
         self._pc_worker_lock = threading.Lock()
+        self._room_queues = {}
+        self._room_workers = set()
+        self._room_queue_lock = threading.Lock()
         self._services_next_check = time.monotonic() + 30
         self._maybe_autostart_services()
         for room in db.rooms.values():
@@ -219,22 +223,60 @@ class ChatBackend:
             return {"active": False}
         return self.sv.live_state(room)
 
+    def _enqueue_room_job(self, room_id, fn):
+        """Run chat/orchestration tasks sequentially per room outside backend.lock so rooms never block each other."""
+        with self._room_queue_lock:
+            q = self._room_queues.setdefault(room_id, [])
+            q.append(fn)
+            if room_id in self._room_workers:
+                return
+            self._room_workers.add(room_id)
+
+        def _runner():
+            try:
+                while True:
+                    with self._room_queue_lock:
+                        items = self._room_queues.get(room_id) or []
+                        if not items:
+                            self._room_workers.discard(room_id)
+                            return
+                        job = items.pop(0)
+                    job()
+            finally:
+                with self._room_queue_lock:
+                    if not (self._room_queues.get(room_id) or []):
+                        self._room_workers.discard(room_id)
+
+        threading.Thread(target=_runner, daemon=True).start()
+
     def _drive_paperclip_chat_async(self, room, *, text, author, origin_channel, message_id, request_id,
-                                    team_discussion=False, allow_auto_execute=None, max_hops=1):
+                                    team_discussion=False, allow_auto_execute=None, max_hops=None, try_orchestrate=False):
         def _worker():
             try:
-                paperclip_engine.handle_chat_message(
-                    room,
-                    text=text,
-                    author=author,
-                    origin_channel=origin_channel,
-                    message_id=message_id,
-                    request_id=request_id,
-                    team_discussion=team_discussion,
-                    allow_auto_execute=allow_auto_execute,
-                    max_hops=max_hops,
-                    on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
-                )
+                orch = None
+                if try_orchestrate:
+                    orch = paperclip_engine.orchestrate_from_chat(
+                        room,
+                        text=text,
+                        author=author,
+                        origin_channel=origin_channel,
+                        message_id=message_id,
+                        request_id=request_id,
+                        on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
+                    )
+                if orch is None:
+                    paperclip_engine.handle_chat_message(
+                        room,
+                        text=text,
+                        author=author,
+                        origin_channel=origin_channel,
+                        message_id=message_id,
+                        request_id=request_id,
+                        team_discussion=team_discussion,
+                        allow_auto_execute=allow_auto_execute,
+                        max_hops=max_hops,
+                        on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
+                    )
             except Exception as exc:
                 try:
                     with self.lock:
@@ -244,7 +286,7 @@ class ChatBackend:
             finally:
                 self.broadcast("room_update", {"room_id": room.id})
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._enqueue_room_job(room.id, _worker)
 
     def _drive_paperclip_async(self, room, *, mode="step"):
         with self._pc_worker_lock:
@@ -257,6 +299,9 @@ class ChatBackend:
                 if mode == "poll":
                     time.sleep(1.5)
                     paperclip_engine.reconcile(room)
+                elif mode == "poll_chat":
+                    time.sleep(5.0)
+                    paperclip_engine.reconcile_chat_run(room)
                 elif mode == "close":
                     paperclip_engine.orchestrator_auto_close(room)
                 elif mode == "sync":
@@ -422,16 +467,23 @@ class ChatBackend:
             "live": live,
         }
 
-    def serialize_room(self, room):
-        d = room.d
-        evs = room.events(180)
-        event_by_id = {e["id"]: e for e in evs}
+    def _cached_room_state(self, room):
+        stamp = room.d.get("stamp")
+        now = time.time()
+        cached = self._state_cache.get(room.id)
+        if cached and cached[0] == stamp and (now - cached[1]) < 2.5:
+            return cached[2], cached[3]
+        kit_status, state_full = room.state()
+        self._state_cache[room.id] = (stamp, now, kit_status, state_full)
+        return kit_status, state_full
 
-        # Compute WhatsApp/Telegram read checkmarks for human messages
+    def _enrich_events(self, evs, live, *, all_evs=None):
+        ref_pool = all_evs if all_evs is not None else evs
+        event_by_id = {e["id"]: e for e in ref_pool}
         agent_replies = {}
         failed_msgs = set()
         completed_locally = set()
-        for e in evs:
+        for e in ref_pool:
             if e.get("member") and e.get("reply"):
                 agent_replies.setdefault(e["reply"], []).append(e["author"])
             if e.get("failed_for"):
@@ -439,8 +491,7 @@ class ChatBackend:
             if e.get("completed_for"):
                 completed_locally.add(e["completed_for"])
 
-        live = self._live_state(room)
-        enriched_events = []
+        enriched = []
         for e in evs:
             item = dict(e)
             ref_id = e.get("responds_to") or e.get("reply")
@@ -468,14 +519,16 @@ class ChatBackend:
                 elif live.get("active") and live.get("reply") == e["id"]:
                     item["receipt"] = "typing"
                 else:
-                    # If any later agent message exists in the room, mark read
-                    later_agent = any(x["id"] > e["id"] and x.get("member") for x in evs)
+                    later_agent = any(x["id"] > e["id"] and x.get("member") for x in ref_pool)
                     item["receipt"] = "read" if later_agent else "sent"
-            enriched_events.append(item)
+            enriched.append(item)
+        return enriched
 
+    def _room_runtime_meta(self, room, *, include_files=True):
+        d = room.d
         kit_status, conf, state_full = None, None, None
         try:
-            kit_status, state_full = room.state()
+            kit_status, state_full = self._cached_room_state(room)
             conf = state_full.get("config")
         except Exception as exc:
             kit_status = {"error": str(exc), "task": None, "paused": False, "available": ["backend", "frontend", "review"]}
@@ -543,16 +596,18 @@ class ChatBackend:
                     "agent_name": self.db.members[pr[1]]["name"] if pr[1] in self.db.members else "",
                 }
 
-        try:
-            head_ref = "refs/heads/" + kit_status["target"] if kit_status.get("target") else "HEAD"
-            fc = self._files_cache.get(room.id)
-            if fc and fc[0] == kit_status.get("state_commit") and time.time() - fc[1] < 6.0:
-                tracked_files = fc[2]
-            else:
-                tracked_files = list_tracked_files(room.root, head_ref, limit=220)
-                self._files_cache[room.id] = (kit_status.get("state_commit"), time.time(), tracked_files)
-        except Exception:
-            tracked_files = []
+        tracked_files = None
+        if include_files:
+            try:
+                head_ref = "refs/heads/" + kit_status["target"] if kit_status.get("target") else "HEAD"
+                fc = self._files_cache.get(room.id)
+                if fc and fc[0] == kit_status.get("state_commit") and time.time() - fc[1] < 12.0:
+                    tracked_files = fc[2]
+                else:
+                    tracked_files = list_tracked_files(room.root, head_ref, limit=220)
+                    self._files_cache[room.id] = (kit_status.get("state_commit"), time.time(), tracked_files)
+            except Exception:
+                tracked_files = []
 
         info, team = automation.presentation(room, kit_status, state_full)
         return {
@@ -581,7 +636,6 @@ class ChatBackend:
             "default_recipient": {"id": default_mid, "name": default_agent["name"], "provider": default_agent["provider"]}
             if default_agent
             else None,
-            "events": enriched_events,
             "kit_status": kit_status,
             "task_needs": conf["brief"]["task_needs"] if conf else ["backend"],
             "project_needs": conf["brief"]["needs"] if conf else ["backend"],
@@ -589,9 +643,34 @@ class ChatBackend:
             "draft": valid_draft,
             "job_card": job_card,
             "retry": retry_info,
-            "live": live,
             "files": tracked_files,
         }
+
+    def serialize_room(self, room):
+        evs = room.events(180)
+        live = self._live_state(room)
+        enriched_events = self._enrich_events(evs, live)
+        payload = self._room_runtime_meta(room, include_files=True)
+        payload["events"] = enriched_events
+        payload["live"] = live
+        return payload
+
+    def serialize_room_delta(self, room, after_id=0):
+        evs = room.events(180)
+        live = self._live_state(room)
+        enriched = self._enrich_events(evs, live)
+        new_events = [item for item in enriched if int(item.get("id") or 0) > int(after_id or 0)]
+        receipts = {item["id"]: item.get("receipt") for item in enriched if item.get("human") and item.get("receipt")}
+        meta = self._room_runtime_meta(room, include_files=False)
+        meta.pop("files", None)
+        meta["room_id"] = room.id
+        meta["after_id"] = int(after_id or 0)
+        meta["events"] = new_events
+        meta["receipts"] = receipts
+        meta["live"] = live
+        meta["room_summary"] = self.room_summary(room)
+        meta["budget"] = self.db.get_budget_summary()
+        return meta
 
     def bootstrap(self, room_id=None):
         with self.lock:
@@ -636,7 +715,11 @@ class ChatBackend:
                     if channel and channel.poll(self.sv):
                         finished = True
                     if room.engine() == "paperclip":
-                        pc_task = (room.d.get("paperclip") or {}).get("active_task")
+                        pc_block = room.d.get("paperclip") or {}
+                        pc_chat = pc_block.get("chat_run")
+                        if isinstance(pc_chat, dict) and pc_chat.get("state") == "pending_recovery":
+                            self._drive_paperclip_async(room, mode="poll_chat")
+                        pc_task = pc_block.get("active_task")
                         if pc_task and pc_task.get("state") == "running" and pc_task.get("active_run"):
                             self._drive_paperclip_async(room, mode="poll")
                         elif pc_task and pc_task.get("state") == "approved" and pc_task.get("phase") == "close":
@@ -808,6 +891,12 @@ def make_handler(backend, html_renderer):
                 if parsed.path == "/api/bootstrap":
                     rid = qs.get("room_id", [None])[0]
                     return self._json(backend.bootstrap(rid))
+                if parsed.path == "/api/room/delta":
+                    rid = qs.get("room_id", [""])[0]
+                    after_id = int(qs.get("after_id", ["0"])[0] or 0)
+                    with backend.lock:
+                        room = backend.db.rooms[rid]
+                        return self._json(backend.serialize_room_delta(room, after_id=after_id))
                 if parsed.path == "/api/connections":
                     with backend.lock:
                         return self._json(
@@ -1043,24 +1132,15 @@ def make_handler(backend, html_renderer):
                         if room.engine() == "paperclip":
                             req_id = body.get("request_id")
                             msg_id = room.human(text, body.get("reply"), request_id=req_id)
-                            orch = paperclip_engine.orchestrate_from_chat(
+                            backend._drive_paperclip_chat_async(
                                 room,
                                 text=text,
                                 author="MASTER",
                                 origin_channel="master",
                                 message_id=msg_id,
                                 request_id=req_id,
-                                on_progress=lambda: backend.broadcast("room_update", {"room_id": room.id}),
+                                try_orchestrate=True,
                             )
-                            if orch is None:
-                                backend._drive_paperclip_chat_async(
-                                    room,
-                                    text=text,
-                                    author="MASTER",
-                                    origin_channel="master",
-                                    message_id=msg_id,
-                                    request_id=req_id,
-                                )
                         else:
                             backend.sv.send(room, text, body.get("reply"))
                     elif p == "/api/consult":
@@ -1243,6 +1323,10 @@ def make_handler(backend, html_renderer):
                         res = paperclip_engine.rebuild_cache(room)
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/cleanup-orphans":
+                        res = paperclip_engine.cleanup_orphan_agents(backend.db)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"cleanup": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/pairing":
                         res = paperclip_engine.configure_external_pairing(
                             room,

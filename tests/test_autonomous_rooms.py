@@ -385,6 +385,286 @@ class AutonomousRoomsTests(unittest.TestCase):
         self.assertTrue(closed["acted"])
         self.assertTrue(closed["integration"]["integrated"])
 
+    # 7. Dynamic file reading between turns, need_files read-only loop, refine->agree multi-turn, auto room_memory
+    def test_7_dynamic_file_reading_need_files_refine_loop_and_auto_memory(self):
+        from dotchat.gitops import git as run_git
+
+        # Commit an extra module outside the initial top-3 snippets (e.g. docs/extra.py and extras.py)
+        for idx in range(5):
+            (self.repo / f"mod_{idx}.py").write_bytes(f"VAL_{idx} = {idx}\n".encode("utf-8"))
+        (self.repo / "target_extra.py").write_bytes(b"def compute(x):\n    return x + 1\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "-c", "user.name=Demo", "-c", "user.email=demo@localhost", "commit", "-qm", "Extra modules")
+        head2 = run_git(self.repo, "rev-parse", "HEAD")
+
+        # Verify that initial _chat_evidence might not include target_extra.py unless requested or need_files is used;
+        # Dialogue flow:
+        # Call 1 (Implementer): uses need_files to read target_extra.py:1-2 -> engine loads snippet & recalls her!
+        # Call 2 (Implementer): proposes concrete improvement in target_extra.py:1-2.
+        # Call 3 (Reviewer): says stance="refine" asking whether x could be None (does not close inconclusively!).
+        # Call 4 (Implementer): clarifies handling None cleanly in target_extra.py.
+        # Call 5 (Reviewer): stance="agree" on target_extra.py -> consensus triggers auto_launch!
+        seq = {"n": 0, "seen_extra_in_reviewer": False}
+
+        def multi_turn(body):
+            seq["n"] += 1
+            raw_msgs = " ".join(m.get("content", "") for m in body.get("messages", []))
+            if seq["n"] == 1:
+                return {
+                    "state": "completed",
+                    "finish_reason": "stop",
+                    "text": json.dumps({
+                        "need_files": [{"path": "target_extra.py", "start": 1, "end": 5}],
+                        "stance": "need_file",
+                        "text": "Consultando target_extra.py antes de proponer.",
+                    }),
+                    "usage": {"total_tokens": 15},
+                }
+            if seq["n"] == 2:
+                self.assertIn("def compute(x):", raw_msgs)
+                return {
+                    "state": "completed",
+                    "finish_reason": "stop",
+                    "text": json.dumps({
+                        "text": "En target_extra.py:1-2 añadiría validación de tipo antes de sumar 1.",
+                        "proposal": {"path": "target_extra.py", "goal": "Validar x en compute", "criteria": ["Controlar None"]},
+                    }),
+                    "usage": {"total_tokens": 25},
+                }
+            if seq["n"] == 3:
+                seq["seen_extra_in_reviewer"] = "def compute(x):" in raw_msgs
+                return {
+                    "state": "completed",
+                    "finish_reason": "stop",
+                    "text": json.dumps({
+                        "stance": "refine",
+                        "text": "Sobre target_extra.py, ¿devolvemos ValueError si x es None o 0 por defecto?",
+                    }),
+                    "usage": {"total_tokens": 20},
+                }
+            if seq["n"] == 4:
+                return {
+                    "state": "completed",
+                    "finish_reason": "stop",
+                    "text": json.dumps({
+                        "text": "Mejor lanzar ValueError si x is None en target_extra.py:2.",
+                        "proposal": {"path": "target_extra.py", "goal": "Validar None con ValueError", "criteria": ["Lanzar ValueError si x es None"]},
+                    }),
+                    "usage": {"total_tokens": 20},
+                }
+            return {
+                "state": "completed",
+                "finish_reason": "stop",
+                "text": json.dumps({
+                    "stance": "agree",
+                    "text": "De acuerdo en target_extra.py con ValueError si x es None.",
+                }),
+                "usage": {"total_tokens": 20},
+            }
+
+        self.hermes_srv.next_response = multi_turn
+        m_id = self.room.human("Busca mejoras en este proyecto")
+        res = paperclip_engine.handle_chat_message(
+            self.room, text="Busca mejoras en este proyecto", author="MASTER", message_id=m_id, team_discussion=True
+        )
+        self.assertTrue(seq["seen_extra_in_reviewer"])
+        self.assertEqual(len(res["replies"]), 4)
+        active = self.room.d["paperclip"]["active_task"]
+        self.assertIsNotNone(active)
+        self.assertEqual(active["path"], "target_extra.py")
+
+        # Complete execute -> approve -> integrate and verify MASTER IA records integration in room_memory!
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "finish_reason": "stop",
+            "text": json.dumps({
+                "text": "Validación añadida.",
+                "path": "target_extra.py",
+                "base_sha": head2,
+                "edits": [{"search": "def compute(x):\n    return x + 1", "replace": "def compute(x):\n    if x is None:\n        raise ValueError('x requerido')\n    return x + 1"}],
+            }),
+            "usage": {"total_tokens": 30},
+        }
+        d1 = paperclip_engine.run_next_turn(self.room)
+        sha = d1["delivery"]["sha"]
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "finish_reason": "stop",
+            "text": json.dumps({"decision": "approve", "sha": sha, "text": "Correcto."}),
+            "usage": {"total_tokens": 15},
+        }
+        paperclip_engine.run_next_turn(self.room)
+        paperclip_engine.orchestrator_auto_close(self.room)
+        room_mem = memory.get_room_memory(self.db, self.room.id, limit=10)
+        self.assertTrue(any(n.get("kind") == "integration" and "target_extra.py" in n.get("text", "") for n in room_mem))
+
+    # 8. Slow chat_run recovery, automatic patch retry on format mismatch, and code+test 2-file scope
+    def test_8_slow_chat_recovery_patch_auto_retry_and_code_plus_test(self):
+        from unittest.mock import patch
+        import time
+
+        # A. Simulate slow Hermes run (>wait window) -> transitions to pending_recovery, then reconcile_chat_run recovers cleanly
+        self.hermes_srv.next_response = {
+            "state": "running",
+            "status": "started",
+        }
+        m_slow = self.room.human("Explica brevemente el flujo", request_id="slow-1")
+        with patch.object(paperclip_engine, "_CHAT_RUN_WAIT_SECONDS", 0.2), patch.object(paperclip_engine, "_CHAT_RUN_POLL_INTERVAL", 0.05):
+            wait_res = paperclip_engine.handle_chat_message(
+                self.room, text="Explica brevemente el flujo", author="MASTER", message_id=m_slow, request_id="slow-1"
+            )
+        self.assertTrue(wait_res.get("pending_recovery"))
+        cr = self.room.d["paperclip"]["chat_run"]
+        self.assertEqual(cr["state"], "pending_recovery")
+        self.assertEqual(cr["remote_run_id"], cr["run_id"])
+
+        # Simulate Hermes completing later -> reconcile_chat_run posts reply and clears chat_run
+        self.hermes_srv.runs[cr["remote_run_id"]] = {
+            "run_id": cr["remote_run_id"],
+            "state": "completed",
+            "text": "Flujo explicado tras espera larga.",
+            "usage": {"total_tokens": 18, "cost_usd": 0.001},
+        }
+        rec = paperclip_engine.reconcile_chat_run(self.room)
+        self.assertEqual(rec["status"], "recovered")
+        self.assertIsNone(self.room.d["paperclip"]["chat_run"])
+        self.assertEqual(len([e for e in self.room.events(30) if "Flujo explicado tras espera larga" in e["text"]]), 1)
+        # Re-calling reconcile is safe no-op
+        self.assertEqual(paperclip_engine.reconcile_chat_run(self.room)["status"], "idle")
+
+        # B. Code + test 2-file request: retry_pending on first patch mismatch, then succeeds cleanly on compact retry
+        sub = paperclip_engine.submit_request(
+            self.room,
+            title="Saludo y prueba unitaria",
+            criteria=["Actualiza greet y su test"],
+            path="app.py",
+            extra_paths=["test_app.py"],
+            request_id="code-test-1",
+        )
+        task = sub["task"]
+        self.assertEqual(task["allowed_paths"], ["app.py", "test_app.py"])
+
+        # First attempt returns non-matching search -> triggers retry_pending + compact_retry instead of blocking immediately
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "finish_reason": "stop",
+            "text": json.dumps({
+                "text": "Intento 1",
+                "path": "app.py",
+                "base_sha": self.base_sha,
+                "edits": [{"search": "ESTE_TEXTO_NO_EXISTE", "replace": "otra_cosa"}],
+            }),
+            "usage": {"total_tokens": 15},
+        }
+        r1 = paperclip_engine.run_next_turn(self.room)
+        self.assertFalse(r1["accepted"])
+        self.assertEqual(r1["reason"], "patch_retry_pending")
+        self.assertEqual(self.room.d["paperclip"]["active_task"]["state"], "retry_pending")
+        self.assertTrue(self.room.d["paperclip"]["active_task"]["compact_retry"])
+
+        # Second attempt succeeds cleanly!
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "finish_reason": "stop",
+            "text": json.dumps({
+                "text": "Intento 2 exacto",
+                "path": "app.py",
+                "base_sha": self.base_sha,
+                "edits": [{"search": "return 'hola ' + name", "replace": "return 'hola ' + name + '!'"}],
+            }),
+            "usage": {"total_tokens": 20},
+        }
+        r2 = paperclip_engine.run_next_turn(self.room, test_command=[sys.executable, "-m", "unittest", "test_app.py"])
+        self.assertTrue(r2["accepted"])
+
+        # C. assess_large_change allows 1 code + 1 test file as bounded (non-large)
+        self.assertEqual(
+            paperclip_engine.assess_large_change(self.room, self.room.d["paperclip"]["active_task"])[0],
+            False,
+        )
+
+    # 9. Performance & hygiene: SQLite WAL, Hermes models() TTL cache, non-blocking /api/send, /api/room/delta, cleanup_orphan_agents
+    def test_9_wal_hermes_models_cache_nonblocking_send_and_room_delta(self):
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+        import urllib.request
+        from dotchat.hermes import HermesClient, _MODELS_CACHE
+
+        # A. SQLite WAL enabled
+        jmode = self.db.db.execute("PRAGMA journal_mode").fetchone()[0].lower()
+        self.assertIn(jmode, ("wal", "memory"))
+
+        # B. HermesClient.models() caches within 60s and force=True refreshes
+        _MODELS_CACHE.clear()
+        hc = HermesClient(self.hermes_srv.url, self.hermes_srv.api_key)
+        with patch.object(hc, "_request_json", wraps=hc._request_json) as spy:
+            m1 = hc.models()
+            m2 = hc.models()
+            self.assertEqual(m1, m2)
+            self.assertEqual(spy.call_count, 1)
+            hc.models(force=True)
+            self.assertEqual(spy.call_count, 2)
+
+        # C. HTTP server: non-blocking POST /api/send + incremental GET /api/room/delta
+        backend = webapp.ChatBackend(self.db, initial_repo=self.repo, auto_shutdown=False)
+        srv = webapp._DesktopHTTPServer(("127.0.0.1", 0), webapp.make_handler(backend, web_assets.render_html))
+        import threading
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            def call_api(method, path, payload=None):
+                data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                req = urllib.request.Request(
+                    base_url + path, data=data,
+                    headers={"Content-Type": "application/json", "X-DotChat-Token": backend.token},
+                    method=method,
+                )
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            self.hermes_srv.next_response = {"state": "completed", "finish_reason": "stop", "text": "Respuesta rápida."}
+            boot = call_api("GET", "/api/bootstrap")
+            last_id = max(e["id"] for e in boot["active_room"]["events"])
+
+            send_res = call_api("POST", "/api/send", {"room_id": self.room.id, "text": "Hola equipo", "request_id": "http-fast-1"})
+            human_ev = next(e for e in send_res["room"]["events"] if e["id"] > last_id and e.get("human"))
+            self.assertEqual(human_ev["text"], "Hola equipo")
+
+            # Wait briefly for per-room worker to post reply, then test /api/room/delta
+            import time
+            deadline = time.monotonic() + 5.0
+            delta = {}
+            while time.monotonic() < deadline:
+                delta = call_api("GET", f"/api/room/delta?room_id={self.room.id}&after_id={last_id}")
+                if any(e.get("member") for e in delta.get("events", [])):
+                    break
+                time.sleep(0.08)
+            self.assertTrue(any(e["text"] == "Respuesta rápida." for e in delta["events"]))
+            self.assertTrue(all(e["id"] > last_id for e in delta["events"]))
+            self.assertIn("receipts", delta)
+            self.assertNotIn("files", delta)
+        finally:
+            backend.shutdown()
+            srv.shutdown()
+            srv.server_close()
+
+        # D. cleanup_orphan_agents skips active room agents and pauses removed ones
+        cid = "00000000-0000-4000-8000-000000000001"
+        from dotchat.paperclip import PaperclipClient
+        pc_client = PaperclipClient(self.pc_srv.url)
+        with patch.object(pc_client, "_request_json") as req_mock:
+            active_id = next(iter(self.room.d["paperclip"]["agent_map"].values()))["agent_id"]
+            req_mock.side_effect = [
+                {"items": [
+                    {"id": active_id, "name": "Activo", "status": "idle", "adapterType": "hermes_gateway", "metadata": {"source": "dotchat"}},
+                    {"id": "orphan-1", "name": "Fantasma", "status": "idle", "adapterType": "hermes_gateway", "metadata": {"source": "dotchat"}},
+                ]},
+                {"id": "orphan-1", "status": "paused"},
+            ]
+            clean_res = paperclip_engine.cleanup_orphan_agents(self.db, company_id=cid, paperclip_client=pc_client)
+        self.assertEqual([p["id"] for p in clean_res["paused"]], ["orphan-1"])
+
 
 if __name__ == "__main__":
     unittest.main()

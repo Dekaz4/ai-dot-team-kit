@@ -1,26 +1,39 @@
 """Persistent, strictly isolated room memory and per-agent private memory."""
 import json
+import threading
 import time
+import weakref
 
 from .store import check, safe
 
 MAX_MEMORY_ITEMS = 80
 MAX_ITEM_CHARS = 800
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS = weakref.WeakSet()
 
 
 def ensure_tables(db):
-    db.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS memories(
-            room TEXT NOT NULL,
-            agent TEXT NOT NULL,
-            scope TEXT NOT NULL,
-            data TEXT NOT NULL,
-            updated INTEGER NOT NULL,
-            PRIMARY KEY(room, agent, scope)
-        );
-        """
-    )
+    if db in _INITIALIZED_DBS:
+        return
+    with _INIT_LOCK:
+        if db in _INITIALIZED_DBS:
+            return
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS memories(
+                room TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                data TEXT NOT NULL,
+                updated INTEGER NOT NULL,
+                PRIMARY KEY(room, agent, scope)
+            );
+            """
+        )
+        try:
+            _INITIALIZED_DBS.add(db)
+        except TypeError:
+            pass
 
 
 def _load_list(db, room_id, agent_key, scope):

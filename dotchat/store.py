@@ -172,6 +172,12 @@ class StoreDB:
             self.lock.close()
             raise ValueError("Ya hay una sesión abierta en este directorio") from None
         self.db = sqlite3.connect(self.home / "chat.sqlite", check_same_thread=False)
+        self.db.execute("PRAGMA busy_timeout=5000")
+        try:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.OperationalError:
+            pass
         schema_ver = self.db.execute("pragma user_version").fetchone()[0]
         check(schema_ver in (0, 1, 2), "Versión de datos incompatible")
         self.db.executescript(
@@ -237,8 +243,16 @@ class StoreDB:
                 room.event("Sistema", "Llamada interrumpida. Comprueba su terminación antes de recuperar.")
             pc = room.d.get("paperclip")
             if isinstance(pc, dict) and pc.get("chat_run"):
-                pc["chat_run"] = None
-                room.save()
+                cr = pc["chat_run"]
+                keep_recovery = (
+                    isinstance(cr, dict)
+                    and cr.get("state") == "pending_recovery"
+                    and cr.get("remote_run_id")
+                    and (time.time() - float(cr.get("started_at") or 0)) < 600
+                )
+                if not keep_recovery:
+                    pc["chat_run"] = None
+                    room.save()
 
     # --- Settings & Encrypted API Vault ---
 
