@@ -1427,6 +1427,7 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             "started_at": int(time.time()),
         }
         task["state"] = "running"
+        task["last_error"] = ""
         room.save()
 
         # Build bounded prompt for Hermes including strictly isolated room & private agent memory
@@ -1465,7 +1466,7 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
                 "content": (
                     f"Eres {actor['name']} en fase {phase} de Paperclip. "
                     "MASTER IA coordina el encargo. Sigue tu ficha dentro del alcance y de los permisos de esta fase. "
-                    + ("Devuelve solo JSON con text, path, base_sha y edits o content."
+                    + ('Devuelve SOLO un objeto JSON válido con {"text":"resumen breve","path":"<ruta>","base_sha":"<base_sha>","edits":[{"search":"bloque exacto existente","replace":"bloque nuevo"}]} (o "content":"archivo completo"). Cada elemento de edits DEBE usar las claves exactas "search" y "replace" copiando literalmente el bloque del archivo.'
                        if phase == "execute"
                        else "Solo lectura. Devuelve solo JSON con decision (approve|reject), sha, criterion y text.")
                 ),

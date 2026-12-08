@@ -342,20 +342,39 @@ class HermesClient:
         return self._normalize_run_response(resp, fallback_run_id=run_id)
 
 
-def _normalize_patch_edits(raw_edits):
+def _normalize_patch_edits(raw_edits, base_text=None):
     if not isinstance(raw_edits, list):
         return raw_edits
+    search_keys = ("search", "old", "old_text", "old_str", "old_string", "find", "before", "original", "target", "from")
+    replace_keys = ("replace", "new", "new_text", "new_str", "new_string", "after", "replacement", "to", "new_content", "text", "content")
     normalized = []
     for item in raw_edits:
         if not isinstance(item, dict):
             normalized.append(item)
             continue
-        search = next((item[k] for k in ("search", "old", "old_text", "find", "before", "original") if k in item), None)
-        replace = next((item[k] for k in ("replace", "new", "new_text", "after", "replacement") if k in item), None)
-        if search is not None and replace is not None:
-            normalized.append({"search": search, "replace": replace})
-        else:
-            normalized.append(item)
+        search = next((item[k] for k in search_keys if k in item), None)
+        if search is not None:
+            replace = next((item[k] for k in replace_keys if k in item), None)
+            if replace is not None:
+                normalized.append({"search": search, "replace": replace})
+                continue
+        start_val = item.get("start_line") if "start_line" in item else item.get("start")
+        end_val = item.get("end_line") if "end_line" in item else item.get("end", start_val)
+        rep_line = next((item[k] for k in replace_keys if k in item), None)
+        if base_text and start_val is not None and rep_line is not None:
+            try:
+                s = int(start_val)
+                e = int(end_val if end_val is not None else s)
+            except (TypeError, ValueError):
+                s = e = 0
+            lines = base_text.splitlines(True)
+            if 1 <= s <= len(lines) and e >= s:
+                block = "".join(lines[s - 1:e])
+                if block.endswith("\n") and isinstance(rep_line, str) and not rep_line.endswith(("\n", "\r")):
+                    block = block.rstrip("\r\n")
+                normalized.append({"search": block, "replace": rep_line})
+                continue
+        normalized.append(item)
     return normalized
 
 
@@ -364,7 +383,17 @@ def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, po
     """Validate profile policy, apply patch via DotKit validators without host writes, and optionally run isolated tests."""
     norm_path = _normalize_scope_path(path)
     assert_profile_permissions(policy, "propose_patch", norm_path)
-    edits = _normalize_patch_edits(patch_payload.get("edits")) if isinstance(patch_payload, dict) else None
+    raw_edits = patch_payload.get("edits") if isinstance(patch_payload, dict) else None
+    base_text = None
+    if isinstance(raw_edits, list) and any(
+        isinstance(it, dict) and ("start_line" in it or "start" in it) and "search" not in it for it in raw_edits
+    ):
+        try:
+            from .gitops import source
+            base_text = source(repo, expected_head or base_sha, norm_path)
+        except Exception:
+            base_text = None
+    edits = _normalize_patch_edits(raw_edits, base_text=base_text)
     applied = apply_isolated_patch(
         repo,
         base_sha,

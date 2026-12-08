@@ -562,20 +562,39 @@ class AutonomousRoomsTests(unittest.TestCase):
         self.assertEqual(self.room.d["paperclip"]["active_task"]["state"], "retry_pending")
         self.assertTrue(self.room.d["paperclip"]["active_task"]["compact_retry"])
 
-        # Second attempt succeeds cleanly!
-        self.hermes_srv.next_response = {
-            "state": "completed",
-            "finish_reason": "stop",
-            "text": json.dumps({
-                "text": "Intento 2 exacto",
-                "path": "app.py",
-                "base_sha": self.base_sha,
-                "edits": [{"search": "return 'hola ' + name", "replace": "return 'hola ' + name + '!'"}],
-            }),
-            "usage": {"total_tokens": 20},
-        }
+        # Second attempt succeeds cleanly! Also verify execute system prompt specifies search & replace on first attempt
+        seen_sys = []
+        def second_turn(body):
+            seen_sys.append(body.get("messages", [{}])[0].get("content", ""))
+            return {
+                "state": "completed",
+                "finish_reason": "stop",
+                "text": json.dumps({
+                    "text": "Intento 2 exacto",
+                    "path": "app.py",
+                    "base_sha": self.base_sha,
+                    "edits": [{"search": "return 'hola ' + name", "replace": "return 'hola ' + name + '!'"}],
+                }),
+                "usage": {"total_tokens": 20},
+            }
+        self.hermes_srv.next_response = second_turn
         r2 = paperclip_engine.run_next_turn(self.room, test_command=[sys.executable, "-m", "unittest", "test_app.py"])
         self.assertTrue(r2["accepted"])
+        self.assertTrue(seen_sys and '"search"' in seen_sys[0] and '"replace"' in seen_sys[0])
+
+        from dotchat.hermes import _normalize_patch_edits
+        self.assertEqual(
+            _normalize_patch_edits([
+                {"old_str": "a", "new_str": "b"},
+                {"target": "c", "replacement": "d"},
+                {"start_line": 2, "end_line": 2, "new_content": "line2_new"},
+            ], base_text="line1\nline2\nline3\n"),
+            [
+                {"search": "a", "replace": "b"},
+                {"search": "c", "replace": "d"},
+                {"search": "line2", "replace": "line2_new"},
+            ],
+        )
 
         # C. assess_large_change allows 1 code + 1 test file as bounded (non-large)
         self.assertEqual(
