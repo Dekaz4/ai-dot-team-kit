@@ -34,9 +34,21 @@ function icon(name) {
 }
 
 function agentAvatar(person, cssClass) {
-  const color = /^#[a-f0-9]{6}$/i.test(person.color || "") ? person.color : "#6053ad";
+  const isOrch = person.name === "MASTER IA" || person.avatar === "🤖";
+  const color = /^#[a-f0-9]{6}$/i.test(person.color || "") ? person.color : (isOrch ? "#d97706" : "#4f46e5");
+  if (isOrch) {
+    return `<span class="${cssClass}" aria-hidden="true" style="background:${color}">${icon("brand")}</span>`;
+  }
   const initial = Array.from((person.name || "?").trim())[0] || "?";
   return `<span class="${cssClass}" aria-hidden="true" style="background:${color}">${esc(person.avatar || initial.toLocaleUpperCase("es"))}</span>`;
+}
+
+function fmtUsd(val) {
+  const n = Number(val || 0);
+  if (!(n > 0)) return "$0.00";
+  if (n >= 1) return `$${n.toFixed(2)}`;
+  if (n >= 0.01) return `$${n.toFixed(3)}`;
+  return `$${n.toFixed(4)}`;
 }
 
 function roomCompanions(r) {
@@ -210,6 +222,7 @@ function renderRoom(scrollBottom = false) {
 
   if (!r) {
     hdr.style.display = "none";
+    document.getElementById("studioSubbar").hidden = true;
     document.getElementById("pinnedMilestone").hidden = true;
     document.getElementById("pipelineRail").hidden = true;
     chips.style.display = "none";
@@ -279,6 +292,7 @@ function receiptBadgeHtml(receipt, readBy) {
 
 function sameMessageGroup(previous, event) {
   if (!previous || previous.technical || event.technical || previous.diff_card || event.diff_card) return false;
+  if (previous.evidence?.kind === "team_handoff" || event.evidence?.kind === "team_handoff") return false;
   const chat = e => e.author !== "Sistema" && (e.human || e.member || e.specialist || e.evidence || e.personal_dot);
   return chat(previous) && chat(event) && previous.author === event.author &&
     Boolean(previous.human) === Boolean(event.human) && Boolean(previous.personal_dot) === Boolean(event.personal_dot) &&
@@ -365,7 +379,13 @@ function renderEventHtml(e, grouped = false) {
     return "";
   }
 
-  const rowCls = isDekaz ? "mine dekaz-mine" : isMine ? "mine" : "theirs";
+  const ev = e.evidence || null;
+  if (!isMine && ev?.kind === "team_handoff") {
+    return `<div class="relay-pill-row"${evAttr}><div class="relay-pill">${icon("swap")}<span>${esc(e.text)}</span><time>${fmtTime(e.at)}</time></div></div>`;
+  }
+
+  const isOrch = Boolean(!isMine && (e.orchestrator || e.author === "MASTER IA"));
+  const rowCls = isDekaz ? "mine dekaz-mine" : isMine ? "mine" : `theirs${isOrch ? " orchestrator-msg" : ""}`;
   const time = `<time class="bubble-time">${fmtTime(e.at)}</time>`;
   const quoteHtml = e.quote ? `
     <button type="button" class="quote-block quote-link" onclick="scrollToEvent(${Number(e.quote.id)})">
@@ -383,16 +403,16 @@ function renderEventHtml(e, grouped = false) {
         <span class="sender-badge">${badge}</span>
       </div>`;
   } else {
-    const roleTxt = roleLabel(e.profile || e.evidence?.role) || "Agente";
+    const roleTxt = isOrch ? "Arquitecto" : (roleLabel(e.profile || e.evidence?.role) || "Agente");
     const editable = e.member && S.room?.members?.some(m => m.id === e.member);
     const author = editable ? `<button class="sender-link" data-id="${esc(e.member)}" onclick="openEditAgent(this.dataset.id)">${esc(e.author)}</button>` : esc(e.author);
+    const modelLbl = e.model && e.model !== "local-orchestrator" ? `<span class="sender-model">${esc(agentConnection(e.provider, e.model))}</span>` : "";
     headerHtml = `
       <div class="bubble-header">
-        <span class="sender-name">${author}</span><span class="sender-badge">${esc(roleTxt)}</span>
+        <span class="sender-name">${author}</span><span class="sender-badge">${esc(roleTxt)}</span>${modelLbl}
       </div>`;
   }
 
-  const ev = e.evidence || null;
   const evParts = (!isMine && ev) ? [
     ev.file || "",
     ev.kind !== "chat_reply" ? (ev.sha || ev.revision || ev.verified_sha || "").slice(0, 10) : "",
@@ -418,25 +438,25 @@ function renderEventHtml(e, grouped = false) {
             <div class="duel-offer-col"><strong>Opción A · @${esc(ev.option_a.agent)}</strong><div>${esc(ev.option_a.goal)}</div></div>
             <div class="duel-offer-col"><strong>Opción B · @${esc(ev.option_b.agent)}</strong><div>${esc(ev.option_b.goal)}</div></div>
           </div>
-          <button type="button" class="capsule-btn primary" onclick="launchDuelNow()">⚔️ Que cada uno construya su propuesta (Duelo A/B)</button>
+          <button type="button" class="capsule-btn primary" onclick="launchDuelNow()">${icon("duel")} Que cada uno construya su propuesta (Duelo A/B)</button>
         </div>`;
     } else if (ev.kind === "duel_ready") {
       capsuleHtml = `
         <div class="version-capsule">
-          <span>⚔️ <strong>Split Sandbox A vs B listo</strong></span>
-          <button type="button" class="capsule-btn primary" onclick="openDuelSandbox()">👁 Comparar A vs B en vivo</button>
+          <span class="capsule-tag">${icon("duel")} <strong>Split Sandbox A vs B listo</strong></span>
+          <button type="button" class="capsule-btn primary" onclick="openDuelSandbox()">${icon("eye")} Comparar A vs B en vivo</button>
         </div>`;
     } else {
       const verSha = (ev.verified_sha || ev.sha || "").trim();
       if (/^[a-f0-9]{40,64}$/i.test(verSha) && ["fix", "approval", "duel_pitch", "duel_winner", "release_ready"].includes(ev.kind)) {
         const activeDuel = S.room?.paperclip?.duel;
         const canPickSlot = ev.kind === "duel_pitch" && ev.slot && activeDuel && activeDuel.state === "ready" && activeDuel.duel_id === ev.duel_id;
-        const deltaTag = (ev.added != null || ev.removed != null) ? `<span>+${Number(ev.added || 0)}/-${Number(ev.removed || 0)}</span>` : "";
+        const deltaTag = (ev.added != null || ev.removed != null) ? `<span class="capsule-stat">+${Number(ev.added || 0)}/-${Number(ev.removed || 0)}</span>` : "";
         capsuleHtml = `
           <div class="version-capsule">
-            <span>📦 Versión <code>${esc(verSha.slice(0, 8))}</code></span>${deltaTag}
-            <button type="button" class="capsule-btn" data-sha="${esc(verSha)}" data-file="${esc(ev.file || '')}" onclick="openVersionPreview(this.dataset.sha, this.dataset.file)">👁 Probar en vivo</button>
-            ${canPickSlot ? `<button type="button" class="capsule-btn primary" data-slot="${esc(ev.slot)}" data-duel="${esc(ev.duel_id || '')}" onclick="chooseDuelWinner(this.dataset.slot, this.dataset.duel)">🏆 Elegir Opción ${esc(ev.slot)}</button>` : ""}
+            <span class="capsule-tag">${icon("pkg")} Versión <code>${esc(verSha.slice(0, 8))}</code></span>${deltaTag}
+            <button type="button" class="capsule-btn" data-sha="${esc(verSha)}" data-file="${esc(ev.file || '')}" onclick="openVersionPreview(this.dataset.sha, this.dataset.file)">${icon("eye")} Probar en vivo</button>
+            ${canPickSlot ? `<button type="button" class="capsule-btn primary" data-slot="${esc(ev.slot)}" data-duel="${esc(ev.duel_id || '')}" onclick="chooseDuelWinner(this.dataset.slot, this.dataset.duel)">${icon("trophy")} Elegir Opción ${esc(ev.slot)}</button>` : ""}
           </div>`;
       }
     }
@@ -500,7 +520,7 @@ function updatePinnedMilestone(r) {
   const key = JSON.stringify([details, visibleEvent ? eventId : null]);
   if (bar.dataset.key === key) return;
   bar.dataset.key = key;
-  bar.innerHTML = `<span title="${esc(details)}"><strong>📌 Hito fijado</strong>${esc(details)}</span>` +
+  bar.innerHTML = `<span title="${esc(details)}">${icon("pin")}<strong>Hito fijado</strong>${esc(details)}</span>` +
     (visibleEvent ? `<button class="icon-pill" onclick="scrollToEvent(${Number(eventId)})">Ir al mensaje</button>` : "");
 }
 
@@ -524,7 +544,7 @@ function showActiveWorkSpec() {
   if (mq.length) {
     lines.push("\nCola MilestonePlan preparada por MASTER IA:\n" + mq.map((m, i) => `${i + 1}. [${m.path}] ${m.title}`).join("\n"));
   }
-  document.getElementById("viewerTitle").textContent = "🧠 WorkSpec · Orden compilada por MASTER IA";
+  document.getElementById("viewerTitle").textContent = "WorkSpec · Orden compilada por MASTER IA";
   document.getElementById("viewerContent").textContent = lines.join("\n");
   openModal("modalViewer");
 }
@@ -549,28 +569,32 @@ function updatePipelineRail(r) {
   const qaActive = Boolean(exec && exec.phase === "verify" && (live.active || exec.state === "running"));
   const qaDone = Boolean((exec && (exec.phase === "close" || exec.approved_sha)) || (duel && duel.state === "ready") || pc.last_delivery);
   const previewReady = Boolean((duel && duel.state === "ready") || exec?.delivery_files?.length || pc.last_delivery || (pc.version_timeline || []).length);
-  const usd = Number(pc.spend?.usd || r.usage?.cost_usd || 0);
-  const costTxt = usd > 0 ? `$${usd.toFixed(usd < 0.01 ? 4 : 3)}` : "$0.00";
+  const costTxt = fmtUsd(pc.spend?.usd || r.usage?.cost_usd || 0);
   const stCls = (active, done) => active ? "active" : done ? "done" : "";
-  const previewLabel = duel && duel.state === "ready" ? `⚔️ Split A/B listo · ${costTxt}` : `👁 Preview · ${costTxt}`;
+  const isDuelReady = duel && duel.state === "ready";
+  const previewLabel = isDuelReady ? `Split A/B listo · ${costTxt}` : `Preview · ${costTxt}`;
   const key = JSON.stringify([debateActive, hasDebateDone, specDone, codeActive, codeDone, qaActive, qaDone, previewReady, previewLabel]);
   if (rail.dataset.key === key) return;
   rail.dataset.key = key;
   rail.innerHTML =
-    `<span class="rail-step ${stCls(debateActive, hasDebateDone)}" title="Conversación ligera del equipo con posturas reales">💬 Debate</span>` +
-    `<span class="rail-arrow">──▶</span>` +
-    `<button type="button" class="rail-step ${stCls(false, specDone)}" onclick="showActiveWorkSpec()" title="Ver WorkSpec masticado por MASTER IA">🧠 WorkSpec</button>` +
-    `<span class="rail-arrow">──▶</span>` +
-    `<span class="rail-step ${stCls(codeActive, codeDone)}" title="Ejecutores rápidos tiran código directo con contexto recortado">⚡ Código Mini</span>` +
-    `<span class="rail-arrow">──▶</span>` +
-    `<span class="rail-step ${stCls(qaActive, qaDone)}" title="Smoke checks deterministas + revisión QA independiente">🛡️ Smoke + QA</span>` +
-    `<span class="rail-arrow">──▶</span>` +
-    `<button type="button" class="rail-step ${stCls(duel?.state === 'ready', previewReady)}" onclick="${duel?.state === 'ready' ? 'openDuelSandbox()' : 'openPreviewTab()'}" title="Abrir vista previa aislada y línea temporal">${esc(previewLabel)}</button>`;
+    `<span class="rail-step ${stCls(debateActive, hasDebateDone)}" title="Conversación ligera del equipo con posturas reales">${icon("chat")}<span>Debate</span></span>` +
+    `<span class="rail-connector"></span>` +
+    `<button type="button" class="rail-step ${stCls(false, specDone)}" onclick="showActiveWorkSpec()" title="Ver WorkSpec masticado por MASTER IA">${icon("spec")}<span>WorkSpec</span></button>` +
+    `<span class="rail-connector"></span>` +
+    `<span class="rail-step ${stCls(codeActive, codeDone)}" title="Ejecutores rápidos tiran código directo con contexto recortado">${icon("bolt")}<span>Código Mini</span></span>` +
+    `<span class="rail-connector"></span>` +
+    `<span class="rail-step ${stCls(qaActive, qaDone)}" title="Smoke checks deterministas + revisión QA independiente">${icon("shield")}<span>Smoke + QA</span></span>` +
+    `<span class="rail-connector"></span>` +
+    `<button type="button" class="rail-step ${stCls(isDuelReady, previewReady)}" onclick="${isDuelReady ? 'openDuelSandbox()' : 'openPreviewTab()'}" title="Abrir vista previa aislada y línea temporal">${icon(isDuelReady ? "duel" : "eye")}<span>${esc(previewLabel)}</span></button>`;
 }
 
 function updateRoomHeader(r) {
   updatePinnedMilestone(r);
   updatePipelineRail(r);
+  const subbar = document.getElementById("studioSubbar");
+  if (subbar) {
+    subbar.hidden = Boolean(document.getElementById("pipelineRail")?.hidden && document.getElementById("pinnedMilestone")?.hidden);
+  }
   const title = document.getElementById("headerTitle");
   title.title = title.textContent = r.name;
   document.getElementById("headerRepo").innerHTML = repoIdentity(r);
@@ -611,7 +635,7 @@ function updateRoomHeader(r) {
     const duelRunning = r.paperclip?.duel?.state === "running";
     btnDuel.style.display = r.engine === "paperclip" ? "inline-flex" : "none";
     btnDuel.disabled = S.workBusy || duelRunning || Boolean(r.paperclip?.active_execution);
-    btnDuel.innerHTML = duelRunning ? "⚔️ <span>Duelo…</span>" : duelReady ? "⚔️ <span>Ver A vs B</span>" : "⚔️ <span>Duelo A/B</span>";
+    btnDuel.innerHTML = `${icon("duel")}<span>${duelRunning ? "Duelo…" : duelReady ? "Ver A vs B" : "Duelo A/B"}</span>`;
     btnDuel.onclick = () => duelReady ? openDuelSandbox() : launchDuelFromInput();
   }
   const btnStop = document.getElementById("btnStopResume");
@@ -625,7 +649,7 @@ function updateRoomHeader(r) {
     const showFinish = r.engine === "paperclip" && Boolean(r.paperclip?.active_execution || pcChain?.active || pcChain?.paused || pcChain?.finishing || r.live?.active || (r.files && r.files.length > 0));
     btnFinish.style.display = showFinish ? "inline-flex" : "none";
     btnFinish.disabled = S.workBusy || Boolean(pcChain?.finishing);
-    btnFinish.textContent = pcChain?.finishing ? "⏳ Finalizando…" : "✅ Finalizar versión";
+    btnFinish.innerHTML = `${icon(pcChain?.finishing ? "clock" : "check")}<span>${pcChain?.finishing ? "Finalizando…" : "Finalizar versión"}</span>`;
   }
   const retry = document.getElementById("btnRetryTop");
   retry.style.display = r.retry && !r.job_card && !a.active && !r.blocked && !a.can_retry && !r.pending ? "inline-flex" : "none";
@@ -749,6 +773,7 @@ function workPanel(r, inline) {
   if (r.engine === "paperclip" && r.paperclip?.active_execution) {
     const ex = r.paperclip.active_execution;
     const isErr = ["blocked", "review_stop", "uncertain"].includes(ex.state);
+    if (inline && !isErr && !ex.awaiting_master_approval) return "";
     const isDone = ex.can_integrate;
     const cls = isDone ? "approved" : isErr ? "error" : "neutral";
     const statusLabels = {
@@ -765,16 +790,16 @@ function workPanel(r, inline) {
     };
     const btns = [];
     if (["paused", "blocked", "retry_pending"].includes(ex.state)) {
-      btns.push(`<button class="btn-primary" onclick="paperclipAction('resume')">▶ Reanudar</button>`);
+      btns.push(`<button class="btn-primary" onclick="paperclipAction('resume')">Reanudar</button>`);
     }
     if (ex.awaiting_master_approval) {
-      btns.push(`<button class="btn-primary" onclick="paperclipAction('approve-large', {sha:'${esc(ex.approved_sha || ex.head_sha)}'})">👑 Aprobar cambio grande (MASTER)</button>`);
+      btns.push(`<button class="btn-primary" onclick="paperclipAction('approve-large', {sha:'${esc(ex.approved_sha || ex.head_sha)}'})">Aprobar cambio grande (MASTER)</button>`);
     }
     if (ex.can_integrate && !ex.awaiting_master_approval) {
-      btns.push(`<button class="btn-primary" onclick="paperclipAction('integrate', {sha:'${esc(ex.approved_sha)}'})">🚀 Integrar cambio</button>`);
+      btns.push(`<button class="btn-primary" onclick="paperclipAction('integrate', {sha:'${esc(ex.approved_sha)}'})">Integrar cambio</button>`);
     }
-    btns.push(`<button class="btn-secondary" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>`);
-    btns.push(`<button class="btn-secondary" onclick="paperclipAction('cancel')">⛔ Cancelar</button>`);
+    btns.push(`<button class="btn-secondary" onclick="paperclipAction('reconcile')">Reconciliar</button>`);
+    btns.push(`<button class="btn-secondary" onclick="paperclipAction('cancel')">Cancelar</button>`);
     const largeInfo = (ex.large_change_reasons || []).length ? ` · ${ex.large_change_reasons.join(" ")}` : "";
     const det = (statusLabels[ex.state] || ex.state) + largeInfo + (ex.last_error ? ` · ${ex.last_error}` : "");
     return `<div class="work-card ${cls}${inline ? ' inline' : ''}">
@@ -1001,9 +1026,16 @@ function drawTeam(r) {
       ${line("Especialidad", n.skill)}${line("Motivo", n.reason)}${line("Entrega", n.deliverable)}</details>`).join("") : "";
   const support = paperclip ? (r.paperclip?.specialist_profiles || []).filter(p =>
     !people.some(m => m.name === p.name) && !(p.planned && p.profile_id === "review")) : [];
+  const cleanSupportLabel = p => {
+    if (p.planned) return p.role || p.name || "";
+    const cleanName = String(p.name || "").replace(/^Especialista\s*·\s*/i, "").trim();
+    const role = String(p.role || "").trim();
+    if (!cleanName || cleanName.toLocaleLowerCase() === role.toLocaleLowerCase()) return role || cleanName;
+    return role ? `${cleanName} · ${role}` : cleanName;
+  };
   document.getElementById("drawerNeeds").innerHTML = consultations + (support.length ?
     `<strong>Apoyo bajo demanda</strong>` + support.map(p =>
-      `<details class="team-profile"><summary>${esc(p.planned ? p.role : `${p.name} · ${p.role}`)}${p.status ? ` · ${esc(states[p.status] || p.status)}` : ''}</summary>
+      `<details class="team-profile"><summary>${esc(cleanSupportLabel(p))}${p.status ? ` · ${esc(states[p.status] || p.status)}` : ''}</summary>
       ${line("Responsabilidad", p.responsibility)}${line("Entrega", p.deliverable)}${line("Estado", p.detail)}
       <button class="icon-pill" data-profile="${esc(p.profile_id)}" onclick="insertMention(this.dataset.profile)">Consultar</button></details>`).join("") : "");
   const lock = searchUnavailable(r) || r.automation?.active;
@@ -1028,6 +1060,14 @@ function setDetailView(view) {
     document.getElementById(`show${suffix}`).ariaPressed = String(key === view);
     document.getElementById(`details${suffix}`).hidden = key !== view;
   }
+  const hasUrgentDecision = Boolean(
+    S.room?.paperclip?.active_execution?.awaiting_master_approval ||
+    S.room?.paperclip?.proposal?.important ||
+    S.room?.automation?.can_integrate
+  );
+  const hideBottomCards = view === "preview" && !hasUrgentDecision;
+  document.getElementById("drawerWorkSection").hidden = hideBottomCards;
+  document.getElementById("drawerUsageSection").hidden = hideBottomCards;
   if (view !== "preview") {
     document.getElementById("infoDrawer").classList.remove("preview-wide");
     const expand = document.getElementById("btnExpandPreview");
@@ -1175,8 +1215,8 @@ async function renderDuelSandbox(r) {
         </div>
         <div class="work-note">${esc(c.pitch || c.approach || "")}</div>
         <div class="duel-metrics">
-          <span>👤 @${esc(c.agent || "")}</span>
-          ${ready ? `<span>+${Number(c.added || 0)}/-${Number(c.removed || 0)}</span><span>✅ Smoke OK</span>` : ""}
+          <span>@${esc(c.agent || "")}</span>
+          ${ready ? `<span>+${Number(c.added || 0)}/-${Number(c.removed || 0)}</span><span>Smoke OK</span>` : ""}
           <span>${cost}</span>
         </div>
         <div id="duelSlotBody-${esc(c.slot)}">
@@ -1184,15 +1224,15 @@ async function renderDuelSandbox(r) {
         </div>
         ${ready && duel.state === "ready" ? `
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto">
-            <button type="button" class="capsule-btn primary" data-slot="${esc(c.slot)}" data-duel="${esc(duel.duel_id)}" onclick="chooseDuelWinner(this.dataset.slot, this.dataset.duel)">🏆 Elegir Opción ${esc(c.slot)}</button>
-            <button type="button" class="capsule-btn" data-sha="${esc(c.sha)}" data-file="${esc(c.path || '')}" onclick="openVersionPreview(this.dataset.sha, this.dataset.file)">Ver pantalla completa</button>
+            <button type="button" class="capsule-btn primary" data-slot="${esc(c.slot)}" data-duel="${esc(duel.duel_id)}" onclick="chooseDuelWinner(this.dataset.slot, this.dataset.duel)">${icon("trophy")} Elegir Opción ${esc(c.slot)}</button>
+            <button type="button" class="capsule-btn" data-sha="${esc(c.sha)}" data-file="${esc(c.path || '')}" onclick="openVersionPreview(this.dataset.sha, this.dataset.file)">${icon("eye")} Pantalla completa</button>
           </div>` : ""}
       </div>`;
   }).join("");
 
   box.innerHTML = `
     <div class="duel-sandbox-head">
-      <strong>⚔️ Split Sandbox · ${esc(duel.title || "Duelo A/B en vivo")}</strong>
+      <strong>${icon("duel")} Split Sandbox · ${esc(duel.title || "Duelo A/B en vivo")}</strong>
       <button type="button" class="icon-pill" data-duel="${esc(duel.duel_id)}" onclick="discardActiveDuel(this.dataset.duel)">Archivar</button>
     </div>
     <div class="duel-grid">${colsHtml || `<p class="work-note">Construyendo variantes A y B en ramas aisladas…</p>`}</div>`;
@@ -1245,7 +1285,7 @@ function renderPreviewTimeline(r) {
   const pinned = Boolean(S.preview?.pinSha);
   bar.innerHTML = `
     <div class="preview-timeline-top">
-      <span>⏱️ <strong>${esc(cur.version)}</strong> · ${esc(cur.title.slice(0, 44))} <code>${esc(cur.sha.slice(0, 8))}</code></span>
+      <span class="capsule-tag">${icon("clock")} <strong>${esc(cur.version)}</strong> · ${esc(cur.title.slice(0, 44))} <code>${esc(cur.sha.slice(0, 8))}</code></span>
       ${pinned ? `<button type="button" class="capsule-btn" onclick="refreshPreview({force:true,pinSha:''})">Volver a actual</button>` : `<span style="color:var(--muted)">${tl.length} versión${tl.length === 1 ? "" : "es"}</span>`}
     </div>
     ${tl.length > 1 ? `<input type="range" min="0" max="${tl.length - 1}" value="${curIdx}" aria-label="Viajar por versiones entregadas" oninput="selectTimelineIndex(this.value)">` : ""}`;
@@ -1510,7 +1550,7 @@ function connectSSE() {
           JSON.stringify(prev?.queued) !== JSON.stringify(S.room.live?.queued)) {
         updateRoomHeader(S.room);
         renderDrawer(S.room);
-        document.getElementById("inlineWorkSlot").innerHTML = workPanel(S.room, false) || "";
+        document.getElementById("inlineWorkSlot").innerHTML = workPanel(S.room, true) || "";
       }
       renderLiveBubble(S.room.live);
     }
