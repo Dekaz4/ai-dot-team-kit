@@ -1471,14 +1471,23 @@ def make_handler(backend, html_renderer):
                         if room.engine() == "paperclip":
                             pc_d = room.d.setdefault("paperclip", {})
                             chain = pc_d.get("auto_chain")
+                            should_unpause = bool(
+                                paperclip_engine.is_proceed_command(text)
+                                or (
+                                    paperclip_engine._AUTONOMOUS_ACTION_RE.search(text)
+                                    and not paperclip_engine._PURE_QUESTION_RE.search(text)
+                                    and not text.lstrip().startswith("¿")
+                                    and not text.rstrip().endswith("?")
+                                )
+                            )
                             if isinstance(chain, dict):
                                 chain["completed"] = 0
                                 chain["consecutive_inconclusive"] = 0
-                                if paperclip_engine.is_proceed_command(text):
+                                if should_unpause:
                                     chain["paused"] = False
                                     room.d["blocked"] = False
                                 room.save()
-                            elif paperclip_engine.is_proceed_command(text) and room.d.get("blocked"):
+                            elif should_unpause and room.d.get("blocked"):
                                 room.d["blocked"] = False
                                 room.save()
                             req_id = body.get("request_id")
@@ -1490,6 +1499,7 @@ def make_handler(backend, html_renderer):
                                 origin_channel="master",
                                 message_id=msg_id,
                                 request_id=req_id,
+                                allow_auto_execute=automation.delegated(room),
                                 try_orchestrate=True,
                             )
                         else:
@@ -1559,23 +1569,32 @@ def make_handler(backend, html_renderer):
                                 if task and task.get("state") in ("paused", "blocked", "retry_pending"):
                                     paperclip_engine.resume_task(room)
                                 elif not task and automation.delegated(room):
-                                    chain["active"] = True
-                                    room.save()
-                                    ev_id = paperclip_engine.orchestrator_announce(
-                                        room,
-                                        "Reanudo el ciclo continuo con el equipo para revisar lo aprendido y proponer la siguiente mejora.",
-                                        evidence={"kind": "auto_chain_resumed"},
-                                    )
-                                    backend._drive_paperclip_chat_async(
-                                        room,
-                                        text="@equipo Reanudamos el ciclo continuo. Revisad los aprendizajes previos del chat y proponed la siguiente mejora concreta sobre el código.",
-                                        author="MASTER IA",
-                                        origin_channel="master",
-                                        message_id=ev_id,
-                                        request_id=f"auto-resume-{ev_id}",
-                                        team_discussion=True,
-                                        allow_auto_execute=True,
-                                    )
+                                    prop = pc_d.get("last_proposal") or {}
+                                    started_prop = False
+                                    if prop.get("path") and prop.get("revision") and prop.get("based_on") and not prop.get("important"):
+                                        try:
+                                            paperclip_engine.start_chat_proposal(room, prop["revision"], prop["based_on"])
+                                            started_prop = True
+                                        except ValueError:
+                                            started_prop = False
+                                    if not started_prop:
+                                        chain["active"] = True
+                                        room.save()
+                                        ev_id = paperclip_engine.orchestrator_announce(
+                                            room,
+                                            "Reanudo el ciclo continuo con el equipo para revisar lo aprendido y proponer la siguiente mejora.",
+                                            evidence={"kind": "auto_chain_resumed"},
+                                        )
+                                        backend._drive_paperclip_chat_async(
+                                            room,
+                                            text="@equipo Reanudamos el ciclo continuo. Revisad los aprendizajes previos del chat y proponed la siguiente mejora concreta sobre el código.",
+                                            author="MASTER IA",
+                                            origin_channel="master",
+                                            message_id=ev_id,
+                                            request_id=f"auto-resume-{ev_id}",
+                                            team_discussion=True,
+                                            allow_auto_execute=True,
+                                        )
                         else:
                             if action == "resume" and room.d["blocked"]:
                                 backend.sv.resume(room, confirmed=body.get("confirmed") is True)

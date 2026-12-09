@@ -416,7 +416,7 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
         provider = (member if member else previous_profile).get("provider") or "openai"
         role_profile_id = prof.get("role_profile_id") or pid
         route = select_route(provider="openai", phase="advice" if role_kind == "specialist" else role_kind,
-                             profile=role_profile_id, requested_model=requested_model)
+                             profile=role_profile_id, requested_model=requested_model, paperclip_worker=True)
         model = route["primary_model"]
         policy = profile_policy(role_profile_id, role_kind=role_kind)
         runtime_instructions = _agent_instructions(role, responsibility, instructions, policy)
@@ -695,7 +695,8 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
     assert_profile_permissions(policy, "read")
 
     route = select_route(provider="openai", phase="advice", profile=key, user_text=question,
-                         requested_model=existing.get("requested_model") or "auto")
+                         requested_model=existing.get("requested_model") or "auto",
+                         paperclip_worker=not coordinator)
     run_id = "spec-" + uid()[:12]
     mem = memory.build_context_bundle(room.store, room.id, memory_key, room_limit=10 if coordinator else 4, agent_limit=4)
     messages = [
@@ -896,9 +897,9 @@ def _prototype_author(room, pc, pclient, hclient):
     policy = profile_policy(profile, "execute", ["prototype.html"])
     instructions = "Implementa un prototipo interactivo y usable en un HTML autónomo. Representa las hipótesis con datos de ejemplo; no añadas dependencias."
     spec = dict(profile_id=profile, role_profile_id="frontend", name="Vega Web", role="Prototipado web", role_kind="execute",
-                room_id=room.id, project_id=pc["project_id"], provider="openai", model="gpt-6.2-sol", requested_model="auto",
+                room_id=room.id, project_id=pc["project_id"], provider="openai", model="gpt-5-mini", requested_model="auto",
                 responsibility=instructions, skills=["frontend"],
-                **hermes_gateway_adapter_config(hclient.base_url, "gpt-6.2-sol", policy,
+                **hermes_gateway_adapter_config(hclient.base_url, "gpt-5-mini", policy,
                                                 api_key=hclient.api_key, paperclip_url=pclient.base_url, instructions=instructions))
     synced = pclient.sync_agent(pc.get("company_id", ""), spec)
     entry = {**{k: spec[k] for k in ("profile_id", "role_profile_id", "role_kind", "name", "role", "provider", "model", "requested_model", "responsibility", "skills")},
@@ -1643,10 +1644,11 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             prompt_payload["tests"] = task["deliveries"][-1]["tests"]
         route = select_route(
             provider="openai", phase=phase, profile=actor.get("routing_profile") or actor["profile_id"],
-            requested_model=actor.get("requested_model") or actor["model"],
+            requested_model=actor.get("requested_model") or "auto",
             user_text=task["title"], source_len=total_raw_len,
-            diff_len=len(prompt_payload.get("diff") or ""), rejections=len(task.get("rejections") or []),
-            limit_output=4000, has_work_spec=bool(wspec), **_project_routing_context(room),
+            diff_len=len(prompt_payload.get("diff") or ""),
+            rejections=len(task.get("rejections") or []) + (1 if task.get("compact_retry") else 0),
+            limit_output=4000, has_work_spec=bool(wspec), paperclip_worker=True, **_project_routing_context(room),
         )
         actor["model"] = route["primary_model"]
         task["active_run"]["route_model"] = route["primary_model"]
@@ -2258,6 +2260,7 @@ def start_chat_proposal(room, revision, event_id, *, origin_channel="master", pa
               "La propuesta ha cambiado. Consulta de nuevo el panel de proyecto.")
         check(not _active_repo_task(room)[1], "Termina la mejora activa antes de iniciar la propuesta.")
         result = submit_request(room, title=proposal["title"][:240], criteria=proposal["criteria"], path=proposal["path"],
+                                extra_paths=proposal.get("extra_paths"), work_spec=proposal.get("work_spec"),
                                 message_id=event_id, expected_base=revision, source_channel=origin_channel,
                                 paperclip_client=paperclip_client, hermes_client=hermes_client)
         if not result.get("duplicate"):

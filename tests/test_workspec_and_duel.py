@@ -68,12 +68,15 @@ class FuzzyPatcherAndWorkSpecTests(unittest.TestCase):
         self.assertIn("def calculate_invoice_tax(amount, rate=0.21):", joined_windows)
         self.assertLess(len(joined_windows), len(big_file) // 3)
 
-        # Without WorkSpec, >16KB escalates OpenAI execute to flagship (Astra); WITH WorkSpec it stays on mini (Sol)!
+        # Without WorkSpec, >16KB escalates OpenAI execute to flagship (Astra); WITH WorkSpec it stays on lightweight worker (gpt-5-mini)!
         r_without = router.select_route(provider="openai", phase="execute", profile="backend", source_len=len(big_file), has_work_spec=False)
         r_with = router.select_route(provider="openai", phase="execute", profile="backend", source_len=len(big_file), has_work_spec=True)
+        r_retry = router.select_route(provider="openai", phase="execute", profile="backend", source_len=len(big_file), rejections=1, has_work_spec=True)
         self.assertEqual(r_without["tier"], "flagship")
-        self.assertEqual(r_with["tier"], "mini")
-        self.assertEqual(r_with["primary_model"], "gpt-6.2-sol")
+        self.assertEqual(r_with["tier"], "worker")
+        self.assertEqual(r_with["primary_model"], "gpt-5-mini")
+        self.assertEqual(r_retry["tier"], "mini")
+        self.assertEqual(r_retry["primary_model"], "gpt-6.2-sol")
 
 
 class StudioConversationAndLiveDuelTests(unittest.TestCase):
@@ -315,6 +318,53 @@ class StudioConversationAndLiveDuelTests(unittest.TestCase):
         visible_texts = [e["text"] for e in self.room.events(10)]
         self.assertFalse(any("La evidencia disponible no basta" in t for t in visible_texts))
         self.assertTrue(any("Feedback inmediato" in t or "Accion final" in t for t in visible_texts))
+
+    def test_paused_managed_team_never_crashes_delegation_and_workers_use_gpt5_mini(self):
+        # Verify synced teammates default to gpt-5-mini instead of expensive gpt-6.2-sol
+        for prof in self.room.d["paperclip"]["agent_map"].values():
+            self.assertEqual(prof["model"], "gpt-5-mini")
+
+        # Reproduce RTS_Oleadas_Coop scenario: managed_team=True + room paused mid-debate (blocked=True)
+        self.room.d["managed_team"] = True
+        self.room.d["blocked"] = True
+        self.room.d["paperclip"]["auto_chain"] = {"paused": True, "active": False}
+        self.room.save()
+
+        seen_models = []
+        turn = {"n": 0}
+
+        def debate_while_paused(body):
+            seen_models.append(body.get("model"))
+            turn["n"] += 1
+            if turn["n"] == 1:
+                return {"state": "completed", "model": body.get("model"), "text": json.dumps({
+                    "text": "@Brais Propongo comprobar el código de salida en app.py.",
+                    "proposal": {"path": "app.py", "goal": "Comprobar salida limpia en greet"},
+                })}
+            return {"state": "completed", "model": body.get("model"), "text": json.dumps({
+                "stance": "agree",
+                "text": "@Vega De acuerdo con asegurar ese borde en app.py.",
+            })}
+
+        self.hermes_srv.next_response = debate_while_paused
+        msg = self.room.human("Busca mejoras")
+        # Must NOT raise 'El equipo se configura entre tareas, con la sala en reposo.'!
+        res = engine.handle_chat_message(self.room, text="Busca mejoras", author="MASTER", message_id=msg, team_discussion=True)
+        self.assertEqual(len(res["replies"]), 2)
+        self.assertTrue(all(m == "gpt-5-mini" for m in seen_models), f"Expected gpt-5-mini for workers, got {seen_models}")
+        # Because room was paused, proposal is saved cleanly without crashing or auto-mutating while paused
+        prop = self.room.d["paperclip"]["last_proposal"]
+        self.assertIsNotNone(prop)
+        self.assertEqual(prop["path"], "app.py")
+        self.assertIsNone(self.room.d["paperclip"]["active_task"])
+
+        # Now unpause & start the saved proposal -> delegates and launches cleanly!
+        self.room.d["blocked"] = False
+        self.room.d["paperclip"]["auto_chain"]["paused"] = False
+        self.room.save()
+        started = engine.start_chat_proposal(self.room, prop["revision"], prop["based_on"])
+        self.assertFalse(started["duplicate"])
+        self.assertEqual(self.room.d["paperclip"]["active_task"]["path"], "app.py")
 
     @unittest.skipUnless(shutil.which("node"), "Node requerido para test UI")
     def test_ui_renders_pipeline_rail_duel_offer_and_version_capsule(self):

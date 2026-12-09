@@ -472,6 +472,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     profile=agent.get("role_profile_id") or agent["profile_id"],
                     user_text=prompt_text,
                     requested_model=agent.get("requested_model") or member.get("model", "auto"),
+                    paperclip_worker=True,
                     **routing_context,
                 )
                 pc["chat_run"]["route_model"] = route["primary_model"]
@@ -803,8 +804,9 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             }
             room.save()
             is_important, imp_reasons = engine.assess_proposal_importance(detected, text + " " + prop_title, prop_criteria)
+            paused_now = bool(room.d.get("blocked") or (pc.get("auto_chain") or {}).get("paused"))
 
-            if wants_auto_exec and not is_important:
+            if wants_auto_exec and not is_important and not paused_now:
                 sub = engine.submit_request(
                     room,
                     title=prop_title[:240],
@@ -852,6 +854,14 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     reply=replies[-1]["event_id"],
                     evidence={"kind": "proposal_needs_master", "file": detected},
                     key=f"pc-orch-imp-{replies[-1]['event_id']}",
+                )
+            elif paused_now:
+                engine.orchestrator_announce(
+                    room,
+                    f"Acuerdo cerrado sobre `{detected}`. Como la sala está en pausa, dejo la propuesta lista en **Detalles → Mejora de código**; pulsa **Reanudar** o escribe **«Sigue»** para ejecutarla.",
+                    reply=replies[-1]["event_id"],
+                    evidence={"kind": "proposal_ready", "file": detected},
+                    key=f"pc-orch-paused-prop-{replies[-1]['event_id']}",
                 )
             else:
                 engine.orchestrator_announce(

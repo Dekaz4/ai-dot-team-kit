@@ -124,7 +124,8 @@ MODEL_PRICING_PER_1M = {
 # Ordered fallbacks for accounts that lack access to a preferred model.
 PROVIDER_TIER_MODELS = {
     "openai": {
-        "nano": ["gpt-6-luna", "gpt-5-nano"],
+        "nano": ["gpt-6-luna", "gpt-5-nano", "gpt-5-mini"],
+        "worker": ["gpt-5-mini", "gpt-6.2-sol"],
         "mini": ["gpt-6.2-sol", "gpt-5-mini"],
         "reasoning": ["gpt-6.2-astra", "gpt-5"],
         "flagship": ["gpt-6.2-astra", "gpt-5"],
@@ -253,6 +254,7 @@ def select_route(
     finding_rule=None,
     limit_output=1800,
     has_work_spec=False,
+    paperclip_worker=False,
 ):
     """Decide model tier, candidate models, history window, completion cap and reasoning effort."""
     pol = role_policy(profile)
@@ -287,21 +289,23 @@ def select_route(
         cap = consultation_output_cap(provider, consult_step, candidate_count)
     elif phase == "execute":
         if has_work_spec and rejections == 0 and not bool(_HIGH_IMPACT.intersection((*task_needs, profile))):
-            tier, cap, effort, hist, reason = "mini", 3200, "low", 4, "Auto · ejecución guiada por WorkSpec"
+            tier, cap, effort, hist, reason = ("worker" if is_openai else "mini"), 3200, "low", 4, "Auto · ejecución ligera con WorkSpec"
         else:
             complex_edit = advanced if is_openai else rejections > 0 or source_len > 16000
             if complex_edit:
-                tier, cap, effort, hist, reason = "flagship", 4096, "medium", 14, "Auto · entrega compleja"
+                tier, cap, effort, hist, reason = ("mini" if (has_work_spec and rejections <= 1 and is_openai and not bool(_HIGH_IMPACT.intersection((*task_needs, profile)))) else "flagship"), 4096, "medium", 14, "Auto · entrega compleja"
             else:
-                tier, cap, effort, hist, reason = "mini", 3000, "low", 10, "Auto · edición código"
+                tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_openai) else "mini"), 3000, "low", 10, "Auto · edición código"
     elif phase == "verify":
-        complex_review = advanced if is_openai else diff_len > 2800 or rejections > 0 or profile in ("security", "architecture")
+        complex_review = advanced if (is_openai and not paperclip_worker) else (diff_len > 2800 or rejections > 0 or profile in ("security", "architecture"))
         if complex_review:
-            tier, cap, effort, hist, reason = "reasoning", 2200, "medium", 10, "Auto · auditoría QA"
+            tier, cap, effort, hist, reason = ("mini" if (paperclip_worker and is_openai and rejections == 0 and profile not in ("security", "architecture")) else "reasoning"), 2200, "medium", 10, "Auto · auditoría QA"
         else:
-            tier, cap, effort, hist, reason = "mini", 1500, "low", 8, "Auto · revisión diff"
+            tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_openai) else "mini"), 1500, "low", 8, "Auto · revisión diff"
     elif phase == "advice" and is_openai:
-        if advanced:
+        if paperclip_worker:
+            tier, cap, effort, hist, reason = "worker", 1200, "low", 0, "Auto · compañero ligero"
+        elif advanced:
             tier, cap, effort, hist, reason = "reasoning", 2400, "medium", 0, "Auto · diagnóstico especializado"
         else:
             tier, cap, effort, hist, reason = "mini", 1500, "low", 0, "Auto · consulta técnica"
@@ -320,10 +324,10 @@ def select_route(
             if pol["base_tier"] == "nano" and not has_attachments:
                 tier, cap, effort, hist, reason = "nano", 700, "minimal", 8, "Auto · síntesis rápida"
             else:
-                tier, cap, effort, hist, reason = "mini", 1100, "low", 10, "Auto · tarea técnica"
+                tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_openai) else "mini"), 1100, "low", 10, "Auto · tarea técnica"
         else:
             # Short, conversational, greeting, status check, or coordination
-            tier, cap, effort, hist, reason = "nano", 550, "minimal", 6, "Auto · charla ligera"
+            tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_openai) else "nano"), 550, "minimal", 6, "Auto · charla ligera"
 
     # Reasoning and visible text share the response allowance. Leave room for
     # the patch on small budgets instead of raising the user's output ceiling.

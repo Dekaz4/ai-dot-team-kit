@@ -261,6 +261,7 @@ def run_duel(room, *, prompt="", path="", extra_paths=None, duel_offer=None, mes
                 source_len=raw_total,
                 limit_output=3400,
                 has_work_spec=True,
+                paperclip_worker=True,
             )
             run_id = f"{duel_id}-{slot.lower()}"
             exec_payload = {

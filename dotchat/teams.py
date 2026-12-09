@@ -826,10 +826,14 @@ def reassess(room, objective="", *, capacity=None, configure_agents=False):
 
 
 def refresh_if_changed(room):
-    """Rescan a managed project at task boundaries, once per target revision."""
+    """Rescan a managed project at task boundaries, once per target revision. Skip quietly if paused or busy."""
     if not room.d.get("managed_team"):
         return
-    current = _between(room)
+    status, state = room.state()
+    if (any(room.d.get(k) for k in ("job", "work", "queue", "blocked", "pending"))
+            or status["task"] or status["paused"] or status["running"]):
+        return
+    current = state["config"]
     head = _git(room.root, "rev-parse", "refs/heads/" + current["target"]).decode("ascii").strip()
     if head != (room.d.get("team_scan") or current["brief"].get("commit")):
         try:
