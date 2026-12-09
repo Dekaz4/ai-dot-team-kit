@@ -155,10 +155,40 @@ PROVIDER_TIER_MODELS = {
         "flagship": ["claude-3-7-sonnet-latest"],
     },
     "openrouter": {
-        "nano": ["google/gemma-3-27b-it:free", "openrouter/free"],
-        "mini": ["qwen/qwen3-coder:free", "meta-llama/llama-3.3-70b-instruct:free", "openrouter/free"],
-        "reasoning": ["deepseek/deepseek-r1-0528:free", "qwen/qwen3-coder:free", "openrouter/free"],
-        "flagship": ["qwen/qwen3-coder:free", "meta-llama/llama-3.3-70b-instruct:free", "openrouter/free"],
+        "nano": [
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "meta/muse-ember-1.1:free",
+            "particle-ai/particle-1:free",
+            "google/gemma-4-26b-a4b-it:free",
+            "openrouter/free",
+        ],
+        "worker": [
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "meta/muse-ember-1.1:free",
+            "particle-ai/particle-1:free",
+            "google/gemma-4-26b-a4b-it:free",
+            "openrouter/free",
+        ],
+        "mini": [
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "meta/muse-ember-1.1:free",
+            "google/gemma-4-31b-it:free",
+            "openrouter/free",
+        ],
+        "reasoning": [
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "recursive/flint-v1.1:free",
+            "google/gemma-4-31b-it:free",
+            "openrouter/free",
+        ],
+        "flagship": [
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "google/gemma-4-31b-it:free",
+            "openrouter/free",
+        ],
     },
 }
 
@@ -173,6 +203,15 @@ _TECH_CODE_RE = re.compile(
     r"traceback|exception|valueerror|typeerror|test|unittest|pytest|implementa\w*|programa\w*|"
     r"corrige|arregla|optimiza|valida\w*|revisa\w*)\b)"
 )
+
+
+def master_model_for(provider):
+    """Return the flagship architect model for MASTER IA in the selected studio mode."""
+    p = (provider or "openai").strip().lower()
+    if p in ("openrouter", "free"):
+        return PROVIDER_TIER_MODELS["openrouter"]["flagship"][0]
+    tier_map = PROVIDER_TIER_MODELS.get(p) or PROVIDER_TIER_MODELS["openai"]
+    return (tier_map.get("flagship") or ["gpt-6.2-astra"])[0]
 
 
 def uses_max_completion_tokens(provider, model):
@@ -268,7 +307,9 @@ def select_route(
         or rejections > 0 or len(task_needs) > 1 or diff_len > 6500
         or not scoped and (project_complexity == "high" or project_risk == "high" or source_len > 16000)
     )
-    is_openai = provider == "openai"
+    eff_provider = "openrouter" if provider == "free" else provider
+    is_openai = eff_provider == "openai"
+    is_cascade_provider = eff_provider in ("openai", "openrouter")
 
     # 1. Determine functional tier & token budget
     if consult_step is not None:
@@ -289,15 +330,15 @@ def select_route(
                 tier, effort, reason = "mini", "low", "Auto · comparación de mejoras"
         cap = consultation_output_cap(provider, consult_step, candidate_count)
     elif phase == "execute":
-        # Speculative Cascade: always try gpt-6-luna first when guided by WorkSpec / Paperclip;
-        # escalate to gpt-6.2-sol ONLY after a local check failure or QA rejection (and flagship on 2+ failures).
-        if (has_work_spec or paperclip_worker) and is_openai:
+        # Speculative Cascade (identical across OpenAI GPT-6 & OpenRouter :free):
+        # 1st attempt ALWAYS fast worker; escalate ONLY after local check failure or QA rejection.
+        if (has_work_spec or paperclip_worker) and is_cascade_provider:
             if rejections == 0:
-                tier, cap, effort, hist, reason = "worker", 3200, "low", 4, "Cascada · gpt-6-luna (1er intento guiado)"
+                tier, cap, effort, hist, reason = "worker", 3200, "low", 4, "Cascada · 1er intento rápido guiado"
             elif rejections == 1:
-                tier, cap, effort, hist, reason = "mini", 4096, "medium", 8, "Cascada · escalado a Sol tras fallo previo"
+                tier, cap, effort, hist, reason = "mini", 4096, "medium", 8, "Cascada · escalado tras fallo previo"
             else:
-                tier, cap, effort, hist, reason = "flagship", 4096, "medium", 12, "Cascada · rescate Astra tras 2 fallos"
+                tier, cap, effort, hist, reason = "flagship", 4096, "medium", 12, "Cascada · rescate flagship tras 2 fallos"
         else:
             complex_edit = advanced if is_openai else rejections > 0 or source_len > 16000
             if complex_edit:
@@ -305,26 +346,26 @@ def select_route(
             else:
                 tier, cap, effort, hist, reason = "mini", 3000, "low", 10, "Auto · edición código"
     elif phase == "verify":
-        # QA Risk Semaphore: MASTER IA marks risk='normal'|'high'.
-        # normal -> gpt-6-luna; high (or post-rejection) -> gpt-6.2-sol (or Astra on critical security/large high-risk diff).
+        # QA Risk Semaphore (identical across OpenAI GPT-6 & OpenRouter :free):
+        # normal -> fast worker; high (or post-rejection) -> mini / reasoning flagship.
         is_high_risk = str(work_spec_risk or "normal").lower() == "high"
-        if paperclip_worker and is_openai:
+        if paperclip_worker and is_cascade_provider:
             if is_high_risk or rejections > 0 or diff_len > 4500 or profile in ("security", "architecture"):
                 if (is_high_risk and (profile in ("security", "architecture") or diff_len > 6500)) or rejections > 1:
-                    tier, cap, effort, hist, reason = "reasoning", 2400, "medium", 10, "Semáforo QA · riesgo crítico (Astra)"
+                    tier, cap, effort, hist, reason = "reasoning", 2400, "medium", 10, "Semáforo QA · riesgo crítico"
                 else:
-                    tier, cap, effort, hist, reason = "mini", 2000, "medium", 10, "Semáforo QA · riesgo alto (Sol)"
+                    tier, cap, effort, hist, reason = "mini", 2000, "medium", 10, "Semáforo QA · riesgo alto"
             else:
-                tier, cap, effort, hist, reason = "worker", 1500, "low", 6, "Semáforo QA · riesgo normal (Luna)"
+                tier, cap, effort, hist, reason = "worker", 1500, "low", 6, "Semáforo QA · riesgo normal"
         else:
             complex_review = advanced if is_openai else diff_len > 2800 or rejections > 0 or profile in ("security", "architecture")
             if complex_review:
                 tier, cap, effort, hist, reason = "reasoning", 2200, "medium", 10, "Auto · auditoría QA"
             else:
                 tier, cap, effort, hist, reason = "mini", 1500, "low", 8, "Auto · revisión diff"
-    elif phase == "advice" and is_openai:
+    elif phase == "advice" and is_cascade_provider:
         if paperclip_worker:
-            tier, cap, effort, hist, reason = "worker", 1200, "low", 0, "Auto · conversación/consulta en Luna"
+            tier, cap, effort, hist, reason = "worker", 1200, "low", 0, "Auto · conversación/consulta rápida"
         elif advanced:
             tier, cap, effort, hist, reason = "reasoning", 2400, "medium", 0, "Auto · diagnóstico especializado"
         else:
@@ -344,10 +385,10 @@ def select_route(
             if pol["base_tier"] == "nano" and not has_attachments:
                 tier, cap, effort, hist, reason = "nano", 700, "minimal", 8, "Auto · síntesis rápida"
             else:
-                tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_openai) else "mini"), 1100, "low", 10, "Auto · tarea técnica"
+                tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_cascade_provider) else "mini"), 1100, "low", 10, "Auto · tarea técnica"
         else:
             # Short, conversational, greeting, status check, or coordination
-            tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_openai) else "nano"), 550, "minimal", 6, "Auto · charla ligera"
+            tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_cascade_provider) else "nano"), 550, "minimal", 6, "Auto · charla ligera"
 
     # Reasoning and visible text share the response allowance. Leave room for
     # the patch on small budgets instead of raising the user's output ceiling.
@@ -362,7 +403,7 @@ def select_route(
         candidates = [chosen]
         reason = "Modelo fijo"
     else:
-        tier_map = PROVIDER_TIER_MODELS.get(provider, {})
+        tier_map = PROVIDER_TIER_MODELS.get(eff_provider, {})
         candidates = list(tier_map.get(tier) or [requested_model or "auto"])
 
     return {

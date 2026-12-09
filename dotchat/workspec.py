@@ -384,17 +384,18 @@ def compile_work_spec_with_master(room, *, paths, title, criteria, user_text="",
         "team_notes": [{"author": r.get("agent"), "text": (r.get("text") or "")[:260]} for r in (replies or [])[-4:]],
         "file_context": file_previews,
     }
+    master_model = engine.room_master_model(room)
     try:
         resp = hclient.chat_completion(
             run_id,
-            MASTER_MODEL,
+            master_model,
             [{"role": "system", "content": sys_prompt}, {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)}],
             max_tokens=850,
             reasoning_effort="medium",
             idempotency_key=run_id,
             toolsets=[],
         )
-        engine.record_run_cost(room, run_id, resp.get("usage"), model=engine._hermes_model(resp, MASTER_MODEL))
+        engine.record_run_cost(room, run_id, resp.get("usage"), model=engine._hermes_model(resp, master_model))
         parsed = chat_dialogue._parse_json_lenient((resp.get("text") or "").strip())
         if not isinstance(parsed, dict) or not isinstance(parsed.get("exact_changes"), list) or not parsed.get("exact_changes"):
             return base_spec
@@ -410,7 +411,7 @@ def compile_work_spec_with_master(room, *, paths, title, criteria, user_text="",
 
         spec = dict(base_spec)
         spec["mode"] = "master_architect"
-        spec["model"] = engine._hermes_model(resp, MASTER_MODEL)
+        spec["model"] = engine._hermes_model(resp, master_model)
         raw_risk = str(parsed.get("risk") or "").strip().lower()
         spec["risk"] = "high" if (raw_risk == "high" or base_spec.get("risk") == "high") else "normal"
         spec["files_scope"] = merged_paths[:5]

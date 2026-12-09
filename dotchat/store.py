@@ -274,7 +274,7 @@ class StoreDB:
         if any(k in updates and updates[k] != prefs.get(k) for k in ("free_primary", "free_model")):
             check(not any(self.members[mid]["provider"] == "free" for mid in self.assigned_members()),
                   "Cambia la conexión gratuita cuando termine la tarea que la usa.")
-        if "default_provider" in updates and updates["default_provider"] in ("auto", "openai", "free", "gemini", "groq", "deepseek", "anthropic", "ollama"):
+        if "default_provider" in updates and updates["default_provider"] in ("auto", "openai", "openrouter", "free", "gemini", "groq", "deepseek", "anthropic", "ollama"):
             prefs["default_provider"] = updates["default_provider"]
         if "free_primary" in updates and updates["free_primary"] in ("openrouter", "gemini", "groq", "ollama"):
             prefs["free_primary"] = updates["free_primary"]

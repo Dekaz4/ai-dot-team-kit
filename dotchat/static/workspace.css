@@ -927,6 +927,16 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 .provider-card { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; margin-bottom: 9px; background: var(--sidebar-bg); }
 .provider-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
 .provider-title { font-weight: 750; font-size: 13.5px; display: flex; align-items: center; gap: 7px; }
+.mode-switch-group { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+.mode-switch-group button { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 7.5px 12px; }
+.btn-free-mode {
+  border: 1px solid rgba(16, 185, 129, 0.45); border-radius: 8px; padding: 8px 13px;
+  background: linear-gradient(135deg, #059669 0%, #0d9488 100%); color: #fff;
+  font-weight: 650; font-size: 12px; cursor: pointer; box-shadow: 0 2px 8px rgba(5, 150, 105, 0.22);
+  transition: transform 0.12s, filter 0.14s;
+}
+.btn-free-mode:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.06); }
+.mode-btn-active { outline: 2px solid var(--ink); outline-offset: 2px; }
 .badge-free { font-size: 10px; font-weight: 750; padding: 2px 8px; border-radius: 999px; background: rgba(16, 185, 129, 0.14); color: #059669; }
 .badge-paid { font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
 .template-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-bottom: 13px; }

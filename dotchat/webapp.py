@@ -1345,6 +1345,15 @@ def make_handler(backend, html_renderer):
                     if p == "/api/prefs":
                         was_delegated = backend.db.get_prefs().get("delegated") is True
                         prefs = backend.db.set_prefs(**body)
+                        if "default_provider" in body and prefs.get("default_provider") in ("openai", "openrouter", "free"):
+                            target_llm = "openrouter" if prefs["default_provider"] in ("openrouter", "free") else "openai"
+                            for rm in backend.db.rooms.values():
+                                if rm.engine() == "paperclip":
+                                    pc_rm = rm.d.setdefault("paperclip", {})
+                                    if pc_rm.get("llm_provider") != target_llm:
+                                        pc_rm["llm_provider"] = target_llm
+                                        pc_rm["team_synced"] = False
+                                        rm.save()
                         current = backend.db.rooms.get(body.get("room_id"))
                         if current and not was_delegated and prefs["delegated"] is True:
                             automation.accept_pending(current)
@@ -1358,13 +1367,48 @@ def make_handler(backend, html_renderer):
                         })
 
                     if p == "/api/agents/apply-all":
-                        prov = body.get("provider", "openai")
-                        mod = body.get("model", "auto")
-                        count = backend.db.apply_provider_to_all(prov, mod)
-                        for r_id in backend.db.rooms:
+                        from .router import select_route as _sel_route
+                        prov = (body.get("provider") or "openai").strip().lower()
+                        mod = (body.get("model") or "auto").strip() or "auto"
+                        if prov in ("openrouter", "free"):
+                            orkey, _, _ = backend.db.get_api_key("openrouter", "DEFAULT")
+                            check(bool(orkey), "Guarda primero tu clave gratuita de OpenRouter más abajo (es gratis, sin tarjeta) y vuelve a pulsar el botón.")
+                            target_prov = "openrouter"
+                            backend.db.set_prefs(default_provider="openrouter", free_primary="openrouter")
+                        else:
+                            target_prov = prov
+                            if prov == "openai":
+                                backend.db.set_prefs(default_provider="openai")
+                        count = backend.db.apply_provider_to_all(target_prov, mod)
+                        reconfigured_rooms = 0
+                        for r_id, rm in backend.db.rooms.items():
+                            if rm.engine() == "paperclip":
+                                pc_rm = rm.d.setdefault("paperclip", {})
+                                pc_rm["llm_provider"] = "openrouter" if target_prov == "openrouter" else "openai"
+                                for mp in ((pc_rm.get("agent_map") or {}), (pc_rm.get("specialist_profiles") or {})):
+                                    for entry in mp.values():
+                                        if not isinstance(entry, dict):
+                                            continue
+                                        entry["provider"] = pc_rm["llm_provider"]
+                                        entry["requested_model"] = mod
+                                        r_kind = entry.get("role_kind") or "execute"
+                                        entry["model"] = _sel_route(
+                                            provider=pc_rm["llm_provider"],
+                                            phase="advice" if r_kind == "specialist" else r_kind,
+                                            profile=entry.get("role_profile_id") or entry.get("profile_id") or "backend",
+                                            requested_model=mod,
+                                            paperclip_worker=True,
+                                        )["primary_model"]
+                                pc_rm["team_synced"] = False
+                                rm.save()
+                                reconfigured_rooms += 1
+                                if rm.engine_idle_check()[0]:
+                                    backend._drive_paperclip_async(rm, mode="sync")
                             backend.broadcast("room_update", {"room_id": r_id})
                         data = backend.bootstrap(backend.active_room_id)
                         data["updated_agents"] = count
+                        data["updated_rooms"] = reconfigured_rooms
+                        data["active_mode"] = target_prov
                         return self._json(data)
 
                     if p == "/api/connections":

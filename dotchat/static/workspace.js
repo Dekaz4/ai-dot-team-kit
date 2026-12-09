@@ -1904,6 +1904,18 @@ async function saveRoundLimits() {
 }
 
 /* Connections & Free Models Modal */
+function updateStudioModeBadge() {
+  const badge = document.getElementById("activeStudioModeBadge");
+  const btnOai = document.getElementById("btnApplyOpenAIAll");
+  const btnOr = document.getElementById("btnApplyOpenRouterFreeAll");
+  if (!badge) return;
+  const dp = (S.room?.paperclip?.llm_provider || S.prefs?.default_provider || "openai").toLowerCase();
+  const isFree = dp === "openrouter" || dp === "free" || dp === "auto";
+  badge.textContent = isFree ? "Activo: OpenRouter Gratis ($0)" : "Activo: OpenAI GPT-6 Auto";
+  if (btnOai) btnOai.classList[isFree ? "remove" : "add"]("mode-btn-active");
+  if (btnOr) btnOr.classList[isFree ? "add" : "remove"]("mode-btn-active");
+}
+
 async function openConnectionsModal() {
   openModal("modalConnections");
   try {
@@ -1917,6 +1929,7 @@ async function openConnectionsModal() {
     document.getElementById("prefAutonomousCycles").value = String(S.prefs.autonomous_cycles ?? -1);
     document.getElementById("prefAutoWork").checked = S.prefs.auto_work !== false;
     document.getElementById("prefDelegated").checked = S.prefs.delegated === true;
+    updateStudioModeBadge();
     renderConnectionsList();
   } catch (e) { toast(e.message, true); }
 }
@@ -2376,15 +2389,37 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("agProvider").onchange = onAgentProviderChange;
   document.getElementById("agModel").oninput = e => { e.target.dataset.autoSet = "0"; showAgentAssignment(); };
 
-  document.getElementById("btnApplyOpenAIAll").onclick = async () => {
+  async function applyGlobalStudioMode(provider, btnEl) {
+    if (btnEl) btnEl.disabled = true;
     try {
-      const data = await api("/api/agents/apply-all", { provider: "openai", model: "auto" });
+      const data = await api("/api/agents/apply-all", { provider, model: "auto" });
       S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
+      if (data.prefs) S.prefs = data.prefs;
+      if (data.preferred_provider) S.preferred_provider = data.preferred_provider;
       if (data.budget) S.budget = data.budget;
+      const sel = document.getElementById("prefDefaultProvider");
+      if (sel && S.prefs?.default_provider) sel.value = S.prefs.default_provider;
+      updateStudioModeBadge();
       renderSidebar(); renderRoom(false);
-      toast(`✅ ${data.updated_agents} agentes configurados en OpenAI Smart Auto`);
-    } catch (e) { toast(e.message, true); }
-  };
+      if (provider === "openrouter") {
+        toast(`Estudio reconfigurado en OpenRouter Gratis ($0) · ${data.updated_agents} agentes y ${data.updated_rooms || 0} salas en cascada :free`);
+      } else {
+        toast(`Estudio reconfigurado en OpenAI GPT-6 Auto · ${data.updated_agents} agentes y ${data.updated_rooms || 0} salas (Luna · Sol · Astra)`);
+      }
+    } catch (e) {
+      toast(e.message, true);
+      if (provider === "openrouter") {
+        const keyInput = document.getElementById("key-openrouter");
+        if (keyInput) { keyInput.scrollIntoView({ behavior: "smooth", block: "center" }); keyInput.focus(); }
+      }
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  document.getElementById("btnApplyOpenAIAll").onclick = e => applyGlobalStudioMode("openai", e.currentTarget);
+  const btnOrFree = document.getElementById("btnApplyOpenRouterFreeAll");
+  if (btnOrFree) btnOrFree.onclick = e => applyGlobalStudioMode("openrouter", e.currentTarget);
 
   document.getElementById("btnSavePrefs").onclick = async () => {
     try {

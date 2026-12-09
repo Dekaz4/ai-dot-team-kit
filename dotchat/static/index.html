@@ -39,6 +39,7 @@
   <symbol id="i-trophy" viewBox="0 0 24 24"><path d="M8 4h8v5a4 4 0 0 1-8 0V4Z"/><path d="M8 6H5a2 2 0 0 0 0 4h3m8-4h3a2 2 0 0 1 0 4h-3M12 13v4m-4 3h8"/></symbol>
   <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
   <symbol id="i-clip" viewBox="0 0 24 24"><path d="m21.4 11.1-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8l8.5-8.5a3.7 3.7 0 1 1 5.2 5.2l-8.5 8.5a1.8 1.8 0 0 1-2.6-2.6l7.8-7.8"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.1 5.4L19.5 10.5l-5.4 2.1L12 18l-2.1-5.4L4.5 10.5l5.4-2.1L12 3Z"/><path d="m19 16 1 2.2 2.2 1-2.2 1-1 2.2-1-2.2-2.2-1 2.2-1 1-2.2Z"/></symbol>
 </defs></svg>
 <div class="app-shell">
   <aside class="sidebar" id="projectSidebar" aria-label="Proyectos">
@@ -237,19 +238,26 @@
     </div>
     <div class="modal-body">
       <div class="provider-card" style="background:var(--accent-soft);border-color:var(--accent)">
-        <div class="provider-head">
-          <div class="provider-title">Modelo por defecto</div>
-          <button class="btn-primary" id="btnApplyOpenAIAll" title="Configura todos tus agentes existentes en OpenAI con selección automática de modelo">⚡ Activar OpenAI Auto en todos los agentes</button>
+        <div class="provider-head" style="flex-wrap:wrap;gap:8px">
+          <div class="provider-title">
+            <span>Modo global del estudio</span>
+            <span class="chip-api-tag" id="activeStudioModeBadge">OpenAI Auto</span>
+          </div>
+          <div class="mode-switch-group">
+            <button class="btn-primary" id="btnApplyOpenAIAll" title="Reconfigura MASTER IA, salas y agentes en la cascada GPT-6 (Luna -> Sol -> Astra)"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Activar OpenAI Auto en todos los agentes</button>
+            <button class="btn-free-mode" id="btnApplyOpenRouterFreeAll" title="Reconfigura MASTER IA, salas y agentes en modelos 100% gratuitos (:free) de OpenRouter con la misma cascada y coste $0"><svg class="ui-icon" aria-hidden="true"><use href="#i-spark"/></svg> Activar OpenRouter Gratis ($0) en todos</button>
+          </div>
         </div>
         <p style="font-size:12.6px;margin:6px 0 10px;line-height:1.45">
-          El modelo <strong>auto</strong> se elige según la tarea y el proveedor de cada agente. Una conexión de pago puede generar costes.
+          Un clic reconfigura <strong>MASTER IA, todas las salas y todos los agentes</strong> manteniendo la misma arquitectura (WorkSpec + cascada rápida + semáforo de riesgo QA + failover automático).
         </p>
         <div style="margin-bottom:10px">
           <div class="field" style="margin:0">
             <label>Modo por defecto al crear agentes</label>
             <select id="prefDefaultProvider">
+              <option value="openai">OpenAI Auto · Cascada GPT-6 (Luna, Sol y Astra)</option>
+              <option value="openrouter">OpenRouter Gratis Auto · Cascada :free ($0)</option>
               <option value="auto">Automático (modo Gratis)</option>
-              <option value="openai">OpenAI Auto · Luna, Sol y Astra</option>
               <option value="free">Gratuito por defecto (Auto-Fallback $0)</option>
               <option value="gemini">Google Gemini Smart Auto</option>
               <option value="deepseek">DeepSeek Smart Auto</option>

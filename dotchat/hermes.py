@@ -133,6 +133,7 @@ def _opener():
 
 class HermesClient:
     """HTTP client for Hermes Agent API server (health, capabilities, models, per-run executions)."""
+    provider_label = "hermes"
 
     def __init__(self, base_url="http://127.0.0.1:8642", api_key="", timeout=30.0):
         self.base_url = validate_private_hermes_url(base_url)
@@ -491,6 +492,299 @@ class HermesClient:
             idempotency_key=f"cancel:{run_id}",
         )
         return self._normalize_run_response(resp, fallback_run_id=run_id)
+
+
+_OR_FREE_CACHE = {}
+_OR_FREE_CACHE_TTL = 600.0
+_OR_BACKUP_FREE_MODELS = (
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "meta/muse-ember-1.1:free",
+    "particle-ai/particle-1:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "recursive/flint-v1.1:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "openrouter/free",
+)
+
+
+def ensure_openrouter_free_model(model):
+    """Guarantee $0.00 spend by mapping any non-free model ID onto the corresponding OpenRouter :free tier."""
+    m = (model or "").strip()
+    low = m.lower()
+    if low == "openrouter/free" or low.endswith(":free"):
+        return m
+    if any(k in low for k in ("astra", "sol", "pro", "ultra", "reason", "o3", "o4", "gpt-5", "sonnet")):
+        if "mini" not in low and "nano" not in low and "luna" not in low:
+            return "nvidia/nemotron-3-ultra-550b-a55b:free"
+    return "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+
+
+class OpenRouterFreeClient:
+    """Drop-in HermesClient adapter driving OpenRouter strictly on $0.00 :free models with automatic 429 failover & SSE."""
+    provider_label = "openrouter"
+
+    def __init__(self, api_key="", base_url="https://openrouter.ai/api/v1", timeout=45.0):
+        clean = validate_service_url(base_url or "https://openrouter.ai/api/v1", allow_private_http=True).rstrip("/")
+        if clean.endswith("/chat/completions"):
+            clean = clean[:-len("/chat/completions")]
+        self.base_url = clean
+        self.api_key = (api_key or "").strip()
+        self.timeout = float(timeout)
+        self._runs = {}
+
+    def _headers(self, *, stream=False, idempotency_key=""):
+        if not self.api_key:
+            raise HermesError("auth", "Configura tu clave gratuita de OpenRouter en Conexiones (sin tarjeta) o OPENROUTER_API_KEY.")
+        headers = {
+            "Accept": "text/event-stream" if stream else "application/json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            "HTTP-Referer": "http://127.0.0.1",
+            "X-Title": "Dot Chat Studio",
+            "User-Agent": "DotChat-OpenRouterFree/1.5",
+        }
+        if idempotency_key:
+            headers["Idempotency-Key"] = str(idempotency_key)
+        return headers
+
+    def health(self):
+        return {"status": "ok", "service": "openrouter-free", "free_only": True}
+
+    def capabilities(self):
+        return {"tools": ["read_only", "propose_patch"], "session_key_strategy": "run", "free_only": True}
+
+    def models(self, *, force=False):
+        now = time.monotonic()
+        cached = _OR_FREE_CACHE.get(self.base_url)
+        if not force and cached and (now - cached[0]) < _OR_FREE_CACHE_TTL:
+            return list(cached[1])
+        req = urllib.request.Request(self.base_url + "/models", headers={"Accept": "application/json", "User-Agent": "DotChat/1.5"})
+        discovered = []
+        try:
+            with _opener().open(req, timeout=8.0) as resp:
+                data = json.loads(resp.read(3 * 1024 * 1024).decode("utf-8", "replace"))
+            for item in (data.get("data") or []):
+                mid = item.get("id") if isinstance(item, dict) else str(item)
+                if isinstance(mid, str) and (mid == "openrouter/free" or mid.endswith(":free")):
+                    if "lightning:free" not in mid and not mid.startswith("~"):
+                        discovered.append(mid)
+        except Exception:
+            pass
+        ordered = []
+        for m in (*_OR_BACKUP_FREE_MODELS, *discovered):
+            if m not in ordered:
+                ordered.append(m)
+        _OR_FREE_CACHE[self.base_url] = (now, ordered)
+        return list(ordered)
+
+    def verify(self, *, required_model=None, required_tools=None):
+        _ = required_tools
+        if not self.api_key:
+            raise HermesError("auth", "Falta la clave gratuita de OpenRouter.")
+        models = self.models(force=True)
+        return {
+            "ok": True,
+            "base_url": self.base_url,
+            "health": self.health(),
+            "capabilities": self.capabilities(),
+            "models": models,
+            "session_key_strategy": "run",
+            "kanban_disabled": True,
+        }
+
+    def _candidate_chain(self, primary_model):
+        first = ensure_openrouter_free_model(primary_model)
+        chain = [first]
+        # Keep flagship backups ahead when primary is the 550B architect/high-risk model
+        is_heavy = "ultra-550b" in first
+        backups = (
+            ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "recursive/flint-v1.1:free", "meta/muse-ember-1.1:free", "particle-ai/particle-1:free", "google/gemma-4-31b-it:free", "openrouter/free")
+            if is_heavy else _OR_BACKUP_FREE_MODELS
+        )
+        for cand in backups:
+            if cand not in chain:
+                chain.append(cand)
+        return chain[:6]
+
+    def _call_single_candidate(self, candidate, messages, *, max_tokens, reasoning_effort, run_id, idempotency_key, on_delta=None):
+        eff_max = max(int(max_tokens) + 350, 650)
+        eff_effort = "low" if reasoning_effort in (None, "", "minimal") else str(reasoning_effort)
+        payload = {
+            "model": candidate,
+            "messages": messages,
+            "max_tokens": eff_max,
+            "reasoning": {"effort": eff_effort},
+        }
+        if on_delta:
+            stream_payload = dict(payload, stream=True)
+            req = urllib.request.Request(
+                self.base_url + "/chat/completions",
+                data=json.dumps(stream_payload, ensure_ascii=False).encode("utf-8"),
+                headers=self._headers(stream=True, idempotency_key=idempotency_key),
+                method="POST",
+            )
+            with _opener().open(req, timeout=self.timeout) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" not in ctype:
+                    raw = resp.read(2 * 1024 * 1024).decode("utf-8", "replace")
+                    data = json.loads(raw) if raw.strip() else {}
+                    return self._parse_non_stream(data, run_id, candidate)
+                parts = []
+                finish = "stop"
+                usage = {}
+                actual_model = candidate
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    chunk = line[5:].strip()
+                    if chunk == "[DONE]":
+                        break
+                    if not chunk:
+                        continue
+                    try:
+                        evt = json.loads(chunk)
+                    except Exception:
+                        continue
+                    if not isinstance(evt, dict):
+                        continue
+                    if evt.get("error"):
+                        err = evt["error"]
+                        code = int((err.get("code") if isinstance(err, dict) else 0) or 502)
+                        raise HermesError("quota" if code in (402, 429) else "unknown", f"Error en stream ({code})", run_id=run_id, status=code)
+                    if isinstance(evt.get("model"), str) and evt["model"]:
+                        actual_model = evt["model"]
+                    if isinstance(evt.get("usage"), dict):
+                        usage = dict(evt["usage"])
+                    ch = (evt.get("choices") or [{}])[0] or {}
+                    delta = (ch.get("delta") or {}).get("content") or ""
+                    if delta:
+                        parts.append(delta)
+                        on_delta(delta, "".join(parts))
+                    if ch.get("finish_reason"):
+                        finish = ch["finish_reason"]
+                usage["cost_usd"] = 0.0
+                return {
+                    "run_id": run_id,
+                    "state": "completed",
+                    "finish_reason": finish or "stop",
+                    "text": "".join(parts),
+                    "usage": usage,
+                    "model": actual_model,
+                }
+
+        req = urllib.request.Request(
+            self.base_url + "/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=self._headers(stream=False, idempotency_key=idempotency_key),
+            method="POST",
+        )
+        with _opener().open(req, timeout=self.timeout) as resp:
+            raw = resp.read(2 * 1024 * 1024).decode("utf-8", "replace")
+        data = json.loads(raw) if raw.strip() else {}
+        return self._parse_non_stream(data, run_id, candidate)
+
+    def _parse_non_stream(self, data, run_id, fallback_model):
+        if not isinstance(data, dict):
+            raise HermesError("invalid", "OpenRouter devolvió un formato inesperado.", run_id=run_id)
+        if data.get("error"):
+            err = data["error"]
+            code = int((err.get("code") if isinstance(err, dict) else 0) or 502)
+            raise HermesError("quota" if code in (402, 429) else "unknown", str(err)[:200], run_id=run_id, status=code)
+        choices = data.get("choices") or []
+        text = ""
+        finish = "stop"
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            text = msg.get("content") or ""
+            finish = choices[0].get("finish_reason") or "stop"
+        usage = dict(data.get("usage") or {})
+        usage["cost_usd"] = 0.0
+        return {
+            "run_id": run_id,
+            "state": "completed",
+            "finish_reason": finish,
+            "text": text,
+            "usage": usage,
+            "model": data.get("model") or fallback_model,
+        }
+
+    def chat_completion(self, run_id, model, messages, *, max_tokens=1500, reasoning_effort=None, idempotency_key=None,
+                        toolsets=None, on_delta=None, fallback_runs=True):
+        _ = (toolsets, fallback_runs)
+        idem = str(idempotency_key or run_id)
+        chain = self._candidate_chain(model)
+        last_err = None
+        for idx, candidate in enumerate(chain):
+            try:
+                res = self._call_single_candidate(
+                    candidate,
+                    messages,
+                    max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
+                    run_id=run_id,
+                    idempotency_key=f"{idem}:{idx}" if idx else idem,
+                    on_delta=on_delta,
+                )
+                if (res.get("text") or "").strip():
+                    self._runs[run_id] = dict(res)
+                    if len(self._runs) > 120:
+                        del self._runs[next(iter(self._runs))]
+                    return res
+                last_err = HermesError("empty", f"El modelo gratuito {candidate} agotó tokens de razonamiento sin texto visible.", run_id=run_id)
+            except HermesError as exc:
+                if exc.kind == "auth":
+                    raise
+                last_err = exc
+                continue
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                if code in (401, 403):
+                    raise HermesError("auth", "OpenRouter rechazó la API key. Comprueba tu clave gratuita en Conexiones.", run_id=run_id, status=code) from None
+                # 429 rate-limit, 404 retired free model, 400/422 param mismatch or 5xx upstream -> hop immediately to next :free model!
+                last_err = HermesError(
+                    "quota" if code in (402, 429) else "unknown",
+                    f"OpenRouter ({candidate}) devolvió HTTP {code}.",
+                    run_id=run_id,
+                    status=code,
+                )
+                continue
+            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, HTTPException) as exc:
+                last_err = HermesError("timeout", f"Tiempo agotado en modelo gratuito {candidate}: {exc}", run_id=run_id)
+                continue
+        if last_err is not None:
+            raise last_err
+        raise HermesError("unknown", "Ningún modelo gratuito de OpenRouter respondió en este turno.", run_id=run_id)
+
+    def start_run(self, run_id, model, messages, policy, *, max_tokens=1500, idempotency_key=None, reasoning_effort=None, metadata=None):
+        _ = metadata
+        if not isinstance(policy, dict) or policy.get("session_key_strategy") != "run":
+            raise HermesError("permission", "La ejecución exige aislamiento por turno (sessionKeyStrategy=run).", run_id=run_id)
+        return self.chat_completion(
+            run_id,
+            model,
+            messages,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            idempotency_key=idempotency_key or run_id,
+            toolsets=[],
+        )
+
+    def get_run(self, run_id):
+        if run_id in self._runs:
+            return dict(self._runs[run_id])
+        raise HermesError("not_found", f"Turno no encontrado ({run_id}).", run_id=run_id, status=404)
+
+    def cancel_run(self, run_id, reason="cancelled"):
+        _ = reason
+        if run_id in self._runs:
+            self._runs[run_id]["state"] = "cancelled"
+        return {"run_id": run_id, "state": "cancelled"}
 
 
 def _normalize_patch_edits(raw_edits, base_text=None):

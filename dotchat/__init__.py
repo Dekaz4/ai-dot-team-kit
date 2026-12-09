@@ -1,2 +1,2 @@
 """Cliente de escritorio opcional de AI Dot Team Kit."""
-__version__ = "1.4.0"
+__version__ = "1.5.0"

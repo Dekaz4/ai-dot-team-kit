@@ -479,6 +479,132 @@ assert.match(feedHtml, /Probar en vivo/);
         proc = subprocess.run(["node", "-"], input=js_test.encode("utf-8"), capture_output=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
 
+    def test_one_click_openrouter_free_reconfigures_everything_with_identical_cascade_and_429_failover(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import urllib.request
+        from dotchat import webapp
+        from dotchat.hermes import OpenRouterFreeClient
+        from dotchat.web_assets import render_html
+
+        # 1. Start mock OpenRouter :free server that returns 429 on 1st model and succeeds on 2nd :free model!
+        or_calls = []
+
+        class MockORHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path.endswith("/models"):
+                    raw = json.dumps({"data": [
+                        {"id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"},
+                        {"id": "meta/muse-ember-1.1:free"},
+                        {"id": "nvidia/nemotron-3-ultra-550b-a55b:free"},
+                        {"id": "openrouter/free"},
+                    ]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(ln).decode("utf-8"))
+                mod = body.get("model", "")
+                or_calls.append(mod)
+                # Strictly verify every single call is a $0 :free model!
+                assert mod == "openrouter/free" or mod.endswith(":free"), f"Non-free model called: {mod}"
+                if len(or_calls) == 1:
+                    err = json.dumps({"error": {"message": "Temporarily rate-limited upstream", "code": 429}}).encode("utf-8")
+                    self.send_response(429)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                resp = json.dumps({
+                    "model": mod,
+                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
+                        "text": "Cambio aplicado con modelo gratuito tras failover automático.",
+                        "path": "app.py",
+                        "base_sha": git(self.server.repo, "rev-parse", "HEAD"),
+                        "edits": [{"search": "return 'hola ' + name", "replace": "return 'hola gratis ' + name"}],
+                    })}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        or_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockORHandler)
+        or_srv.repo = self.repo
+        threading.Thread(target=or_srv.serve_forever, daemon=True).start()
+        or_url = f"http://127.0.0.1:{or_srv.server_address[1]}/api/v1"
+        self.db.set_api_key("openrouter", "sk-or-test-free-key", custom_url=or_url)
+
+        backend = webapp.ChatBackend(self.db, auto_shutdown=False)
+        app_srv = webapp._DesktopHTTPServer(("127.0.0.1", 0), webapp.make_handler(backend, render_html))
+        threading.Thread(target=app_srv.serve_forever, daemon=True).start()
+        app_url = f"http://127.0.0.1:{app_srv.server_address[1]}"
+        try:
+            def post_app(path, payload):
+                req = urllib.request.Request(
+                    app_url + path,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-DotChat-Token": backend.token},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            # 2. Click 'Activar OpenRouter Gratis ($0) en todos' -> 1 click reconfigures prefs, roster & Paperclip room!
+            switched = post_app("/api/agents/apply-all", {"provider": "openrouter", "model": "auto"})
+            self.assertEqual(switched["active_mode"], "openrouter")
+            self.assertEqual(self.db.get_prefs()["default_provider"], "openrouter")
+            self.assertEqual(engine.room_llm_provider(self.room), "openrouter")
+            self.assertEqual(engine.room_master_model(self.room), "nvidia/nemotron-3-ultra-550b-a55b:free")
+            self.assertTrue(all(m["provider"] == "openrouter" and m["model"] == "auto" for m in self.db.members.values()))
+            for prof in self.room.d["paperclip"]["agent_map"].values():
+                self.assertEqual(prof["provider"], "openrouter")
+                self.assertTrue(prof["model"].endswith(":free") or prof["model"] == "openrouter/free")
+
+            # Verify identical cascade + QA risk semaphore on OpenRouter :free!
+            r_exec1 = router.select_route(provider="openrouter", phase="execute", has_work_spec=True, rejections=0)
+            r_exec2 = router.select_route(provider="openrouter", phase="execute", has_work_spec=True, rejections=1)
+            r_qa_hi = router.select_route(provider="openrouter", phase="verify", paperclip_worker=True, work_spec_risk="high")
+            self.assertEqual(r_exec1["primary_model"], "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free")
+            self.assertEqual(r_exec2["primary_model"], "nvidia/nemotron-3-ultra-550b-a55b:free")
+            self.assertEqual(r_qa_hi["primary_model"], "nvidia/nemotron-3-ultra-550b-a55b:free")
+
+            # 3. Execute a real Paperclip turn in OpenRouter Free mode -> survives HTTP 429 via automatic :free failover at $0.00!
+            _, hclient = engine.make_clients(self.room)
+            self.assertIsInstance(hclient, OpenRouterFreeClient)
+            engine.submit_request(self.room, title="Saludo gratuito", criteria=["Usar hola gratis"], path="app.py")
+            turn_res = engine.run_next_turn(self.room)
+            self.assertTrue(turn_res["accepted"])
+            self.assertGreaterEqual(len(or_calls), 2)  # Candidate 1 hit 429 -> Candidate 2 succeeded!
+            self.assertEqual(self.room.d["paperclip"]["accounted_runs"][turn_res["delivery"]["run_id"]]["usd"], 0.0)
+
+            # 4. Click 'Activar OpenAI Auto en todos' -> 1 click switches everything cleanly back to GPT-6 Luna/Sol/Astra!
+            back = post_app("/api/agents/apply-all", {"provider": "openai", "model": "auto"})
+            self.assertEqual(back["active_mode"], "openai")
+            self.assertEqual(engine.room_llm_provider(self.room), "openai")
+            self.assertEqual(engine.room_master_model(self.room), "gpt-6.2-astra")
+            for prof in self.room.d["paperclip"]["agent_map"].values():
+                self.assertEqual(prof["model"], "gpt-6-luna")
+        finally:
+            backend.shutdown()
+            app_srv.shutdown()
+            app_srv.server_close()
+            or_srv.shutdown()
+            or_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

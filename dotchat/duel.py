@@ -139,17 +139,18 @@ def _compile_duel_specs(room, *, base_sha, paths, prompt, agent_a, agent_b, duel
     approach_a = default_goal_a[:200]
     approach_b = default_goal_b[:200]
 
+    master_model = engine.room_master_model(room)
     try:
         resp = hclient.chat_completion(
             plan_run_id,
-            MASTER_MODEL,
+            master_model,
             [{"role": "system", "content": sys_msg}, {"role": "user", "content": json.dumps(user_msg, ensure_ascii=False)}],
             max_tokens=750,
             reasoning_effort="medium",
             idempotency_key=plan_run_id,
             toolsets=[],
         )
-        engine.record_run_cost(room, plan_run_id, resp.get("usage"), model=engine._hermes_model(resp, MASTER_MODEL))
+        engine.record_run_cost(room, plan_run_id, resp.get("usage"), model=engine._hermes_model(resp, master_model))
         parsed = chat_dialogue._parse_json_lenient((resp.get("text") or "").strip())
         if isinstance(parsed, dict) and isinstance(parsed.get("option_a"), dict) and isinstance(parsed.get("option_b"), dict):
             pa, pb = parsed["option_a"], parsed["option_b"]
@@ -252,8 +253,9 @@ def run_duel(room, *, prompt="", path="", extra_paths=None, duel_offer=None, mes
                 raw_total += len(raw_c)
                 file_blocks.append(workspec.slice_file_for_executor(ap, raw_c, work_spec=spec, query_text=opt["approach"]))
 
+            room_prov = engine.room_llm_provider(room)
             route = select_route(
-                provider="openai",
+                provider=room_prov,
                 phase="execute",
                 profile=agent.get("role_profile_id") or agent.get("profile_id") or "frontend",
                 requested_model=agent.get("requested_model") or "auto",
@@ -382,7 +384,7 @@ def run_duel(room, *, prompt="", path="", extra_paths=None, duel_offer=None, mes
                     avatar=av,
                     color=col,
                     profile=role_label,
-                    provider="hermes",
+                    provider=getattr(hclient, "provider_label", "openrouter" if room_prov == "openrouter" else "hermes"),
                     model=model_used,
                     revision=applied["sha"],
                 )

@@ -18,13 +18,14 @@ from .gitops import git, list_tracked_files, source
 from .hermes import (
     HermesClient,
     HermesError,
+    OpenRouterFreeClient,
     assert_profile_permissions,
     execute_patch_locally,
     profile_policy,
     validate_private_hermes_url,
 )
 from .paperclip import MASTER_MODEL, PaperclipClient, PaperclipError, hermes_gateway_adapter_config
-from .router import estimate_cost_usd, select_route
+from .router import estimate_cost_usd, master_model_for, select_route
 from .store import check, default_paperclip_state, safe, uid
 from . import chat_dialogue, ideation, memory, teams, workspec
 
@@ -55,6 +56,32 @@ def _pc(room):
     return pc
 
 
+def room_llm_provider(room):
+    """Resolve active Studio LLM mode for this room ('openai' GPT-6 cascade or 'openrouter' $0 :free cascade)."""
+    pc = _pc(room)
+    explicit = (pc.get("llm_provider") or "").strip().lower()
+    if explicit in ("openrouter", "openai"):
+        return explicit
+    pref = (room.store.preferred_agent_provider() or "openai").strip().lower()
+    if pref == "openrouter" or (pref == "free" and room.store.get_prefs().get("free_primary", "openrouter") == "openrouter"):
+        return "openrouter"
+    return "openai"
+
+
+def room_master_model(room):
+    return master_model_for(room_llm_provider(room))
+
+
+def _private_hermes_adapter_url(room):
+    pc = _pc(room)
+    _, hurl, _ = room.store.get_api_key("hermes", "DEFAULT")
+    cand = pc.get("hermes_url") or hurl or "http://127.0.0.1:8642"
+    try:
+        return validate_private_hermes_url(cand)
+    except HermesError:
+        return "http://127.0.0.1:8642"
+
+
 def make_clients(room, *, paperclip_client=None, hermes_client=None):
     pc = _pc(room)
     if paperclip_client is None:
@@ -62,9 +89,13 @@ def make_clients(room, *, paperclip_client=None, hermes_client=None):
         base_url = pc.get("base_url") or purl or "http://127.0.0.1:3100"
         paperclip_client = PaperclipClient(base_url=base_url, api_key=pk)
     if hermes_client is None:
-        hk, hurl, _ = room.store.get_api_key("hermes", "DEFAULT")
-        h_base = pc.get("hermes_url") or hurl or "http://127.0.0.1:8642"
-        hermes_client = HermesClient(base_url=h_base, api_key=hk)
+        if room_llm_provider(room) == "openrouter":
+            orkey, orurl, _ = room.store.get_api_key("openrouter", "DEFAULT")
+            hermes_client = OpenRouterFreeClient(api_key=orkey, base_url=orurl or "https://openrouter.ai/api/v1")
+        else:
+            hk, hurl, _ = room.store.get_api_key("hermes", "DEFAULT")
+            h_base = pc.get("hermes_url") or hurl or "http://127.0.0.1:8642"
+            hermes_client = HermesClient(base_url=h_base, api_key=hk)
     return paperclip_client, hermes_client
 
 
@@ -292,12 +323,20 @@ def _roster_versions(room):
 
 def team_sync_needed(room):
     pc = _pc(room)
-    stale_auto_model = any(
-        isinstance(p, dict)
-        and (p.get("requested_model") or "auto").strip().lower() in ("auto", "smart")
-        and p.get("model") in ("gpt-6.2-sol", "gpt-5-mini")
-        for p in (pc.get("agent_map") or {}).values()
-    )
+    cur_prov = room_llm_provider(room)
+    stale_auto_model = False
+    for p in (pc.get("agent_map") or {}).values():
+        if not isinstance(p, dict):
+            continue
+        req = (p.get("requested_model") or "auto").strip().lower()
+        mod = str(p.get("model") or "")
+        if req in ("auto", "smart") and mod:
+            if cur_prov == "openrouter" and not (mod == "openrouter/free" or mod.endswith(":free")):
+                stale_auto_model = True
+                break
+            if cur_prov == "openai" and (mod in ("gpt-6.2-sol", "gpt-5-mini") or mod.endswith(":free") or mod == "openrouter/free"):
+                stale_auto_model = True
+                break
     return (not pc.get("team_synced") or pc.get("roster_versions") != _roster_versions(room)
             or bool(pc.get("project_id") and not pc.get("named_roster"))
             or stale_auto_model
@@ -307,9 +346,10 @@ def team_sync_needed(room):
 def configure_coordinator(room):
     check(room.engine() == "paperclip", "Selecciona una sala de Paperclip + Hermes.")
     pc = _pc(room)
-    pclient, hclient = make_clients(room)
+    pclient, _ = make_clients(room)
+    hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
     receipt = pclient.configure_dotchat_coordinator(company_id=pc.get("company_id", ""),
-                                                      hermes_url=hclient.base_url, hermes_key=hclient.api_key)
+                                                      hermes_url=_private_hermes_adapter_url(room), hermes_key=hk)
     pc["coordinator"] = receipt
     room.event("MASTER IA", f"Soy el agente principal de Paperclip. {receipt['assigned']} perfiles del equipo quedaron vinculados a la coordinación.",
                coordination=True, engine="paperclip")
@@ -420,25 +460,28 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
         responsibility = prof.get("responsibility", "")
         instructions = member.get("instructions", "") if member else previous_profile.get("instructions", "")
         requested_model = (member.get("model") if member else previous_profile.get("requested_model")) or "auto"
-        provider = (member if member else previous_profile).get("provider") or "openai"
+        room_prov = room_llm_provider(room)
+        provider = room_prov if requested_model.strip().lower() in ("auto", "smart") else ((member if member else previous_profile).get("provider") or room_prov)
         role_profile_id = prof.get("role_profile_id") or pid
-        route = select_route(provider="openai", phase="advice" if role_kind == "specialist" else role_kind,
+        route = select_route(provider=room_prov, phase="advice" if role_kind == "specialist" else role_kind,
                              profile=role_profile_id, requested_model=requested_model, paperclip_worker=True)
         model = route["primary_model"]
         policy = profile_policy(role_profile_id, role_kind=role_kind)
         runtime_instructions = _agent_instructions(role, responsibility, instructions, policy)
+        adapter_url = _private_hermes_adapter_url(room)
+        hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
         adapter_wire = hermes_gateway_adapter_config(
-            hclient.base_url,
+            adapter_url,
             model,
             policy,
             concurrency=1,
-            api_key=hclient.api_key,
+            api_key=hk if room_prov == "openai" else "",
             paperclip_url=pclient.base_url,
             instructions=runtime_instructions,
         )
         # Never persist raw apiKey in room.d; store redacted adapter metadata locally
         adapter_stored = hermes_gateway_adapter_config(
-            hclient.base_url,
+            adapter_url,
             model,
             policy,
             concurrency=1,
@@ -701,7 +744,9 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
     policy = profile_policy(key, role_kind="specialist")
     assert_profile_permissions(policy, "read")
 
-    route = select_route(provider="openai", phase="advice", profile=key, user_text=question,
+    room_prov = room_llm_provider(room)
+    prov_label = getattr(hclient, "provider_label", "openrouter" if room_prov == "openrouter" else "hermes")
+    route = select_route(provider=room_prov, phase="advice", profile=key, user_text=question,
                          requested_model=existing.get("requested_model") or "auto",
                          paperclip_worker=not coordinator)
     run_id = "spec-" + uid()[:12]
@@ -870,7 +915,7 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
         specialist_sources=list(sources),
         member="master-ia" if coordinator else existing.get("member_id"),
         profile=skill,
-        provider="hermes",
+        provider=prov_label,
         model=model,
         avatar=avatar,
         color=color,
@@ -896,6 +941,7 @@ def _resolve_roles(pc, *, path="", goal=""):
 
 
 def _prototype_author(room, pc, pclient, hclient):
+    _ = hclient
     profiles = pc.get("agent_map") or {}
     for entry in profiles.values():
         if entry.get("role_kind") == "execute" and (entry.get("role_profile_id") or entry.get("profile_id")) in ("frontend", "prototype-web"):
@@ -903,11 +949,14 @@ def _prototype_author(room, pc, pclient, hclient):
     profile = "prototype-web"
     policy = profile_policy(profile, "execute", ["prototype.html"])
     instructions = "Implementa un prototipo interactivo y usable en un HTML autónomo. Representa las hipótesis con datos de ejemplo; no añadas dependencias."
+    room_prov = room_llm_provider(room)
+    proto_model = select_route(provider=room_prov, phase="execute", profile="frontend", has_work_spec=True, paperclip_worker=True)["primary_model"]
+    hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
     spec = dict(profile_id=profile, role_profile_id="frontend", name="Vega Web", role="Prototipado web", role_kind="execute",
-                room_id=room.id, project_id=pc["project_id"], provider="openai", model="gpt-6-luna", requested_model="auto",
+                room_id=room.id, project_id=pc["project_id"], provider=room_prov, model=proto_model, requested_model="auto",
                 responsibility=instructions, skills=["frontend"],
-                **hermes_gateway_adapter_config(hclient.base_url, "gpt-6-luna", policy,
-                                                api_key=hclient.api_key, paperclip_url=pclient.base_url, instructions=instructions))
+                **hermes_gateway_adapter_config(_private_hermes_adapter_url(room), proto_model, policy,
+                                                api_key=hk if room_prov == "openai" else "", paperclip_url=pclient.base_url, instructions=instructions))
     synced = pclient.sync_agent(pc.get("company_id", ""), spec)
     entry = {**{k: spec[k] for k in ("profile_id", "role_profile_id", "role_kind", "name", "role", "provider", "model", "requested_model", "responsibility", "skills")},
              "agent_id": synced["agent_id"], "pinned": True, "instructions": instructions, "policy": policy,
@@ -1321,7 +1370,7 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
         avatar=imp_av,
         color=imp_col,
         profile=imp_role,
-        provider="hermes",
+        provider="openrouter" if room_llm_provider(room) == "openrouter" else "hermes",
         model=model,
         revision=new_sha,
     )
@@ -1462,7 +1511,7 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
             avatar=rev_av,
             color=rev_col,
             profile=rev_role,
-            provider="hermes",
+            provider="openrouter" if room_llm_provider(room) == "openrouter" else "hermes",
             model=model,
             revision=checked["sha"],
             verified_decision=True,
@@ -1516,7 +1565,7 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
         avatar=rev_av,
         color=rev_col,
         profile=rev_role,
-        provider="hermes",
+        provider="openrouter" if room_llm_provider(room) == "openrouter" else "hermes",
         model=model,
         revision=checked["sha"],
     )
@@ -1649,8 +1698,9 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
         if phase == "verify" and task.get("deliveries"):
             prompt_payload["diff"] = task["deliveries"][-1]["diff"]
             prompt_payload["tests"] = task["deliveries"][-1]["tests"]
+        room_prov = room_llm_provider(room)
         route = select_route(
-            provider="openai", phase=phase, profile=actor.get("routing_profile") or actor["profile_id"],
+            provider=room_prov, phase=phase, profile=actor.get("routing_profile") or actor["profile_id"],
             requested_model=actor.get("requested_model") or "auto",
             user_text=task["title"], source_len=total_raw_len,
             diff_len=len(prompt_payload.get("diff") or ""),
@@ -2705,6 +2755,7 @@ def status_view(room, *, config=None, files=None):
         }
     return {
         "engine": room.engine(),
+        "llm_provider": room_llm_provider(room),
         "can_switch_engine": ok_switch,
         "switch_block_reason": switch_reason,
         "base_url": pc.get("base_url", "http://127.0.0.1:3100"),

@@ -55,6 +55,7 @@ def _record_and_emit_chat_reply(room, agent_info, *, run_id, reply_to_id, origin
     mid, avatar, color, role_label = engine._member_visuals(
         room, agent_info["name"], agent_info.get("role") or agent_info.get("profile_id", "agente")
     )
+    prov_lbl = "openrouter" if engine.room_llm_provider(room) == "openrouter" else "hermes"
     ev_id = engine.emit_evidence_message(
         room,
         agent_info["name"],
@@ -67,7 +68,7 @@ def _record_and_emit_chat_reply(room, agent_info, *, run_id, reply_to_id, origin
         avatar=avatar,
         color=color,
         profile=role_label,
-        provider="hermes",
+        provider=prov_lbl,
         model=model,
         internal_coordination=internal,
     )
@@ -467,7 +468,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 mid = engine._member_visuals(room, agent["name"], agent["profile_id"])[0]
                 member = room.store.members.get(mid, {})
                 route = select_route(
-                    provider="openai",
+                    provider=engine.room_llm_provider(room),
                     phase="advice" if is_team_ask else "chat",
                     profile=agent.get("role_profile_id") or agent["profile_id"],
                     user_text=prompt_text,
