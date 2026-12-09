@@ -100,21 +100,23 @@ class AutonomousRoomsTests(unittest.TestCase):
         message = f"@{agent} Revisa esta consulta."
         mid = self.room.human(message)
         self.hermes_srv.next_response = {"state": "running"}
-        waits = []
 
-        def advance(interval):
-            waits.append(interval)
-            if sum(waits) >= 27.5:
-                for run in self.hermes_srv.runs.values():
-                    run.update(state="completed", text="Respuesta tardia recibida.")
-
-        with patch.object(paperclip_engine.time, "sleep", side_effect=advance):
-            result = paperclip_engine.handle_chat_message(
-                self.room, text=message, author="MASTER", message_id=mid, request_id="late-chat"
-            )
+        result = paperclip_engine.handle_chat_message(
+            self.room, text=message, author="MASTER", message_id=mid, request_id="late-chat"
+        )
         self.assertEqual(self.hermes_srv.run_calls, 1)
-        self.assertEqual(sum(waits), 27.5)
-        self.assertEqual(len(result["replies"]), 1)
+        self.assertTrue(result.get("pending_recovery"))
+        cr = self.room.d["paperclip"]["chat_run"]
+        self.assertEqual(cr["state"], "pending_recovery")
+
+        self.hermes_srv.runs[cr["remote_run_id"]] = {
+            "run_id": cr["remote_run_id"],
+            "state": "completed",
+            "text": "Respuesta tardia recibida.",
+            "usage": {},
+        }
+        rec = paperclip_engine.reconcile_chat_run(self.room)
+        self.assertEqual(rec["status"], "recovered")
         self.assertTrue(any(event["text"] == "Respuesta tardia recibida." for event in self.room.events()))
 
     # 2. Visible thread: MASTER & Dekaz on right, technical notices distinct, agents on left with quotes/evidence, live working state
@@ -206,8 +208,9 @@ class AutonomousRoomsTests(unittest.TestCase):
         master_ev = next(e for e in evs if e["id"] == m_master)
         dekaz_ev = next(e for e in evs if e["id"] == m_dekaz)
         vega_ev = next(e for e in evs if e["author"] == "Vega")
-        spec_ev = next(e for e in evs if "Especialista" in e["author"])
+        spec_ev = next(e for e in evs if e.get("specialist"))
         lua_ev = next(e for e in evs if e["author"] == "Lúa")
+        handoff = next(e for e in evs if (e.get("evidence") or {}).get("kind") == "team_handoff")
 
         self.assertTrue(master_ev["human"])
         self.assertEqual(master_ev["author"], "MASTER")
@@ -216,12 +219,19 @@ class AutonomousRoomsTests(unittest.TestCase):
         self.assertEqual(vega_ev["quote"]["id"], m_dekaz)
         self.assertEqual(spec_ev["quote"]["id"], vega_ev["id"])
         self.assertEqual(lua_ev["quote"]["id"], vega_ev["id"])
+        self.assertEqual(handoff["quote"]["id"], vega_ev["id"])
+        self.assertEqual(handoff["evidence"]["to"], "Lúa")
+        advisor = self.room.d["paperclip"]["specialist_profiles"]["data"]
+        self.assertEqual(spec_ev["author"], advisor["name"])
+        self.assertNotIn(spec_ev["author"], ("Datos", "Especialista · Datos"))
 
         # Rendered HTML includes MASTER & Dekaz right-side logic and NO legacy DotKit engine switcher!
         html = web_assets.render_html("tok-test")
-        self.assertIn("isDekaz", html)
-        self.assertIn("dekaz-mine", html)
-        self.assertNotIn("switchProjectEngine", html)
+        self.assertIn('/static/workspace.js', html)
+        _, script = web_assets.static_resource("/static/workspace.js")
+        self.assertIn(b"isDekaz", script)
+        self.assertIn(b"dekaz-mine", script)
+        self.assertNotIn(b"switchProjectEngine", script)
         self.assertNotIn("Volver a DotKit", html)
 
     # 3. Isolated room memory & per-agent private memory across app restarts
@@ -260,6 +270,12 @@ class AutonomousRoomsTests(unittest.TestCase):
     def test_4_adaptive_team_pin_retire_and_idempotent_second_sync(self):
         # Inject one pinned extra profile and one unpinned surplus profile
         amap = self.room.d["paperclip"]["agent_map"]
+        self.assertTrue(3 <= len(amap) <= 5)
+        self.assertEqual(len({p["name"].casefold() for p in amap.values()}), len(amap))
+        self.assertTrue(all(p["agent_id"] and p["avatar"] and p["role"] for p in amap.values()))
+        self.assertEqual({e["author"] for e in self.room.events()
+                          if (e.get("evidence") or {}).get("kind") == "team_join"},
+                         {p["name"] for p in amap.values()})
         sample = dict(next(iter(amap.values())))
         amap["custom_pinned"] = dict(sample, profile_id="custom_pinned", name="MateoFijo", pinned=True)
         amap["obsolete_extra"] = dict(sample, profile_id="obsolete_extra", name="Sobrante", pinned=False)
@@ -270,12 +286,16 @@ class AutonomousRoomsTests(unittest.TestCase):
         self.assertIn("obsolete_extra", s1["retired"])
         self.assertIn("custom_pinned", self.room.d["paperclip"]["agent_map"])
         self.assertNotIn("obsolete_extra", self.room.d["paperclip"]["agent_map"])
+        notices = [e for e in self.room.events() if (e.get("evidence") or {}).get("kind") == "team_retired"]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("Sobrante", notices[0]["text"])
 
         # Second sync with no changes -> changed=False, added=[], retired=[]
         s2 = paperclip_engine.sync_team(self.room)
         self.assertFalse(s2["changed"])
         self.assertEqual(s2["added"], [])
         self.assertEqual(s2["retired"], [])
+        self.assertEqual([p["agent_id"] for p in s2["profiles"]], [p["agent_id"] for p in s1["profiles"]])
 
     # 5. Large changes strictly reserved to MASTER (Dekaz cannot bypass)
     def test_5_large_change_gate_reserved_strictly_to_master(self):

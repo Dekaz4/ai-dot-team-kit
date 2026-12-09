@@ -12,6 +12,7 @@ from dotkit.config import check, digest, make_config
 from dotkit.inspection import _LANG, _SENSITIVE, _SKIP, _git
 from dotkit.selection import CATALOG, TeamBudgetError
 from .store import AGENT_TEMPLATES, AVATAR_PALETTE, safe
+from . import chat_dialogue
 
 
 def _slug(text):
@@ -245,8 +246,8 @@ def _scan(root, snap):
             hits["docs"] = (docs[0], 1)
         elif tests:
             hits["pruebas-unitarias"] = (tests[0], 1)
-    coverage = "parcial" if skipped or scanned != len(files) or snap.get("truncated") else "local"
-    overview = [f"Inspección {coverage} de {scanned} archivos en {module_count} módulos. "
+    coverage_level = "parcial" if skipped or scanned != len(files) or snap.get("truncated") else "local"
+    overview = [f"Inspección {coverage_level} de {scanned} archivos en {module_count} módulos. "
                 f"{len(tests)} pruebas y {len(docs)} documentos. {skipped + len(files) - scanned} archivos pendientes por límites de lectura."]
     # Expose candidate interactions, never claim that a static signal is a tested flow.
     for module, skills in sorted(modules.items()):
@@ -336,6 +337,30 @@ def _identity(key):
     return _AVATARS.get(key, fallback)
 
 
+def companion_identity(key, used_names=(), previous=None):
+    """Reuse a room-local identity, or pick a named, distinct companion for the role."""
+    previous = previous or {}
+    used = {n.casefold() for n in used_names if n}
+    start = int(digest(key)[:4], 16) % len(_NAMES)
+    order = _NAMES[start:] + _NAMES[:start]
+    template = next((t for t in AGENT_TEMPLATES if t["profile"] == key), {})
+    preferred = previous.get("name") or ""
+    if (not preferred or preferred.casefold().startswith("especialista")
+            or preferred == previous.get("role")):
+        preferred = template.get("name") or order[0]
+    name = next((n for n in (preferred, *order) if n.casefold() not in used), None)
+    if name is None:
+        name = preferred
+        i = 2
+        while name.casefold() in used:
+            name = f"{preferred[:26]}{i}"
+            i += 1
+    avatar, color = _identity(key)
+    fallback_avatar, fallback_color = AVATAR_PALETTE[start % len(AVATAR_PALETTE)]
+    return dict(name=name, avatar=previous.get("avatar") or avatar or fallback_avatar,
+                color=previous.get("color") or color or fallback_color)
+
+
 def _instructions(profile, *, advisor=False, persona=""):
     if advisor:
         return ("Asesora solo en lectura. Devuelve un diagnóstico con evidencia. "
@@ -354,19 +379,12 @@ def _member(room, key, profile, *, advisor=False, connection=None):
     template = next((t for t in AGENT_TEMPLATES if t["profile"] == key), {})
     names = {store.members[x]["name"].casefold() for x in room.d["members"]}
     names.update(x["name"].casefold() for x in room.d.get("specialists", []))
-    start = int(digest(key)[:4], 16) % len(_NAMES)
-    order = _NAMES[start:] + _NAMES[:start]
-    base = template.get("name") or next((n for n in order if n.casefold() not in names), order[0])
-    name, i = base, 1
-    while name.casefold() in names:
-        i += 1
-        name = base[:26] + str(i)
-    avatar, color = _identity(key)
+    identity = companion_identity(key, names)
     link = connection or {}
-    return store.member(name, key, link.get("provider", store.preferred_agent_provider()),
+    return store.member(identity["name"], key, link.get("provider", store.preferred_agent_provider()),
                         link.get("alias", "DEFAULT"), link.get("model", "auto"),
                         _instructions(profile, advisor=advisor, persona=template.get("instructions", "")),
-                        custom_url=link.get("custom_url", ""), avatar=avatar, color=color)
+                        custom_url=link.get("custom_url", ""), avatar=identity["avatar"], color=identity["color"])
 
 
 def isolate_member(room, mid):
@@ -492,6 +510,142 @@ def describe_team(room, state=None):
 def _plain(text, limit=500):
     check(isinstance(text, str), "El encargo del especialista debe ser texto")
     return safe(" ".join(text.split()), max_len=limit)
+
+# --- planning/coverage helpers (Phase 2 unified) ---
+_ROLES = {
+    "product": ("Producto", "Definir el problema, el público y la prioridad antes de construir.", "Un primer hito y un criterio que valide su utilidad."),
+    "ux": ("UX y accesibilidad", "Diseñar el flujo principal y anticipar problemas de uso.", "Un recorrido verificable con casos de uso y accesibilidad."),
+    "engineering": ("Ingeniería de software", "Convertir el objetivo en una entrega pequeña y comprobable.", "Un diseño técnico viable, alcance y prueba de funcionamiento."),
+    "game": ("Desarrollo de juegos", "Probar las mecánicas y la experiencia de juego en un primer corte.", "Una interacción jugable y una forma de evaluarla."),
+    "mobile": ("Desarrollo móvil", "Ajustar el primer flujo a dispositivos, conectividad y publicación.", "Una prueba en un dispositivo objetivo y sus límites."),
+    "data": ("Datos", "Identificar los datos necesarios y sus restricciones.", "Fuentes, supuestos y una comprobación de calidad y medida."),
+    "review": ("Calidad y revisión", "Revisar independientemente lo entregado contra los criterios.", "Dictamen sobre el commit y comprobaciones reproducibles."),
+    "devops": ("Entrega y operaciones", "Preparar comprobaciones, publicación y recuperación.", "Un recorrido de entrega verificable y sus bloqueos."),
+    "marketing": ("Marketing", "Contrastar posicionamiento y llegada a usuarios cuando haya una propuesta.", "Una hipótesis de diferenciación y una prueba de interés."),
+    "security": ("Privacidad y seguridad", "Revisar límites, datos sensibles y permisos del proyecto.", "Riesgos de diseño y criterios para evitarlos."),
+}
+
+def is_initial_objective(objective):
+    return not objective or objective.startswith("Mantener y comprobar las funciones versionadas de ")
+
+def _phase_terms(text):
+    return unicodedata.normalize("NFKD", text.casefold()).encode("ascii", "ignore").decode()
+
+def wants_directions(text):
+    line = _phase_terms(text)
+    return bool(re.search(r"\b(?:busca(?:d)? (?:nuevas )?mejoras|busca(?:d)? (?:nuevas )?ideas|que sigue|que hacemos ahora|siguiente paso|como empezamos|como arrancamos|(?:empezar|arrancar|desarrollar)(?: un proyecto)? desde cero)\b", line))
+
+def coverage(brief):
+    brief = brief or {}
+    needs = set(brief.get("needs") or ())
+    objective = brief.get("objective", "")
+    new_product = not needs.difference({"docs", "review", "product"}) and (
+        is_initial_objective(objective) or bool(re.search(r"\b(?:crear|desarrollar|lanzar)\b.{0,30}\b(?:app|aplicacion|producto|programa)\b", _phase_terms(objective))))
+    implementation = "game" if "game" in needs else "mobile" if "mobile" in needs else "engineering"
+    order = ["product", implementation, "review", "devops"]
+    if new_product or needs.intersection({"frontend", "ux", "mobile", "game", "product"}):
+        order.insert(1, "ux")
+    if new_product or "product" in needs or "marketing" in needs:
+        order.append("marketing")
+    if needs.intersection({"data", "backend", "transacciones-sqlite", "analitica-de-producto"}):
+        order.append("data")
+    if brief.get("risk") == "high" or needs.intersection({"security", "pagos", "identidad-y-acceso"}):
+        order.append("security")
+    return [dict(key=key, skill=_ROLES[key][0], responsibility=_ROLES[key][1], deliverable=_ROLES[key][2]) for key in order]
+
+_COVERED_BY = {
+    "engineering": {"backend", "frontend", "software", "developer", "architecture", "prototype-web"},
+    "review": {"review", "qa", "revision-tecnica", "revision-independiente"},
+    "devops": {"devops", "systems", "infra", "integracion-continua", "gestion-de-versiones"},
+}
+
+def covering_agent(profiles, key):
+    accepted = {key} | _COVERED_BY.get(key, set())
+    for row in profiles:
+        if row.get("role_kind") == "verify":
+            if key == "review":
+                return row
+            continue
+        labels = (row.get("role_profile_id"), row.get("profile_id"), row.get("profile"), *(row.get("skills") or []))
+        if any(chat_dialogue.specialist_identity(label)[0] in accepted for label in labels if isinstance(label, str)):
+            return row
+    return None
+
+def reserve_profiles(brief, live_profiles, local_members, learned=()):
+    reserved = {p["profile_id"]: dict(p) for p in learned}
+    used = {str((p.get("name") or "")).casefold() for p in [*live_profiles, *local_members, *reserved.values()]}
+    for p in coverage(brief):
+        key = p["key"]
+        if key not in reserved and not covering_agent([*live_profiles, *local_members], key):
+            identity = companion_identity(key, used)
+            used.add(identity["name"].casefold())
+            reserved[key] = dict(profile_id=key, **identity, role=p["skill"], provider="hermes", model="auto",
+                                 responsibility=p["responsibility"], deliverable=p["deliverable"],
+                                 activation="Bajo demanda (se activa cuando el proyecto lo requiere)", planned=True)
+    return list(reserved.values())
+
+
+def complete_paperclip_roster(brief, required, *, minimum=3):
+    """Fill vacancies with project-relevant companions; keep configured roles and people."""
+    roster = list(required)
+    excluded = set(brief.get("exclude") or ())
+    roles = coverage(brief)
+    implementation = next(p["key"] for p in roles if p["key"] in {"engineering", "game", "mobile"})
+    kinds = {implementation: "execute", "review": "verify"}
+    order = ["review", implementation, "product"]
+    for role in sorted(roles, key=lambda p: order.index(p["key"]) if p["key"] in order else len(order)):
+        key = role["key"]
+        kind = kinds.get(key, "specialist")
+        missing_required = kind in ("execute", "verify") and not any(p.get("role_kind") == kind for p in roster)
+        if len(roster) >= minimum and not missing_required:
+            continue
+        if key in excluded or (not missing_required and covering_agent(roster, key)) or any(p["id"] == key for p in roster):
+            continue
+        roster.append(dict(id=key, role_profile_id=key, role_kind=kind,
+                           name=role["skill"], skills=[key], responsibility=role["responsibility"],
+                           deliverable=role["deliverable"], reason="Completa la cobertura del equipo del proyecto.",
+                           activate="Equipo del proyecto"))
+    return roster
+
+def requested_reserve(text, brief):
+    aliases = {"producto": "product", "ingenieria": "engineering", "datos": "data", "operaciones": "devops",
+               "móvil": "mobile", "movil": "mobile", "juegos": "game", "seguridad": "security"}
+    names = {aliases.get(n.casefold(), n.casefold()) for n in re.findall(r"(?<![\w@])@([\w-]+)", text)}
+    return next((p for p in coverage(brief) if p["key"] != "review" and p["key"] in names), None)
+
+def next_seed_step(brief, files, board, last_closed):
+    readme = chat_dialogue.initial_readme(files)
+    if not readme:
+        return None
+    if last_closed and last_closed.get("path") != readme:
+        return None
+    if board and board.get("ideas"):
+        selected = board.get("selected")
+        if selected and 1 <= selected <= len(board["ideas"]):
+            name = board["ideas"][selected - 1]["name"]
+            return dict(kind="prototype", title=f"Primer prototipo de {name}", detail=f"Escribe «crea el prototipo de la idea {selected}» para encargar un flujo real.", command=f"Crea el prototipo de la idea {selected}")
+        return dict(kind="choose", title="Elegir el primer producto", detail=board.get("next_question") or "Selecciona una de las ideas o pide otras para comparar.")
+    if last_closed and last_closed.get("path") == readme and is_initial_objective((brief or {}).get("objective", "")):
+        return dict(kind="discovery", title="Descubrir qué construir", detail="Producto, Marketing e Ingeniería concretarán opciones antes de otro cambio de documentación.")
+    return None
+
+def implementer_for(profiles, path, goal):
+    suffix = PurePosixPath(path.casefold()).suffix
+    disciplines = (
+        ({".md", ".txt", ".rst"}, {"docs"}),
+        ({".html", ".css", ".scss", ".js", ".ts", ".jsx", ".tsx", ".vue", ".svelte"}, {"frontend", "prototype-web", "ux"}),
+        ({".py", ".pyw", ".go", ".rb", ".php", ".rs"}, {"backend", "software", "developer"}),
+        ({".gd", ".gdshader"}, {"game"}),
+        ({".swift", ".kt", ".dart"}, {"mobile"}),
+        ({".sql"}, {"data", "transacciones-sqlite"}),
+        ({".sh", ".ps1", ".yml", ".yaml"}, {"systems", "devops"}),
+    )
+    relevant = next((roles for suffixes, roles in disciplines if suffix in suffixes), set())
+    pool = [p for p in profiles if p.get("role_kind") == "execute"]
+    matching = [p for p in pool if {p.get("profile_id"), p.get("role_profile_id"), *(p.get("skills") or [])} & relevant]
+    usable = matching or ([p for p in pool if p.get("profile_id") != "docs"] if path and suffix not in (".md", ".txt", ".rst") else []) or pool
+    return chat_dialogue.pick_opening_agent(usable, goal, [path] if path else [])
+
 
 
 def prepare_specialist(room, skill, reason, question, *, requester="", evidence="", delivery="", persistent=False):

@@ -41,6 +41,42 @@ _SPECIALTY_ALIASES = {"producto":"product", "analisis-funcional":"product", "mer
                       "entrega-y-operaciones":"devops", "desarrollo-movil":"mobile", "desarrollo-de-juegos":"game"}
 
 
+def visible_chat_partial(raw):
+    """Project just the public text from an incomplete dialogue envelope."""
+    raw = raw.lstrip()
+    if raw.startswith("```"):
+        first, newline, tail = raw.partition("\n")
+        if not newline:
+            return ""
+        if first.casefold() not in ("```json", "```"):
+            return raw
+        raw = tail.lstrip()
+    if not raw or raw in ("`", "``"):
+        return ""
+    if not raw.startswith("{"):
+        return raw
+    text = raw[1:].lstrip()
+    decoder = json.JSONDecoder()
+    while text:
+        try:
+            key, end = decoder.raw_decode(text)
+            rest = text[end:].lstrip()
+            if not rest.startswith(":"):
+                return ""
+            rest = rest[1:].lstrip()
+            if key == "text" and rest.startswith('"'):
+                prefix = re.match(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*', rest)
+                return json.loads(prefix[0] + '"') if prefix else ""
+            _, end = decoder.raw_decode(rest)
+            text = rest[end:].lstrip()
+            if not text.startswith(","):
+                return ""
+            text = text[1:].lstrip()
+        except ValueError:
+            return ""
+    return ""
+
+
 def specialist_identity(skill):
     ascii_text = unicodedata.normalize("NFKD", skill.casefold()).encode("ascii", "ignore").decode()
     key = re.sub(r"[^a-z0-9]+", "-", ascii_text).strip("-")

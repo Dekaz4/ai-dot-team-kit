@@ -20,9 +20,10 @@ from .gitops import list_tracked_files, source, git
 from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
 from .store import AGENT_TEMPLATES, StoreDB, check, safe
-from . import automation, backup, dot_link, github, local_services, paperclip_engine, personal_dot, teams
+from . import automation, backup, chat_dialogue, dot_link, github, local_services, paperclip_engine, personal_dot, preview, teams
 from .hermes import HermesClient, HermesError
 from .paperclip import PaperclipClient, PaperclipError
+from .web_assets import static_resource
 
 
 def _find_app_browser():
@@ -165,17 +166,9 @@ class ChatBackend:
                 support = pc["specialist_run"]
                 coordinator = support.get("coordinator")
                 return {**support, "agent": support["name"], "active": True, "phase": "chat" if coordinator else "advice",
-                        "stage": "preparando respuesta…" if coordinator else "aportando diagnóstico…",
-                        "avatar": "🤖" if coordinator else "🧠", "color": "#d97706" if coordinator else "#19786b", "provider": "hermes"}
-            def _member_meta(name):
-                for mid in room.d.get("members") or []:
-                    m = self.db.members.get(mid)
-                    if m and m.get("name", "").casefold() == (name or "").casefold():
-                        return m.get("avatar", "✨"), m.get("color", "#8b5cf6")
-                if (name or "").upper() == "MASTER IA":
-                    return "🤖", "#d97706"
-                return "✨", "#8b5cf6"
-
+                        "partial": support.get("partial_text", ""),
+                        "stage": "respondiendo..." if support.get("partial_text") else "preparando respuesta..." if coordinator else "aportando diagnóstico...",
+                        "member": "master-ia" if coordinator else support.get("member")}
             chat_run = pc.get("chat_run")
             if chat_run and chat_run.get("state") == "running":
                 started = chat_run.get("started_at") or 0
@@ -187,21 +180,24 @@ class ChatBackend:
                         pass
                 else:
                     agent_name = chat_run.get("agent", "Agente")
-                    av, col = _member_meta(agent_name)
+                    mid, av, col, profile = paperclip_engine._member_visuals(room, agent_name, chat_run.get("profile_id", ""))
+                    partial = (chat_run.get("partial_text") or "")[-1800:]
                     return {
                         "active": True,
                         "agent": agent_name,
                         "name": agent_name,
                         "role": chat_run.get("role") or "Agente",
                         "phase": "chat",
-                        "stage": "escribiendo…",
+                        "run_id": chat_run.get("run_id"),
+                        "stage": "respondiendo..." if partial else "pensando...",
                         "avatar": av,
                         "color": col,
-                        "reply": chat_run.get("reply"),
                         "provider": "hermes",
                         "model": chat_run.get("route_model") or "",
-                        "text": "",
-                        "run_id": chat_run.get("run_id", ""),
+                        "member": mid,
+                        "profile": profile,
+                        "reply": chat_run.get("reply"),
+                        "partial": partial,
                     }
             task = pc.get("active_task")
             active_run = (task or {}).get("active_run")
@@ -213,12 +209,14 @@ class ChatBackend:
                     "verify": "revisando…",
                     "close": "integrando…",
                 }
-                av, col = _member_meta(agent_name)
+                actor = task.get("reviewer" if phase == "verify" else "implementer") or {}
+                mid, av, col, profile = paperclip_engine._member_visuals(room, agent_name, actor.get("routing_profile", ""))
                 return {
                     "active": True,
                     "agent": agent_name,
                     "name": agent_name,
-                    "profile": (task.get("reviewer" if phase == "verify" else "implementer") or {}).get("routing_profile", ""),
+                    "member": mid,
+                    "profile": profile,
                     "phase": phase,
                     "stage": stage_map.get(phase, "trabajando…"),
                     "avatar": av,
@@ -269,6 +267,21 @@ class ChatBackend:
 
     def _drive_paperclip_chat_async(self, room, *, text, author, origin_channel, message_id, request_id,
                                     team_discussion=False, allow_auto_execute=None, max_hops=None, try_orchestrate=False):
+        def _on_delta(_delta, total):
+            partial = chat_dialogue.visible_chat_partial(total)
+            if not partial or partial.casefold().startswith("consultando archivo"):
+                return
+            # Replace incomplete Unicode surrogate pairs from escaped JSON fragments.
+            partial = partial[:2400].encode("utf-8", "replace").decode("utf-8")
+            with self.lock:
+                pc = room.d.get("paperclip") or {}
+                run = pc.get("specialist_run") or pc.get("chat_run")
+                if not run or run.get("partial_text") == partial:
+                    return
+                run["partial_text"] = partial
+                live = self._live_state(room)
+            self.broadcast("live_delta", {"room_id": room.id, "live": live})
+
         def _worker():
             try:
                 orch = None
@@ -281,10 +294,12 @@ class ChatBackend:
                         message_id=message_id,
                         request_id=request_id,
                         on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
+                        on_delta=_on_delta,
                     )
                 if orch is None and try_orchestrate and origin_channel == "master" and paperclip_engine.use_master_reply(room, text, message_id):
                     paperclip_engine.reply_as_master(room, text=text, message_id=message_id,
-                                                    on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}))
+                                                     on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
+                                                     on_delta=_on_delta)
                 elif orch is None:
                     proceed_followup = bool(try_orchestrate and paperclip_engine.is_proceed_command(text))
                     paperclip_engine.handle_chat_message(
@@ -298,6 +313,7 @@ class ChatBackend:
                         allow_auto_execute=(automation.delegated(room) if (allow_auto_execute is None and proceed_followup) else allow_auto_execute),
                         max_hops=max_hops,
                         on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
+                        on_delta=_on_delta,
                     )
             except Exception as exc:
                 try:
@@ -709,11 +725,13 @@ class ChatBackend:
     def _enrich_events(self, evs, live, *, all_evs=None):
         ref_pool = all_evs if all_evs is not None else evs
         event_by_id = {e["id"]: e for e in ref_pool}
+        diffs = {e["revision"]: e for e in ref_pool if e.get("diff_card") and e.get("revision")}
+        combined = {ev.get("sha") for e in ref_pool for ev in (e.get("evidence") or {},) if ev.get("kind") == "fix"}
         agent_replies = {}
         failed_msgs = set()
         completed_locally = set()
         for e in ref_pool:
-            if e.get("member") and e.get("reply"):
+            if (e.get("member") or e.get("specialist")) and e.get("reply") and not e.get("internal_coordination"):
                 agent_replies.setdefault(e["reply"], []).append(e["author"])
             if e.get("failed_for"):
                 failed_msgs.add(e["failed_for"])
@@ -723,6 +741,17 @@ class ChatBackend:
         enriched = []
         for e in evs:
             item = dict(e)
+            evidence = item.get("evidence") or {}
+            if evidence.get("kind") == "fix" and (diff := diffs.get(evidence.get("sha"))):
+                parts = diff["text"].split("\n", 2)
+                if len(parts) == 3:
+                    item["diff_preview"] = parts[2][:20000]
+                    item["diff_truncated"] = len(parts[2]) > 20000
+                    item["diff_event_id"] = diff["id"]
+            elif item.get("diff_card") and item.get("revision") in combined:
+                # The normal chat already shows this diff under the message's evidence.
+                if len(item["text"].split("\n", 2)) == 3 and len(item["text"]) <= 20000:
+                    item["folded_into_message"] = True
             ref_id = e.get("responds_to") or e.get("reply")
             if ref_id and ref_id in event_by_id:
                 ref_ev = event_by_id[ref_id]
@@ -748,8 +777,7 @@ class ChatBackend:
                 elif live.get("active") and live.get("reply") == e["id"]:
                     item["receipt"] = "typing"
                 else:
-                    later_agent = any(x["id"] > e["id"] and x.get("member") for x in ref_pool)
-                    item["receipt"] = "read" if later_agent else "sent"
+                    item["receipt"] = "sent"
             enriched.append(item)
         return enriched
 
@@ -1070,9 +1098,26 @@ def make_handler(backend, html_renderer):
 
         def do_GET(self):
             parsed = urlparse(self.path)
+            if parsed.path.startswith("/static/"):
+                host = (self.headers.get("Host") or "").split(":")[0]
+                if host not in ("127.0.0.1", "localhost"):
+                    return self.send_error(HTTPStatus.FORBIDDEN)
+                asset = static_resource(parsed.path)
+                if asset is None:
+                    return self.send_error(HTTPStatus.NOT_FOUND)
+                content_type, content = asset
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(content)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(content)
+                return
             if parsed.path == "/":
                 q_tok = parse_qs(parsed.query).get("token", [""])[0]
-                if not secrets.compare_digest(q_tok, backend.token):
+                if not self._check_auth(parsed) or not secrets.compare_digest(q_tok, backend.token):
                     self.send_error(HTTPStatus.FORBIDDEN, "Sesion local protegida")
                     return
                 backend.client_seen = True
@@ -1087,6 +1132,7 @@ def make_handler(backend, html_renderer):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Frame-Options", "DENY")
                 self.send_header("Content-Length", str(len(page)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
@@ -1168,6 +1214,15 @@ def make_handler(backend, html_renderer):
                         head = git(room.root, "rev-parse", "refs/heads/" + st["target"])
                         content = source(room.root, head, fpath)
                         return self._json({"path": fpath, "content": content, "sha": head[:10]})
+                if parsed.path == "/api/preview":
+                    rid = qs.get("room_id", [""])[0]
+                    with backend.lock:
+                        room = backend.db.rooms[rid]
+                        target = backend._cached_room_state(room)[0]["target"]
+                    return self._json(preview.preview_data(room, target,
+                                                          revision=qs.get("revision", [""])[0],
+                                                          origin=qs.get("origin", [""])[0],
+                                                          path=qs.get("path", [""])[0]))
                 self._json({"error": "Ruta no encontrada"}, HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._json({"error": str(exc)[:300]}, HTTPStatus.BAD_REQUEST)
@@ -1586,6 +1641,9 @@ def make_handler(backend, html_renderer):
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"approved": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/submit":
+                        extra_paths = body.get("extra_paths", [])
+                        check(isinstance(extra_paths, list) and len(extra_paths) <= 4 and all(isinstance(path, str) for path in extra_paths),
+                              "Selecciona hasta cuatro archivos adicionales.")
                         res = paperclip_engine.submit_request(
                             room,
                             title=body["title"],
@@ -1594,6 +1652,7 @@ def make_handler(backend, html_renderer):
                             request_id=body.get("request_id"),
                             source_channel=body.get("source_channel", "chat"),
                             symbol=body.get("symbol", ""),
+                            extra_paths=extra_paths,
                         )
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})

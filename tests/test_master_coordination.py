@@ -41,7 +41,7 @@ class MasterCoordination(unittest.TestCase):
 
     def send(self, first, second, *, auto=True):
         gateway = Mock()
-        gateway.start_run.side_effect = [
+        gateway.chat_completion.side_effect = [
             {"state": "completed", "text": first},
             {"state": "completed", "text": second},
         ]
@@ -58,11 +58,11 @@ class MasterCoordination(unittest.TestCase):
         submit.assert_not_called()
         self.assertEqual([r["agent"] for r in res["replies"]], ["Berto", "Brais"])
         self.assertIsNone(self.room.d["paperclip"].get("active_task"))
-        start, end = [e for e in self.room.events() if e.get("author") == "MASTER IA"]
+        start, end = [e for e in self.room.events() if (e.get("evidence") or {}).get("kind") in {"review_started", "review_inconclusive"}]
         self.assertEqual(start["evidence"]["kind"], "review_started")
         self.assertEqual(end["evidence"]["kind"], "review_inconclusive")
         self.assertEqual(end["evidence"]["revision"], self.revision)
-        call = gateway.start_run.call_args_list[0].args
+        call = gateway.chat_completion.call_args_list[0].args
         self.assertEqual(call[1], "gpt-6.2-sol")
         self.assertIn("Verifica cuándo termina una oleada.", call[2][0]["content"])
         payload = json.loads(call[2][1]["content"])
@@ -96,36 +96,40 @@ class MasterCoordination(unittest.TestCase):
         gateway = Mock()
         calls = []
 
-        def model(_run, _model, messages, policy, **kwargs):
+        def model(_run, _model, messages, **kwargs):
             payload = json.loads(messages[1]["content"])
-            calls.append(kwargs["metadata"])
-            if kwargs["metadata"]["kind"] == "specialist":
-                self.assertEqual(kwargs["metadata"]["skill"], "Producto")
-                self.assertTrue(policy["read_only"])
+            prompt = messages[0]["content"]
+            self.assertEqual(kwargs["toolsets"], [])
+            if "evidence" in payload:
+                self.assertIn("solo lectura en Producto", prompt)
+                calls.append("Producto")
                 reply = "Falta confirmar a quién le sirve el proyecto antes de elegir el primer hito."
-            elif kwargs["metadata"]["agent"] == "Nico":
+            elif prompt.startswith("Eres Nico"):
+                calls.append("Nico")
                 self.assertEqual(payload["specialist_findings"][0]["skill"], "Producto")
                 reply = "Documentaría en README.md el resultado de ejecutar src/main.py."
             else:
+                self.assertTrue(prompt.startswith("Eres Brais"))
+                calls.append("Brais")
                 self.assertIn("src/main.py", payload["unavailable_files"])
                 reply = json.dumps({"stance": "need_file", "text": "Consultando archivo src/main.py", "need_files": [{"path": "src/main.py"}]})
             return {"state": "completed", "text": reply}
 
-        gateway.start_run.side_effect = model
+        gateway.chat_completion.side_effect = model
         kwargs = dict(text="Busca mejoras", team_discussion=True, hermes_client=gateway, paperclip_client=Mock())
         with patch.object(engine, "submit_request", wraps=engine.submit_request) as submit:
             engine.handle_chat_message(room, **kwargs)
             submit.assert_not_called()
         draft = room.d["paperclip"]["last_proposal"]
         self.assertEqual((draft["kind"], draft["path"], draft["revision"]), ("readme_start", "README.md", revision))
-        self.assertEqual([c.get("agent", c.get("skill")) for c in calls], ["Producto", "Nico", "Brais"])
+        self.assertEqual(calls, ["Producto", "Nico", "Brais"])
         self.assertFalse(any(e["text"].startswith("Consultando archivo") for e in room.events()))
         self.assertEqual(engine.status_view(room)["specialist_profiles"][0]["role"], "Producto")
         self.assertEqual(engine.status_view(room)["proposal"]["revision"], revision)
         self.assertEqual(memory.get_room_memory(self.db, room.id)[-1]["kind"], "advice")
-        gateway.start_run.reset_mock()
+        gateway.chat_completion.reset_mock()
         self.assertEqual(engine.handle_chat_message(room, **kwargs)["proposal"], draft)
-        gateway.start_run.assert_not_called()
+        gateway.chat_completion.assert_not_called()
         self.db.set_prefs(delegated=True, auto_work=True)
         with patch.object(engine, "submit_request", return_value={"duplicate": False, "task": {
             "implementer": {"name": "Nico"}, "reviewer": {"name": "Brais"},
@@ -134,7 +138,7 @@ class MasterCoordination(unittest.TestCase):
             self.assertEqual(submit.call_args.kwargs["path"], "README.md")
             self.assertEqual(submit.call_args.kwargs["expected_base"], revision)
             self.assertIsNone(engine.status_view(room)["proposal"])
-        gateway.start_run.assert_not_called()
+        gateway.chat_completion.assert_not_called()
         room.d["paperclip"]["last_proposal"] = draft  # An older panel/draft survives until a new repository revision.
         git(repo, "commit", "--allow-empty", "-qm", "Nueva versión")
         with self.assertRaisesRegex(ValueError, "cambió desde la propuesta"):
@@ -145,12 +149,12 @@ class MasterCoordination(unittest.TestCase):
         seen = []
         gateway = Mock()
 
-        def model(_run, _model, messages, policy, **kwargs):
+        def model(_run, _model, messages, **kwargs):
             payload = json.loads(messages[1]["content"])
-            if kwargs["metadata"]["kind"] == "specialist":
+            if "evidence" in payload:
                 seen.append(payload["private_agent_memory"])
                 reply = "Comparar dos mensajes entre usuarios que ya completaron la primera partida."
-            elif kwargs["metadata"]["agent"] == "Brais":
+            elif messages[0]["content"].startswith("Eres Brais"):
                 self.assertEqual(len(payload["specialist_findings"]), 1)
                 reply = json.dumps({"stance": "agree", "text": "De acuerdo en documentar el público en README.md.",
                                     "support_feedback": [{"skill": "Marketing", "lesson": "Mide usuarios distintos, no sesiones."}]})
@@ -160,7 +164,7 @@ class MasterCoordination(unittest.TestCase):
                                     "ask_specialist": {"skill": "mercadotecnia", "reason": "Otra opinión", "question": "¿Qué medir?"}})
             return {"state": "completed", "text": reply}
 
-        gateway.start_run.side_effect = model
+        gateway.chat_completion.side_effect = model
         for i in range(2):
             engine.handle_chat_message(self.room, text=request, request_id=f"marketing-{i}", allow_auto_execute=False,
                                        paperclip_client=Mock(), hermes_client=gateway)
@@ -171,7 +175,7 @@ class MasterCoordination(unittest.TestCase):
 
     def test_specialist_remains_visible_after_provider_rejects_for_insufficient_credit(self):
         gateway = Mock()
-        gateway.start_run.return_value = {"state": "failed", "error": {"code": 402, "message": "Insufficient credits"}}
+        gateway.chat_completion.return_value = {"state": "failed", "error": {"code": 402, "message": "Insufficient credits"}}
         pc = self.room.d["paperclip"]
         states = []
         with self.assertRaisesRegex(ValueError, "saldo insuficiente"):
@@ -183,7 +187,7 @@ class MasterCoordination(unittest.TestCase):
         self.assertIsNone(pc.get("specialist_run"))
         card, = engine.status_view(self.room)["specialist_profiles"]
         self.assertIn("HTTP 402", card["detail"])
-        gateway.start_run.assert_called_once()
+        gateway.chat_completion.assert_called_once()
 
     def test_prepared_team_covers_project_stage_and_assigns_the_actual_file(self):
         docs = {"profile": "docs", "name": "Nico", "role_kind": "execute"}
@@ -241,7 +245,7 @@ class MasterCoordination(unittest.TestCase):
         self.assertIsNone(engine.reserve_pending_idea(self.room))
 
         hermes = Mock()
-        hermes.start_run.return_value = {"state": "completed", "text": "ClickCheck es viable con dos entradas de color y una comprobación local."}
+        hermes.chat_completion.return_value = {"state": "completed", "text": "ClickCheck es viable con dos entradas de color y una comprobación local."}
         result_task = {"issue_id": "DEK-1", "implementer": {"name": "Vega Web"}, "reviewer": {"name": "Brais"}}
         with patch.object(engine, "submit_request", return_value={"duplicate": False, "task": result_task}) as submit:
             result = engine.orchestrate_from_chat(self.room, text=instruction, message_id=owner,
@@ -253,8 +257,8 @@ class MasterCoordination(unittest.TestCase):
             self.assertIn("ClickCheck", submit.call_args.kwargs["title"])
             self.assertEqual(submit.call_args.kwargs["path"], "prototype.html")
             self.assertTrue(submit.call_args.kwargs["prototype"])
-            hermes.start_run.assert_called_once()
-            self.assertEqual(hermes.start_run.call_args.kwargs["metadata"]["skill"], "Ingeniería de software")
+            hermes.chat_completion.assert_called_once()
+            self.assertIn("solo lectura en Ingeniería de software", hermes.chat_completion.call_args.args[2][0]["content"])
             self.assertEqual(engine.orchestrate_from_chat(self.room, text=instruction, message_id=owner)["action"], "prototype_already_planned")
             submit.assert_called_once()
 
@@ -262,15 +266,65 @@ class MasterCoordination(unittest.TestCase):
         self.db.set_prefs(delegated=True, auto_work=True)
         msg = self.room.human("¿Qué dato inicial medirías sin molestarme?")
         gateway = Mock()
-        gateway.start_run.side_effect = [{"state": "completed", "text": json.dumps({"ask_specialist": {
+        gateway.chat_completion.side_effect = [{"state": "completed", "text": json.dumps({"ask_specialist": {
             "skill": "Datos", "reason": "Hace falta una señal medible.", "question": "¿Qué dato local mide el primer uso?"}})},
             {"state": "completed", "text": "Mediría si se completa el primer flujo con datos de muestra."},
             {"state": "completed", "text": "He contrastado la medida con Datos. Usaremos la finalización del primer flujo."}]
         answer = engine.reply_as_master(self.room, text="¿Qué dato inicial medirías sin molestarme?", message_id=msg,
                                         paperclip_client=Mock(), hermes_client=gateway)
         self.assertIn("primer flujo", answer["result"])
-        self.assertEqual(gateway.start_run.call_count, 3)
-        self.assertIn("datos de muestra", gateway.start_run.call_args.args[2][1]["content"])
+        self.assertEqual(gateway.chat_completion.call_count, 3)
+        self.assertIn("datos de muestra", gateway.chat_completion.call_args.args[2][1]["content"])
         visible = [e for e in self.room.events() if e.get("reply") == msg and not e.get("internal_coordination")]
         self.assertEqual([e["author"] for e in visible], ["MASTER IA"])
-        self.assertEqual(visible[0]["specialist_sources"][0]["name"], "Especialista · Datos")
+        advisor = self.room.d["paperclip"]["specialist_profiles"]["data"]
+        self.assertEqual(visible[0]["specialist_sources"][0]["name"], advisor["name"])
+        self.assertNotIn(advisor["name"], ("Datos", "Especialista · Datos"))
+
+    def test_utility_doubt_consults_ux_and_generic_followup_stays_on_product(self):
+        self.db.set_prefs(delegated=True, auto_work=True)
+        (self.repo / "prototype.html").write_text("<button>Hacer ahora</button>", encoding="utf-8")
+        git(self.repo, "add", "prototype.html")
+        git(self.repo, "commit", "-qm", "UI observable")
+        pc = self.room.d["paperclip"]
+        pc["agent_map"]["ux"] = {"agent_id": "ux", "profile_id": "ux", "name": "Sofía", "role_kind": "specialist"}
+        gateway = Mock()
+
+        def critique(_run, _model, messages, **kwargs):
+            self.assertIn("Eres Sofía, especialista de solo lectura", messages[0]["content"])
+            self.assertEqual(kwargs["toolsets"], [])
+            context = json.loads(json.loads(messages[1]["content"])["evidence"])
+            self.assertIn("ver si es util", context["solicitud"])
+            self.assertTrue(any(s["path"] == "prototype.html" and "Hacer ahora" in s["content"] for s in context["muestras"]))
+            return {"state": "completed", "text": "Un botón no prueba que empiecen. Compáralo con usar un temporizador."}
+
+        gateway.chat_completion.side_effect = critique
+        question = "Abnalizad el proyecto para ver si es util"
+        with patch.object(engine, "submit_request") as submit:
+            for text in (question, "Busca mejoras"):
+                msg = self.room.human(text)
+                result = engine.orchestrate_from_chat(self.room, text=text, message_id=msg,
+                                                      paperclip_client=Mock(), hermes_client=gateway)
+                self.assertEqual(result["action"], "product_review")
+                verdict = next(e for e in self.room.events() if e["id"] == result["event_id"])
+                self.assertIn("no valida la utilidad", verdict["text"])
+                source, = verdict["specialist_sources"]
+                self.assertEqual(source["name"], "Sofía")
+                response = next(e for e in self.room.events() if e["id"] == source["event"])
+                self.assertFalse(response["internal_coordination"])
+                self.assertEqual(engine.orchestrate_from_chat(self.room, text=text, message_id=msg,
+                                 hermes_client=gateway)["event_id"], result["event_id"])
+            self.assertIsNone(engine.orchestrate_from_chat(self.room, text="Busca mejoras de código"))
+            submit.assert_not_called()
+        self.assertEqual(gateway.chat_completion.call_count, 2)
+        self.assertIsNone(pc.get("active_task"))
+
+    def test_failed_utility_consultation_never_claims_the_product_is_validated(self):
+        gateway = Mock()
+        gateway.chat_completion.side_effect = RuntimeError("Hermes no disponible")
+        text = "@equipo No veo que sea útil la app"
+        msg = self.room.human(text)
+        result = engine.orchestrate_from_chat(self.room, text=text, message_id=msg, hermes_client=gateway)
+        self.assertIn("No pude completar la consulta", result["result"])
+        self.assertIn("utilidad sigue sin demostrar", result["result"])
+        gateway.chat_completion.assert_called_once()

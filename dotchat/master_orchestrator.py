@@ -4,7 +4,7 @@ import re
 import time
 
 from dotkit.validators import valid_scope_path
-from . import chat_dialogue, ideation, ideation_flow, memory, professional_team
+from . import chat_dialogue, ideation, ideation_flow, memory, teams
 from .store import check
 
 ORCHESTRATOR_NAME = "MASTER IA"
@@ -32,6 +32,111 @@ _AUTONOMOUS_ACTION_RE = re.compile(
 _PURE_QUESTION_RE = re.compile(
     r"(?i)^\s*¿?(?:c[oó]mo|d[oó]nde|por qu[eé]|cu[aá]l(?:es)?|qu[eé] hace|qu[eé] pasa|expl[ií]came)\b"
 )
+_PRODUCT_SUBJECT_RE = re.compile(r"\b(?:app|aplicacion|proyecto|producto|prototipo|herramienta)\b")
+_UTILITY_RE = re.compile(
+    r"\b(?:si\s+(?:de verdad\s+|realmente\s+)?(?:es util|sirve|aporta valor)|"
+    r"(?:no (?:me )?parece|no (?:creo|veo) que (?:sea|es)|no es)\s+util|"
+    r"(?:es|sea)\s+(?:de verdad\s+)?util|que tan util|para que sirve|sirve de algo|que problema resuelve|"
+    r"(?:vale|merece) la pena|(?:alguien|la gente|los usuarios) (?:la |lo )?usaria[n]?|utilidad real|"
+    r"aporta (?:algun )?valor)\b"
+)
+_BARE_IMPROVEMENT_RE = re.compile(r"(?:@(?:equipo|master_ia|master-ia)[,: ]+)?busca(?:d)? mejoras[.!? ]*")
+
+
+def _utility_question(text, project):
+    line = " ".join(ideation._plain(text).split())
+    return bool(_UTILITY_RE.search(line) and (
+        _PRODUCT_SUBJECT_RE.search(line)
+        or (project and re.search(rf"(?<!\w){re.escape(ideation._plain(project))}(?!\w)", line))
+        or re.fullmatch(r"(?:y\s+)?(?:es util|sirve de algo|para que sirve|vale la pena|no (?:me parece|es) util)[.?! ]*", line)
+    ))
+
+
+def _utility_request(room, text, message_id):
+    if direct_agent(room, text, message_id):
+        return None
+    project = room.d["name"]
+    if _utility_question(text, project):
+        return text
+    if not message_id or not _BARE_IMPROVEMENT_RE.fullmatch(ideation._plain(text).strip()):
+        return None
+    # A generic follow-up can still be about value. An explicit code request keeps its own route.
+    events = room.events(35)
+    message = next((e for e in events if e["id"] == message_id), {})
+    parent = next((e for e in reversed(events)
+                   if e["id"] < message_id and e.get("human") and not e.get("personal_dot")
+                   and not _BARE_IMPROVEMENT_RE.fullmatch(ideation._plain(e["text"]).strip())), {})
+    if parent and 0 <= message.get("at", 0) - parent["at"] <= 1200 and _utility_question(parent["text"], project):
+        return parent["text"] + "\nSeguimiento del propietario: " + text
+    return None
+
+
+def review_product_utility(room, text, *, message_id, on_progress=None, on_delta=None,
+                           paperclip_client=None, hermes_client=None):
+    """Ask a separate product/UX voice for a read-only, evidence-based critique."""
+    from . import paperclip_engine as engine
+
+    if message_id:
+        previous = next((e for e in reversed(room.events(90)) if e.get("reply") == message_id
+                         and (e.get("evidence") or {}).get("kind") == "product_verdict"), None)
+        if previous:
+            return {"orchestrated": True, "action": "product_review", "event_id": previous["id"]}
+
+    pc = engine._pc(room)
+    roster = [p for p in (pc.get("agent_map") or {}).values() if not p.get("approval_required")]
+    profile = teams.covering_agent(roster, "product")
+    key, skill = "product", "Producto"
+    if not profile:
+        profile = teams.covering_agent(roster, "ux")
+        if profile:
+            key, skill = "ux", "UX y accesibilidad"
+    advisor = engine.consultation_companion(room, key, profile)
+    name = advisor["name"]
+    revision, _, snippets = engine._chat_evidence(room, f"{text}\nREADME.md\nprototype.html\nindex.html", include_source=True)
+    # Keep the use case and prototype ahead of unrelated implementation details.
+    snippets = sorted(snippets, key=lambda s: {"readme.md": 0, "prototype.html": 1, "index.html": 1}.get(
+        s["path"].rsplit("/", 1)[-1].casefold(), 2))[:3]
+    files = [s["path"] for s in snippets]
+    start = engine.orchestrator_announce(
+        room, f"@{name} ({skill}), cuestiona si esta app le ahorra algo a alguien frente a lo que ya hace sin ella. "
+        "Quiero una crítica honesta, no otra lista de funciones.",
+        reply=message_id, evidence={"kind": "product_review_started", "revision": revision, "files": files},
+        key=f"utility-start-{room.id}-{message_id}" if message_id else None,
+    )
+    engine._notify(on_progress)
+    consulted = False
+    sources = []
+    try:
+        advice = engine.consult_specialist(
+            room, skill=skill, existing=advisor, reason="El propietario pone en duda la utilidad real de la app.",
+            question=("Actúa como una segunda opinión escéptica. Di primero si hay un problema concreto y para quién; contrasta "
+                      "la app con la alternativa más sencilla, incluida no usarla. Si el beneficio no compensa la fricción, dilo. "
+                      "Separa lo que se ve en el prototipo de lo que falta medir con personas; un clic no prueba un resultado real. "
+                      "Da una prueba pequeña y un criterio para abandonar o replantear. No inventes resultados ni propongas editar código. "
+                      "Responde en 1–3 frases, en texto natural."),
+            deliverable="Una objeción concreta y un criterio para decidir si merece seguir.",
+            evidence_text=json.dumps({"solicitud": text[:620], "proyecto": room.d["name"], "revision": revision,
+                "muestras": [{**s, "content": s["content"][:780]} for s in snippets]}, ensure_ascii=False),
+            reply_to=start, revision=revision, task_scope=False, on_progress=on_progress, on_delta=on_delta,
+            paperclip_client=paperclip_client, hermes_client=hermes_client,
+        )
+        sources = [{"name": name, "summary": advice["result"][:750], "event": advice["event_id"]}]
+        consulted = True
+    except (ValueError, OSError, RuntimeError):
+        pass
+
+    conclusion = ("El diagnóstico de arriba no valida la utilidad. Yo no añadiría funciones por ahora: primero compararía "
+                  "el resultado real con y sin la app. Si no mejora lo que la gente ya hace, la replantearía o la descartaría."
+                  if consulted else
+                  f"No pude completar la consulta con @{name}. La utilidad sigue sin demostrar: que el prototipo funcione no "
+                  "dice si alguien lo necesita. Yo no añadiría funciones sin aclarar esa duda.")
+    event = engine.orchestrator_announce(
+        room, conclusion, reply=message_id,
+        evidence={"kind": "product_verdict", "revision": revision, "files": files, "consulted": consulted}, sources=sources,
+        key=f"utility-verdict-{room.id}-{message_id}" if message_id else None,
+    )
+    engine._notify(on_progress)
+    return {"orchestrated": True, "action": "product_review", "event_id": event, "result": conclusion}
 
 
 def is_proceed_command(text):
@@ -72,7 +177,7 @@ def use_master_reply(room, text, message_id):
         return False
     if _AUTONOMOUS_ACTION_RE.search(clean) and not _PURE_QUESTION_RE.search(clean) and not clean.lstrip().startswith("¿"):
         return False
-    if (professional_team.wants_directions(text or "") or ideation_flow.room_phase(room) in ("idea_selected_unstarted", "prototype_retry_pending")) and not engine._active_repo_task(room)[1]:
+    if (teams.wants_directions(text or "") or ideation_flow.room_phase(room) in ("idea_selected_unstarted", "prototype_retry_pending")) and not engine._active_repo_task(room)[1]:
         if engine._seed_step(room, room.state()[1]["config"], engine._repo_tracked_files(room)):
             return False
     return not consult.requested(text or "")
@@ -95,7 +200,7 @@ def idea_question(ideas):
     return f"¿Con cuál seguimos? Dime {options}. Si ninguna te encaja, dime qué público o problema prefieres explorar."
 
 
-def reply_as_master(room, *, text, message_id, on_progress=None, synthesis=None, sources=(), paperclip_client=None, hermes_client=None):
+def reply_as_master(room, *, text, message_id, on_progress=None, on_delta=None, synthesis=None, sources=(), paperclip_client=None, hermes_client=None):
     """One front door for pure owner Q&A or product synthesis; execution goes through orchestrate/team dialogue."""
     from . import paperclip_engine as engine
     from .automation import delegated
@@ -153,10 +258,10 @@ def reply_as_master(room, *, text, message_id, on_progress=None, synthesis=None,
     }
     context["professional_coverage"] = [
         {"role": p["skill"], "responsibility": p["responsibility"]}
-        for p in professional_team.coverage(config["brief"])
+        for p in teams.coverage(config["brief"])
     ]
     context["next_step"] = engine._seed_step(room, config, paths)
-    requested_role = professional_team.requested_reserve(text, config["brief"]) if not synthesis else None
+    requested_role = teams.requested_reserve(text, config["brief"]) if not synthesis else None
     if requested_role:
         try:
             support = engine.consult_specialist(
@@ -170,7 +275,7 @@ def reply_as_master(room, *, text, message_id, on_progress=None, synthesis=None,
                 revision=revision,
                 task_scope=False,
                 visible=False,
-                existing=professional_team.covering_agent(list((pc.get("agent_map") or {}).values()), requested_role["key"]),
+                existing=teams.covering_agent(list((pc.get("agent_map") or {}).values()), requested_role["key"]),
                 on_progress=on_progress,
                 paperclip_client=paperclip_client,
                 hermes_client=hermes_client,
@@ -195,7 +300,7 @@ def reply_as_master(room, *, text, message_id, on_progress=None, synthesis=None,
             "Habla directamente con el propietario del proyecto como su orquestador. Responde tú, no delegues la respuesta ni le pidas que hable con otro agente. "
             "Si pregunta por el equipo de una aplicación que empieza, decide qué rol aporta valor ahora y cuáles esperar. "
             "Si falta una decisión para avanzar, haz tú una sola pregunta concreta. No propongas editar el README o crear archivos como respuesta genérica. "
-            "Retoma la pregunta o decisión pendiente antes de cambiar de tema. Usa hasta 150 palabras y no repitas un informe de contexto. "
+            "Retoma la pregunta o decisión pendiente y responde en 1–3 frases, unas 45 palabras, sin repetir el contexto. "
             "No digas que has convocado agentes o editado código si el contexto no lo acredita."
         )
     allow_consult = delegated(room) and not synthesis and not requested_role
@@ -219,6 +324,7 @@ def reply_as_master(room, *, text, message_id, on_progress=None, synthesis=None,
         sources=sources,
         existing={"name": ORCHESTRATOR_NAME, "requested_model": engine.MASTER_MODEL},
         on_progress=on_progress,
+        on_delta=on_delta,
         paperclip_client=paperclip_client,
         hermes_client=hermes_client,
     )
@@ -237,7 +343,7 @@ def reply_as_master(room, *, text, message_id, on_progress=None, synthesis=None,
                 visible=False,
                 revision=revision,
                 on_progress=on_progress,
-                existing=professional_team.covering_agent(
+                existing=teams.covering_agent(
                     list((pc.get("agent_map") or {}).values()),
                     chat_dialogue.specialist_identity(request["skill"])[0],
                 ),
@@ -263,13 +369,17 @@ def reply_as_master(room, *, text, message_id, on_progress=None, synthesis=None,
 
 
 def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master", message_id=None,
-                          request_id=None, on_progress=None, paperclip_client=None, hermes_client=None):
+                          request_id=None, on_progress=None, on_delta=None, paperclip_client=None, hermes_client=None):
     """Local MASTER IA orchestrator: detects execution orders ('sigue', 'dale', 'hazlo', 'MASTER IA ...') and launches/retries tasks."""
     from . import paperclip_engine as engine
     from .automation import delegated
 
     pc = engine._pc(room)
     clean = (text or "").strip()
+    utility = _utility_request(room, clean, message_id) if origin_channel == "master" else None
+    if utility:
+        return review_product_utility(room, utility, message_id=message_id, on_progress=on_progress, on_delta=on_delta,
+                                      paperclip_client=paperclip_client, hermes_client=hermes_client)
     if ideation.requested(clean):
         return None
 

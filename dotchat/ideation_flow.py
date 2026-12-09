@@ -1,7 +1,7 @@
 """Single source of truth for ideation, prototype launching and automatic retry recovery."""
 import time
 
-from . import chat_dialogue, ideation, memory, professional_team
+from . import chat_dialogue, ideation, memory, teams
 from .paperclip import PaperclipError
 from .store import check
 
@@ -135,11 +135,12 @@ def start_idea_prototype(room, board, number, *, message_id, request_id=None, or
         room,
         title=f"Prototipo navegable de {idea['name']}",
         path="prototype.html",
+        extra_paths=["prototype.css", "prototype.js"],
         prototype=True,
         criteria=[
             f"Público: {idea['audience']} Problema: {idea['problem']}",
             f"Flujo principal: {idea['prototype']} Diferenciación: {idea['difference']}",
-            "Un HTML autónomo y acotado (hasta 160 líneas), datos de ejemplo, sin cuentas, llamadas de red ni infraestructura externa.",
+            "Un HTML local y acotado (hasta 160 líneas), con CSS y JavaScript inline o en prototype.css y prototype.js si aportan claridad. Usa datos de ejemplo sin cuentas ni llamadas de red.",
             f"Validación propuesta: {idea['validation']}",
         ],
         request_id=request_id,
@@ -239,7 +240,7 @@ def advance_idea_board(room, *, message_id, request_id=None, choose_only=False, 
                 reply_to=start,
                 task_scope=False,
                 visible=False,
-                existing=professional_team.covering_agent(list((pc.get("agent_map") or {}).values()), "engineering"),
+                existing=teams.covering_agent(list((pc.get("agent_map") or {}).values()), "engineering"),
                 on_progress=on_progress,
                 paperclip_client=pclient,
                 hermes_client=hclient,
@@ -483,7 +484,7 @@ def discover_products(room, text, message_id, progress, pclient, hclient, *, eng
             reply_to=opening,
             task_scope=False,
             visible=False,
-            existing=professional_team.covering_agent(agents, "engineering" if engineering else "marketing"),
+                existing=teams.covering_agent(agents, "engineering" if engineering else "marketing"),
             on_progress=progress,
             paperclip_client=pclient,
             hermes_client=hclient,

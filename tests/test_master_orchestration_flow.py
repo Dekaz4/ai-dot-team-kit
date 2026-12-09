@@ -131,7 +131,7 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
     def test_anti_silence_when_advance_idea_board_engineering_consult_fails(self):
         self._seed_ideas(selected=None)
         hermes_fail = Mock()
-        hermes_fail.start_run.side_effect = RuntimeError("Hermes timeout")
+        hermes_fail.chat_completion.side_effect = RuntimeError("Hermes timeout")
         res = engine.advance_idea_board(
             self.room,
             message_id=self.room.human("Elige tú"),

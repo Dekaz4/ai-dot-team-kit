@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="es" data-theme="__DOTCHAT_THEME__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dot Chat · Espacio de proyecto</title>
+<meta name="dotchat-token" content="__DOTCHAT_TOKEN__">
+<link rel="stylesheet" href="/static/workspace.css">
+</head>
+<body>
+<svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+  <symbol id="i-brand" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="m10 4 2.2 5.8L18 12l-5.8 2.2L10 20l-2.2-5.8L2 12l5.8-2.2zM18.8.8l1.3 3.1 3.1 1.3-3.1 1.3-1.3 3.1-1.3-3.1-3.1-1.3 3.1-1.3zM18.5 16l.9 2.2 2.2.8-2.2.9-.9 2.1-.8-2.1-2.2-.9 2.2-.8z"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .9a11.1 11.1 0 0 0-3.51 21.63c.55.1.76-.24.76-.54v-2.1c-3.09.67-3.74-1.31-3.74-1.31-.5-1.28-1.24-1.62-1.24-1.62-1.01-.69.08-.68.08-.68 1.12.08 1.7 1.15 1.7 1.15.99 1.7 2.59 1.21 3.23.92.1-.72.39-1.21.7-1.49-2.47-.28-5.07-1.23-5.07-5.48 0-1.21.43-2.2 1.15-2.98-.11-.28-.5-1.41.11-2.94 0 0 .94-.3 3.05 1.14a10.6 10.6 0 0 1 5.55 0c2.12-1.44 3.05-1.14 3.05-1.14.61 1.53.22 2.66.11 2.94.72.78 1.15 1.77 1.15 2.98 0 4.26-2.6 5.2-5.08 5.48.4.35.75 1.03.75 2.07v3.06c0 .3.2.65.76.54A11.1 11.1 0 0 0 12 .9Z"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path fill="currentColor" fill-opacity=".18" d="M3 6h6l2.5 2H21v11H3z"/><path d="M3 8V6.5A1.5 1.5 0 0 1 4.5 5H9l2.5 2H19a2 2 0 0 1 2 2v8.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="7" r="2.5"/><path d="M6 7.5v9m0 0c1-5 11-1 12-7"/></symbol>
+  <symbol id="i-team" viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2m1-14a3 3 0 0 1 0 6m2 2a5 5 0 0 1 3 4v2"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M15 5v14"/></symbol>
+  <symbol id="i-tune" viewBox="0 0 24 24"><path d="M3 7h7m5 0h6M3 17h3m5 0h10"/><circle cx="12.5" cy="7" r="2.5"/><circle cx="8.5" cy="17" r="2.5"/></symbol>
+  <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 14a4.5 4.5 0 0 0 8 0m-8-5h.1m7.8 0h.1"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M5 19v-5m6 5V9m6 10V4" stroke-width="3"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m7 8-4 4 4 4m10-8 4 4-4 4m-4-11-2 14"/></symbol>
+  <symbol id="i-model" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 3v3m6-3v3m-6 12v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 5v13H6zM14 3v6h4"/></symbol>
+  <symbol id="i-retry" viewBox="0 0 24 24"><path d="M4 5v6h6M4.5 11a8 8 0 1 1 2 7"/></symbol>
+</defs></svg>
+<div class="app-shell">
+  <aside class="sidebar" id="projectSidebar" aria-label="Proyectos">
+    <div class="sidebar-top">
+      <div class="brand-row">
+        <div class="brand-title">
+          <div class="brand-logo"><svg class="ui-icon" aria-hidden="true"><use href="#i-brand"/></svg></div>
+          <span>Dot Chat</span>
+        </div>
+        <div class="top-mini-actions">
+          <button class="quiet-btn" id="btnTheme" aria-label="Cambiar tema: __DOTCHAT_THEME_LABEL__" title="Cambiar tema: __DOTCHAT_THEME_LABEL__"><svg class="ui-icon" aria-hidden="true"><use href="#i-theme"/></svg></button>
+          <button class="quiet-btn" id="btnConnectionsTop" aria-label="Configurar conexiones y modelos" title="Configurar conexiones y modelos"><svg class="ui-icon" aria-hidden="true"><use href="#i-tune"/></svg></button>
+          <button class="icon-pill" id="btnHideList" aria-label="Cerrar lista de proyectos" onclick="document.getElementById('projectSidebar').classList.remove('show-list')">✕</button>
+        </div>
+      </div>
+      <div class="search-box">
+        <span class="search-icon"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg></span>
+        <input type="search" id="chatSearch" aria-label="Buscar chat o proyecto" placeholder="Buscar chat o proyecto…">
+      </div>
+      <button id="btnGitHub" title="Buscar y vincular repositorios de GitHub"><svg class="ui-icon" aria-hidden="true"><use href="#i-github"/></svg> Explorar GitHub <span class="nav-arrow" aria-hidden="true">›</span></button>
+    </div>
+
+    <div class="nav-caption">Proyectos <span id="roomCount"></span></div>
+    <div class="chat-list" id="chatList"></div>
+
+    <div class="sidebar-footer">
+      <button class="btn-new-project" id="btnLinkProject" title="Vincular proyecto Git desde una carpeta"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg> Proyecto local</button>
+    </div>
+  </aside>
+
+  <!-- CENTER CHAT STAGE -->
+  <main class="chat-stage chat-wallpaper" id="chatStage">
+    <!-- Header -->
+    <header class="chat-header" id="chatHeader" style="display:none">
+      <button class="hdr-btn icon-only" id="btnChatList" aria-label="Ver proyectos" onclick="document.getElementById('projectSidebar').classList.add('show-list')">☰</button>
+      <div class="header-left">
+        <span class="project-mark"><svg class="ui-icon" aria-hidden="true"><use href="#i-folder"/></svg></span>
+        <div class="header-titles">
+          <h1 class="header-name" id="headerTitle">Proyecto</h1>
+          <div class="repo-line" id="headerRepo"></div>
+          <div class="header-status">
+            <span class="status-dot" id="headerDot"></span>
+            <span id="headerSubtitle"></span>
+          </div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button class="hdr-btn" id="btnConsultCode" title="Comparar oportunidades de mejora"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg><span id="consultLabel">Buscar mejoras</span></button>
+        <button class="hdr-btn icon-only" id="btnRetryTop" style="display:none" aria-label="Reintentar último mensaje" title="Reintentar último mensaje"><svg class="ui-icon" aria-hidden="true"><use href="#i-retry"/></svg></button>
+        <button class="hdr-btn danger" id="btnStopResume" style="display:none">⏹ Detener</button>
+        <button class="hdr-btn ok" id="btnFinishRelease" style="display:none" title="Termina el trabajo pendiente, revisa y saca una versión utilizable sin abrir más rondas">✅ Finalizar versión</button>
+        <button class="hdr-btn" id="btnToggleDrawer" aria-label="Detalles del proyecto" aria-controls="infoDrawer" title="Detalles del proyecto"><svg class="ui-icon" aria-hidden="true"><use href="#i-panel"/></svg><span id="detailsButtonLabel">Detalles</span></button>
+      </div>
+    </header>
+
+    <!-- Quick Agent Mention & API Chips -->
+    <div class="agent-chips-bar" id="agentChipsBar" style="display:none"></div>
+
+    <div class="pinned-milestone" id="pinnedMilestone" aria-live="polite" hidden></div>
+
+    <!-- Messages Feed -->
+    <div class="feed" id="feedContainer">
+      <div class="feed-inner" id="feedInner"></div>
+    </div>
+
+    <!-- Bottom Composer -->
+    <div class="composer-wrap" id="composerWrap" style="display:none">
+      <div class="composer-inner">
+        <!-- Autocomplete Popover -->
+        <div class="suggest-popover" id="suggestPopover"></div>
+
+        <!-- Plus Action Menu -->
+        <div class="quick-menu" id="plusMenu">
+          <div class="quick-menu-item" data-act="attach-file">📎 Adjuntar #archivo del repo</div>
+          <div class="quick-menu-item" data-act="team-round">🤝 Pedir debate a @equipo</div>
+          <div class="quick-menu-item" data-act="search-code">🔍 Buscar mejoras</div>
+          <div class="quick-menu-item" data-act="inspect-code">Revisar sin hacer cambios</div>
+          <div class="quick-menu-item" data-act="new-work">🚀 Iniciar Nueva mejora guiada</div>
+          <div class="quick-menu-item" data-act="new-debate">🧹 Reiniciar contador de debate</div>
+        </div>
+
+        <!-- Emoji Picker -->
+        <div class="quick-menu" id="emojiMenu" style="left:46px">
+          <div class="emoji-grid" id="emojiGrid"></div>
+        </div>
+
+        <!-- Reply Banner -->
+        <div class="reply-banner" id="replyBanner">
+          <div><strong id="replyAuthor">Respondiendo</strong>: <span id="replyPreview"></span></div>
+          <button class="pill-tag-btn" id="btnCancelReply">✕</button>
+        </div>
+
+        <!-- Input Bar -->
+        <div class="composer-row">
+          <button class="circle-tool-btn" id="btnPlus" aria-label="Acciones y adjuntos" title="Acciones y adjuntos"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+          <div class="input-pill">
+            <textarea id="msgInput" aria-label="Mensaje" rows="1" placeholder="Escribe un mensaje, @agente o @equipo…"></textarea>
+            <button class="pill-tag-btn" id="btnAtHint" title="Mencionar agente">@</button>
+            <button class="pill-tag-btn" id="btnHashHint" title="Referenciar archivo del repositorio">#</button>
+            <button class="pill-tag-btn" id="btnEmoji" aria-label="Insertar emoji" title="Insertar emoji"><svg class="ui-icon" aria-hidden="true"><use href="#i-smile"/></svg></button>
+          </div>
+          <button class="send-fab" id="btnSend" title="Enviar mensaje (Enter)">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <aside class="info-drawer" id="infoDrawer" aria-labelledby="detailsTitle">
+    <div class="detail-head">
+      <div class="detail-title"><h2 id="detailsTitle">Detalles del proyecto</h2>
+        <button class="quiet-btn" id="btnHideDrawer" aria-label="Cerrar panel">✕</button>
+      </div>
+      <div class="detail-tabs" role="group" aria-label="Vista de detalles">
+        <button id="showTeam" aria-controls="detailsTeam" aria-pressed="true">Equipo</button>
+        <button id="showActivity" aria-controls="detailsActivity" aria-pressed="false">Actividad</button>
+        <button id="showPreview" aria-controls="detailsPreview" aria-pressed="false">👁 Vista previa</button>
+        <button id="btnRoomGitHub" title="Gestionar GitHub y permisos de push"><svg class="ui-icon" aria-hidden="true"><use href="#i-github"/></svg> GitHub</button>
+      </div>
+    </div>
+    <div class="drawer-section" id="detailsTeam">
+      <div class="section-title"><h3 id="agentListTitle">Agentes del proyecto</h3>
+        <label class="quiet-btn team-filter" title="Filtrar agentes por participación"><svg class="ui-icon" aria-hidden="true"><use href="#i-tune"/></svg><select id="teamTabs" aria-label="Filtrar agentes por participación"></select></label>
+        <button class="quiet-btn" id="btnAddAgent" aria-label="Añadir agente" title="Añadir agente"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+      </div>
+      <div id="drawerMembers"></div>
+      <div id="drawerNeeds"></div>
+      <button class="btn-secondary" id="btnTeamAnalysis" aria-describedby="teamAnalysisHelp"><svg class="ui-icon" aria-hidden="true"><use href="#i-team"/></svg> Analizar equipo</button>
+      <div class="work-note" id="teamAnalysisHelp" aria-live="polite"></div>
+    </div>
+    <div id="detailsActivity" hidden>
+      <div class="drawer-section"><div class="drawer-label">Actividad reciente</div>
+        <ol class="activity-list" id="recentActivity"></ol>
+      </div>
+      <div class="drawer-section"><div class="drawer-label">Herramientas del proyecto</div>
+        <div class="work-note" id="projectAssessment"></div>
+        <div class="project-tools">
+          <button class="btn-secondary" id="btnPersonalDot">Mi Dot de ChatGPT</button>
+          <button class="btn-secondary" id="btnTeamDebate">Debate de equipo</button>
+          <button class="btn-secondary" id="btnToggleLogs" aria-pressed="false">Ver debate técnico</button>
+        </div>
+        <div id="drawerEngine"></div>
+      </div>
+    </div>
+
+    <section class="drawer-section" id="detailsPreview" aria-label="Vista previa del repositorio" hidden>
+      <div class="drawer-label"><span id="previewVersion">Archivos versionados</span><button id="btnExpandPreview" class="icon-pill" aria-pressed="false">Ampliar</button></div>
+      <div class="preview-controls">
+        <input id="previewSearch" type="search" aria-label="Filtrar archivos" placeholder="Filtrar archivos…">
+        <button id="btnRefreshPreview" class="icon-pill" aria-label="Actualizar vista previa" title="Actualizar">↻</button>
+      </div>
+      <div class="preview-files" id="previewFiles" aria-label="Explorador de archivos"></div>
+      <p class="work-note" id="previewStatus" role="status"></p>
+      <iframe id="previewFrame" class="preview-frame" title="Vista previa aislada" sandbox="allow-scripts" referrerpolicy="no-referrer" hidden></iframe>
+      <pre class="diff-box preview-source" id="previewSource" tabindex="0" hidden></pre>
+    </section>
+
+    <div class="drawer-section">
+      <div class="drawer-label">
+        <span>Mejora de código</span>
+        <span id="kitPhaseBadge" class="chip-api-tag">Libre</span>
+      </div>
+      <div id="delegationHint" class="work-note" hidden>Coordinación local activa · solo revisas cambios importantes</div>
+      <div id="drawerWorkBox" aria-live="polite"></div>
+    </div>
+
+    <div class="drawer-section">
+      <div class="drawer-label">
+        <span>Consumo</span>
+      </div>
+      <div id="drawerUsage" style="font-size:12.5px;color:var(--muted);line-height:1.6"></div>
+      <details class="drawer-extra"><summary>Detalles de la ronda</summary><div id="roundDetails"></div>
+        <div class="project-tools"><button class="icon-pill" id="btnNewDebateDrawer">Nuevo debate</button>
+          <button class="icon-pill" id="btnOpenLimits">Ajustar límites</button></div>
+      </details>
+    </div>
+  </aside>
+</div>
+
+<!-- MODAL 1: API Connections & Free Default Settings -->
+<div class="modal-backdrop" id="modalConnections">
+  <div class="modal-card wide">
+    <div class="modal-head">
+      <h2>Conexiones, automatización y consumo</h2>
+      <button class="modal-close" data-close="modalConnections">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="provider-card" style="background:var(--accent-soft);border-color:var(--accent)">
+        <div class="provider-head">
+          <div class="provider-title">Modelo por defecto</div>
+          <button class="btn-primary" id="btnApplyOpenAIAll" title="Configura todos tus agentes existentes en OpenAI con selección automática de modelo">⚡ Activar OpenAI Auto en todos los agentes</button>
+        </div>
+        <p style="font-size:12.6px;margin:6px 0 10px;line-height:1.45">
+          El modelo <strong>auto</strong> se elige según la tarea y el proveedor de cada agente. Una conexión de pago puede generar costes.
+        </p>
+        <div style="margin-bottom:10px">
+          <div class="field" style="margin:0">
+            <label>Modo por defecto al crear agentes</label>
+            <select id="prefDefaultProvider">
+              <option value="auto">Automático (modo Gratis)</option>
+              <option value="openai">OpenAI Auto · Luna, Sol y Astra</option>
+              <option value="free">Gratuito por defecto (Auto-Fallback $0)</option>
+              <option value="gemini">Google Gemini Smart Auto</option>
+              <option value="deepseek">DeepSeek Smart Auto</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field" style="margin:0">
+            <label>Proveedor gratuito prioritario (para agentes en modo Gratis)</label>
+            <select id="prefFreePrimary">
+              <option value="openrouter">OpenRouter (openrouter/free y :free)</option>
+              <option value="gemini">Google Gemini API (requiere cuenta de capa gratuita)</option>
+              <option value="groq">Groq (requiere cuenta de capa gratuita)</option>
+              <option value="ollama">Ollama Local (127.0.0.1 sin clave)</option>
+            </select>
+          </div>
+          <div class="field" style="margin:0">
+            <label>Relevos automáticos entre agentes (@mención)</label>
+            <select id="prefMaxHops">
+              <option value="3">Activado · hasta 3 relevos por turno (Recomendado)</option>
+              <option value="5">Activado · debate extendido (5 relevos)</option>
+              <option value="1">Activado · máximo 1 relevo</option>
+              <option value="0">Desactivado · solo responden a humanos</option>
+            </select>
+          </div>
+          <div class="field" style="margin:0;grid-column:1/-1">
+            <label>Encadenamiento autónomo tras cada mejora integrada (MASTER IA)</label>
+            <select id="prefAutonomousCycles">
+              <option value="-1">Continuo hasta pausar (Recomendado)</option>
+              <option value="3">Encadenar hasta 3 mejoras seguidas</option>
+              <option value="0">Pausar tras cada entrega (1 ciclo)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="provider-card">
+        <label><input type="checkbox" id="prefAutoWork" checked> <strong>Coordinar automáticamente las mejoras que encargue</strong></label>
+        <p class="work-note">El equipo prepara el cambio en una rama y otro agente lo revisa. Si desactivas la coordinación, las búsquedas se quedan en propuestas.</p>
+        <label><input type="checkbox" id="prefDelegated"> <strong>Delegar las decisiones en Dekaz para todos los proyectos</strong></label>
+        <p class="work-note">Con la coordinación activa, «Buscar mejoras» permite enviar el archivo y sus cambios a las conexiones de los agentes. Puede consumir saldo. Dekaz integra localmente las correcciones comprobadas y te reserva los cambios importantes o de alcance incierto. El push del equipo se autoriza por separado en GitHub.</p>
+      </div>
+      <div id="connectionsList"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" data-close="modalConnections">Cerrar</button>
+      <button class="btn-primary" id="btnSavePrefs">Guardar preferencias</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL 2: Add / Edit Agent & Per-Agent API Override -->
+<div class="modal-backdrop" id="modalAgent">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="agentModalTitle">
+    <div class="modal-head">
+      <h2 id="agentModalTitle">✨ Configurar Agente</h2>
+      <button class="modal-close" data-close="modalAgent" aria-label="Cerrar">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="agentTemplatesSection">
+        <div class="drawer-label">Añadir compañero con la conexión predeterminada</div>
+        <div class="template-grid" id="agentTemplatesGrid"></div>
+        <div id="existingRosterBox" style="margin-bottom:14px;display:none">
+          <label style="font-size:12px;font-weight:700;display:block;margin-bottom:5px">O reutilizar agente de otro proyecto:</label>
+          <div style="display:flex;gap:8px">
+            <select id="existingAgentSelect" style="flex:1;padding:8px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);color:var(--ink)"></select>
+            <button class="btn-secondary" id="btnAttachExisting">Vincular</button>
+          </div>
+        </div>
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0">
+      </div>
+
+      <input type="hidden" id="agMid">
+      <div id="agAssignment" hidden></div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="agName">Nombre del agente (sin espacios)</label>
+          <input type="text" id="agName" maxlength="32" placeholder="Sofia, Iria, Brais">
+        </div>
+        <div class="field">
+          <label for="agAvatar">Avatar y color</label>
+          <div style="display:flex;gap:8px">
+            <input type="text" id="agAvatar" value="✨" style="width:64px;text-align:center;font-size:18px">
+            <input type="color" id="agColor" aria-label="Color del agente" value="#8b5cf6" style="height:40px;padding:3px;cursor:pointer">
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label for="agProfile">Rol en el equipo</label>
+          <select id="agProfile"></select>
+        </div>
+        <div class="field">
+          <label for="agProvider">API para este agente</label>
+          <select id="agProvider"></select>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label for="agModel">Modelo</label>
+          <input type="text" id="agModel" list="agModelSuggestions" placeholder="auto / openrouter/free">
+          <datalist id="agModelSuggestions"></datalist>
+          <small id="agProviderHint">Por defecto usa el modelo gratuito activo con auto-fallback.</small>
+        </div>
+        <div class="field">
+          <label for="agAlias">Alias de clave</label>
+          <input type="text" id="agAlias" value="DEFAULT" placeholder="DEFAULT">
+          <small>Usa DEFAULT o un alias distinto por cuenta.</small>
+        </div>
+      </div>
+
+      <div class="field" id="agCustomUrlWrap" style="display:none">
+        <label for="agCustomUrl">URL compatible con OpenAI</label>
+        <input type="text" id="agCustomUrl" placeholder="http://127.0.0.1:1234/v1/chat/completions">
+      </div>
+
+      <div class="field">
+        <label for="agInstructions">Personalidad, instrucciones y especialidad</label>
+        <textarea id="agInstructions" rows="4" maxlength="2000" placeholder="Indica cómo debe colaborar, revisar o programar este agente..."></textarea>
+      </div>
+
+      <div id="agPingResult" style="font-size:12.5px;margin-top:6px"></div>
+    </div>
+    <div class="modal-foot" style="justify-content:space-between">
+      <div style="display:flex;gap:8px">
+        <button class="btn-secondary" id="btnTestAgentApi">⚡ Probar API</button>
+        <button class="btn-secondary" id="btnDetachAgent" style="display:none;color:#e11d48">Quitar del grupo</button>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="btn-secondary" data-close="modalAgent">Cancelar</button>
+        <button class="btn-primary" id="btnSaveAgent">Guardar agente</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL 3: Link / Onboard Git Project -->
+<div class="modal-backdrop" id="modalProject">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>📁 Vincular Proyecto o Repositorio Git</h2>
+      <button class="modal-close" data-close="modalProject">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label>Carpeta local del proyecto</label>
+        <div style="display:flex;gap:8px">
+          <input type="text" id="projPath" placeholder="C:\Proyectos\MiApp">
+          <button class="btn-secondary" id="btnBrowseFolder">Examinar…</button>
+        </div>
+        <small>Si el repositorio aún no estaba incorporado al kit, Dot Chat lo inspeccionará y creará su estado automáticamente en 1 clic.</small>
+      </div>
+      <div class="field">
+        <label>Nombre visible del grupo (opcional)</label>
+        <input type="text" id="projName" placeholder="Se detectará automáticamente de la carpeta">
+      </div>
+      <div class="field">
+        <label for="projObjective">¿Qué quieres conseguir? (opcional)</label>
+        <textarea id="projObjective" rows="2" maxlength="1000" placeholder="Por ejemplo, evitar pedidos duplicados cuando se corta la conexión"></textarea>
+        <small>El objetivo ayuda a identificar las especialidades que harán falta.</small>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+        <input type="checkbox" id="projStarterTeam" checked>
+        <span>Configurar el equipo automáticamente según el proyecto</span>
+      </label>
+      <p class="work-note">Dekaz revisará el repositorio y te explicará a quién asigna cada entrega. Solo trabajarán los agentes necesarios en cada turno.</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" data-close="modalProject">Cancelar</button>
+      <button class="btn-primary" id="btnConfirmProject">Vincular y abrir chat</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL 4: New Governed Code Improvement (Nueva Mejora) -->
+<div class="modal-backdrop" id="modalWork">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>🚀 Nueva Mejora de Código Controlada</h2>
+      <button class="modal-close" data-close="modalWork">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label>Objetivo de la mejora</label>
+        <input type="text" id="wkTitle" placeholder="Ej: Validar entradas negativas y documentar función">
+      </div>
+      <div class="field">
+        <label>Archivo versionado a mejorar</label>
+        <input type="text" id="wkPath" list="wkFilesList" placeholder="Selecciona un archivo del repositorio">
+        <datalist id="wkFilesList"></datalist>
+      </div>
+      <div class="field">
+        <label>Criterios de verificación (uno por línea)</label>
+        <textarea id="wkCriteria" rows="3" placeholder="El caso base sigue funcionando&#10;Se rechazan valores inválidos con mensaje claro"></textarea>
+      </div>
+      <div class="field">
+        <label>Competencias requeridas</label>
+        <div id="wkNeedsBox" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+      </div>
+      <div class="field">
+        <label>Asignación de responsables</label>
+        <div id="wkBindingsBox"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" data-close="modalWork">Cancelar</button>
+      <button class="btn-primary" id="btnStartWork">Autorizar e iniciar mejora</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL 5: File / Event Code Viewer -->
+<div class="modal-backdrop" id="modalViewer">
+  <div class="modal-card wide">
+    <div class="modal-head">
+      <h2 id="viewerTitle">Archivo</h2>
+      <button class="modal-close" data-close="modalViewer">✕</button>
+    </div>
+    <div class="modal-body">
+      <pre id="viewerContent" class="diff-box" style="max-height:62vh;white-space:pre-wrap"></pre>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL 6: Round Limits -->
+<div class="modal-backdrop" id="modalLimits">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>⚙️ Límites de Ronda del Grupo</h2>
+      <button class="modal-close" data-close="modalLimits">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="grid-2">
+        <div class="field"><label>Máx. intervenciones por ronda</label><input type="number" id="limCalls" min="1" max="120"></div>
+        <div class="field"><label>Duración máxima (segundos)</label><input type="number" id="limSeconds" min="10" max="7200"></div>
+        <div class="field"><label>Tokens máx. salida por llamada</label><input type="number" id="limOutput" min="64" max="8192"></div>
+        <div class="field"><label>Reserva total de salida</label><input type="number" id="limTotal" min="128" max="250000"></div>
+      </div>
+      <p id="limWorkHint" hidden>Durante una mejora puedes ampliar las intervenciones y la reserva total de salida.</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" data-close="modalLimits">Cancelar</button>
+      <button class="btn-primary" id="btnSaveLimits">Aplicar límites</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modalDecision">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="decisionTitle">
+    <div class="modal-head">
+      <h2 id="decisionTitle"></h2>
+      <button class="modal-close" data-close="modalDecision" aria-label="Cerrar">✕</button>
+    </div>
+    <div class="modal-body work-status">
+      <div id="decisionDetail"></div>
+      <div class="field" id="decisionField">
+        <label for="decisionText" id="decisionLabel"></label>
+        <textarea id="decisionText" rows="3" maxlength="1000"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" data-close="modalDecision">Volver</button>
+      <button class="btn-primary" id="decisionConfirm"></button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+
+__DOTCHAT_PANELS__
+<script src="/static/workspace.js" defer></script>
+</body>
+</html>

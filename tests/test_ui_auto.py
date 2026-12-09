@@ -3,7 +3,7 @@ import shutil
 import subprocess
 import unittest
 
-from dotchat.web_assets import render_html
+from dotchat.web_assets import render_html, static_resource
 
 
 @unittest.skipUnless(shutil.which("node"), "Las comprobaciones de la interfaz requieren Node")
@@ -13,13 +13,14 @@ class WorkInterface(unittest.TestCase):
 const r=S.room=testRoom;
 r.engine='paperclip'; r.work=null; r.kit_status.task=null;
 r.paperclip={
-  specialist_profiles:[{name:'Especialista · Producto',role:'Producto',profile_id:'product',planned:true,provider:'hermes',model:'auto'}],
+  specialist_profiles:[{name:'Alba',role:'Producto',profile_id:'product',planned:true,provider:'hermes',model:'auto'}],
   next_step:{kind:'discovery',title:'Descubrir qué construir',detail:'Producto e Ingeniería compararán opciones.'}
 };
 drawTeam(r);
-const roster=document.getElementById('drawerMembers').innerHTML;
-assert.match(roster,/Producto[\s\S]*En reserva/);
-assert.match(roster,/data-profile="product"/);
+const support=document.getElementById('drawerNeeds').innerHTML;
+assert.doesNotMatch(document.getElementById('drawerMembers').innerHTML,/Producto|Alba/);
+assert.match(support,/Apoyo bajo demanda[\s\S]*Producto/);
+assert.match(support,/data-profile="product"/);
 assert.match(workPanel(r,false),/Continuar con el equipo/);
 assert.doesNotMatch(workPanel(r,true),/Continuar con el equipo/);
 """)
@@ -30,11 +31,12 @@ const r=S.room=testRoom;
 r.engine='paperclip'; r.work=null; r.kit_status.task=null;
 r.paperclip={proposal:{title:'Mejora <documento>',path:'README.md',important:true,
   revision:'a'.repeat(40),based_on:42,criteria:['Comprobar el resultado'],detail:'Alcance importante'},
-  specialist_profiles:[{name:'Especialista de Producto',profile_id:'product',role:'Producto',provider:'hermes',model:'Auto',status:'error',detail:'Saldo insuficiente (HTTP 402)'}]};
+  specialist_profiles:[{name:'Alba',profile_id:'product',role:'Producto',provider:'hermes',model:'Auto',status:'error',detail:'Saldo insuficiente (HTTP 402)'}]};
 r.usage={count:0,tokens:0,reserved:0}; r.limits={calls:10,output:1500,total:15000};
 renderRoom(false);
 assert.match(document.getElementById("drawerWorkBox").innerHTML, /Tu decisión.*cambio importante/);
-assert.match(document.getElementById("drawerMembers").innerHTML, /Especialista de Producto[\s\S]*Saldo insuficiente \(HTTP 402\)/);
+assert.match(document.getElementById("drawerNeeds").innerHTML, /Alba[\s\S]*Saldo insuficiente \(HTTP 402\)/);
+assert.match(document.getElementById("pinnedMilestone").innerHTML, /Hito fijado[\s\S]*Tu decisión/);
 assert.match(workPanel(r,false), /Aprobar e iniciar/);
 assert.match(workPanel(r,false), /&lt;documento&gt;/);
 assert.doesNotMatch(workPanel(r,true), /Aprobar e iniciar/);
@@ -70,15 +72,17 @@ assert.deepEqual(calls,["search"]);
 """)
 
     def run_ui(self, assertions):
-        script = render_html("local-test").split("<script>", 1)[1].split("</script>", 1)[0]
+        _, content = static_resource("/static/workspace.js")
+        script = content.decode("utf-8")
         fixture = r"""
 const assert = require("node:assert/strict");
 const nodes = new Map();
 const document = {
   addEventListener() {},
+  querySelector() { return {content:"local-test"}; },
   getElementById(key) {
     if (!nodes.has(key)) nodes.set(key, {
-      innerHTML:"", textContent:"", value:"", classList:{add(){},remove(){}},
+      innerHTML:"", textContent:"", value:"", dataset:{}, classList:{add(){},remove(){}},
       querySelectorAll(){return []}, focus(){}, style:{}
     });
     return nodes.get(key);

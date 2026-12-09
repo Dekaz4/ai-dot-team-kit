@@ -1,0 +1,2264 @@
+const TOKEN = document.querySelector('meta[name="dotchat-token"]').content;
+const EMOJIS = ["✨","😊","🚀","👍","🔥","💡","🎯","👩‍💻","🔍","🛡️","🎨","⚡","✅","❤️","🙌","🤔","📌","🎉","🛠️","📎","🌟"];
+const THEMES = ["pastel", "telegram", "dark"];
+const THEME_NAMES = __DOTCHAT_THEME_NAMES__;
+
+let S = {
+  prefs: { theme: "__DOTCHAT_THEME__", default_provider: "openai", free_primary: "openrouter", max_hops: 3 },
+  budget: { spent_usd: 0, cached_tokens: 0 },
+  preferred_provider: "free",
+  connections: [],
+  templates: [],
+  roster: [],
+  catalog_profiles: {},
+  rooms: [],
+  room: null,
+  replyTo: null,
+  showTechLogs: false,
+  useDraftInModal: false,
+  teamView: "project",
+  detailView: "team",
+  decision: null,
+  workBusy: false,
+  consultBusy: false,
+  suggestItems: [],
+  suggestIdx: 0,
+};
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+
+function icon(name) {
+  return `<svg class="ui-icon" aria-hidden="true"><use href="#i-${esc(name)}"/></svg>`;
+}
+
+function agentAvatar(person, cssClass) {
+  const color = /^#[a-f0-9]{6}$/i.test(person.color || "") ? person.color : "#6053ad";
+  const initial = Array.from((person.name || "?").trim())[0] || "?";
+  return `<span class="${cssClass}" aria-hidden="true" style="background:${color}">${esc(person.avatar || initial.toLocaleUpperCase("es"))}</span>`;
+}
+
+function roomCompanions(r) {
+  const members = r.members || [];
+  const synced = r.engine === "paperclip" ? (r.paperclip?.available_profiles || []) : [];
+  if (!synced.length) return members;
+  return synced.map(p => ({...members.find(m => m.id === p.member_id), ...p,
+    id:p.member_id, profile:p.role_profile_id || p.profile_id, role_name:p.role, model:p.requested_model || p.model}));
+}
+
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" });
+}
+
+function dayLabel(ts) {
+  if (!ts) return "";
+  const date = new Date(ts * 1000);
+  return date.toDateString() === new Date().toDateString() ? "Hoy" : date.toLocaleDateString("es", {day:"numeric",month:"short",year:"numeric"});
+}
+
+function toast(msg, err = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = "toast show" + (err ? " err" : "");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 4000);
+}
+
+async function api(path, body = null) {
+  const opts = { headers: { "X-DotChat-Token": TOKEN } };
+  if (body !== null) {
+    opts.method = "POST";
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Error en la operación");
+  return data;
+}
+
+/* Safe Rich Markdown + @mention + #file formatter */
+function renderMarkdown(raw) {
+  let text = esc(raw || "");
+  const codeBlocks = [];
+  text = text.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(`<pre><code>${code.trim()}</code></pre>`);
+    return `@@CODEBLOCK_${idx}@@`;
+  });
+  text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/(?<![\w@])@([\w-]+)/g, '<span class="mention-highlight">@$1</span>');
+  text = text.replace(/(?<![\w/])#([a-zA-Z0-9_][a-zA-Z0-9_./-]*\.[a-zA-Z0-9]{1,8})/g, '<code style="cursor:pointer" onclick="openRepoFile(\'$1\')">#$1</code>');
+
+  const lines = text.split("\n");
+  let html = "", inList = false;
+  for (const line of lines) {
+    const m = line.match(/^\s*[-*]\s+(.+)/);
+    if (m) {
+      if (!inList) { html += "<ul>"; inList = true; }
+      html += `<li>${m[1]}</li>`;
+    } else {
+      if (inList) { html += "</ul>"; inList = false; }
+      if (line.trim() === "") continue;
+      html += `<p>${line}</p>`;
+    }
+  }
+  if (inList) html += "</ul>";
+  codeBlocks.forEach((blk, i) => {
+    html = html.replace(`<p>@@CODEBLOCK_${i}@@</p>`, blk).replace(`@@CODEBLOCK_${i}@@`, blk);
+  });
+  return html || `<p>${text}</p>`;
+}
+
+function renderDiffHtml(diffText) {
+  if (!diffText) return "";
+  return diffText.split("\n").map(line => {
+    const safe = esc(line);
+    if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${safe}</span>`;
+    if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${safe}</span>`;
+    if (line.startsWith("@@")) return `<span class="diff-hunk">${safe}</span>`;
+    return safe;
+  }).join("\n");
+}
+
+function messageFiles(e) {
+  // Only offer the local viewer for paths present in this room's versioned file list.
+  const tracked = new Set((S.room?.files || []).map(f => f.path));
+  const current = S.room?.paperclip?.active_execution;
+  const staged = new Set(current && current.head_sha === e.evidence?.sha ? current.delivery_files || [] : []);
+  const paths = new Set([e.evidence?.file, ...(Array.isArray(e.evidence?.files) ? e.evidence.files : [])]);
+  for (const match of (e.text || "").matchAll(/`([^`\n]+)`|#([\w./-]+\.\w+)\b/g)) paths.add(match[1] || match[2]);
+  const links = [...paths].filter(p => tracked.has(p) || staged.has(p)).slice(0, 5);
+  return links.length ? `<div class="file-links">${links.map(path =>
+    `<button class="file-link" data-path="${esc(path)}" onclick="${staged.has(path) ? 'openPreviewFile' : 'openRepoFile'}(this.dataset.path)" title="Ver archivo versionado">${icon('file')}${esc(path)}</button>`).join("")}</div>` : "";
+}
+
+function applyTheme(theme) {
+  S.prefs.theme = THEMES.includes(theme) ? theme : "pastel";
+  document.documentElement.setAttribute("data-theme", S.prefs.theme);
+  const button = document.getElementById("btnTheme");
+  button.ariaLabel = button.title = `Cambiar tema · ${THEME_NAMES[S.prefs.theme]}`;
+}
+
+/* Render Sidebar Chat List */
+function renderSidebar() {
+  const anyReady = S.connections.some(c => !["free", "bridge", "ollama"].includes(c.id) && c.configured) || (S.connections.find(c => c.id === "free") || {}).configured;
+  const topBtn = document.getElementById("btnConnectionsTop");
+  topBtn.title = anyReady ? "Conexiones y modelos · API configurada" : "Configurar conexiones y modelos";
+
+  const q = document.getElementById("chatSearch").value.trim().toLowerCase();
+  const list = document.getElementById("chatList");
+  document.getElementById("roomCount").textContent = S.rooms.length;
+  const filtered = S.rooms.filter(r => !q || r.name.toLowerCase().includes(q) || r.last_text.toLowerCase().includes(q));
+  if (!filtered.length) {
+    list.innerHTML = `<div style="padding:26px 14px;text-align:center;color:var(--muted);font-size:13px">
+      ${q ? "Ningún proyecto coincide con la búsqueda." : "Aún no hay proyectos.<br>Elige <strong>Proyecto local</strong> o <strong>Explorar GitHub</strong>."}
+    </div>`;
+    return;
+  }
+  list.innerHTML = filtered.map(r => {
+    const active = S.room && S.room.id === r.id ? " active" : "";
+    const isTyping = r.live && r.live.active;
+    const preview = isTyping
+      ? `${esc(r.live.name)} · ${esc(r.live.stage)}`
+      : (r.last_author ? `<strong>${esc(r.last_author)}:</strong> ${esc(r.last_text)}` : esc(r.last_text));
+    return `
+      <button class="chat-item${active}" aria-current="${active ? 'true' : 'false'}" data-id="${esc(r.id)}" onclick="switchRoom(this.dataset.id)">
+        <span class="chat-avatar">${icon("folder")}${isTyping ? '<span class="dot-online"></span>' : ''}</span>
+        <span class="chat-meta">
+          <span class="chat-row1">
+            <span class="chat-name" title="${esc(r.name)}">${esc(r.name)}</span>
+            <span class="chat-time">${fmtTime(r.last_at)}</span>
+          </span>
+          <span class="chat-preview ${isTyping ? 'typing' : ''}">${preview}</span>
+          ${r.task_badge && r.task_badge !== "Paperclip" ? `<span class="chat-badge">${esc(r.task_badge)}</span>` : ""}
+        </span>
+      </button>`;
+  }).join("");
+}
+
+/* Render Active Room Header, Feed & Right Drawer */
+function inspectionCard(e) {
+  const priority = {high:"Alta", medium:"Media", low:"Baja"};
+  const items = e.options.map((item, i) => {
+    const status = item.actionable && item.editable ? "Corrección verificable" : "Por investigar";
+    const count = item.occurrences > 1 ? " · " + esc(item.occurrences) + " casos" : "";
+    return `<div class="review-option">
+      <small><span class="review-priority">${i+1} · ${esc(item.area)}</span> · Prioridad ${esc(priority[item.priority] || "por evaluar")}</small>
+      <strong>${esc(item.goal)}</strong>
+      <code>${esc(item.path)} · ${esc(item.line)}</code>
+      <small>${status}${count}</small>
+    </div>`;
+  }).join("");
+  return `<div class="rich-card" id="ev-${Number(e.id)}">
+    <div class="rich-card-title">Mejoras en estudio</div>
+    <div class="work-note">${esc(e.text.split("\n")[0])}</div>
+    <div class="review-options">${items}</div></div>`;
+}
+
+function renderRoom(scrollBottom = false) {
+  const r = S.room;
+  const hdr = document.getElementById("chatHeader");
+  const chips = document.getElementById("agentChipsBar");
+  const comp = document.getElementById("composerWrap");
+  const drawer = document.getElementById("infoDrawer");
+  const feed = document.getElementById("feedInner");
+
+  if (!r) {
+    hdr.style.display = "none";
+    document.getElementById("pinnedMilestone").hidden = true;
+    chips.style.display = "none";
+    comp.style.display = "none";
+    drawer.hidden = true;
+    feed.innerHTML = `
+      <div class="empty-hero">
+        <div class="brand-logo">${icon("brand")}</div>
+        <h2>Tu primer proyecto</h2>
+        <p>Abre un repositorio local o elígelo en GitHub. Cada proyecto tiene su propia conversación, su equipo y su historial de mejoras.</p>
+        <div class="card-actions">
+          <button class="btn-primary" onclick="openProjectModal()">＋ Proyecto local</button>
+          <button class="btn-secondary" onclick="openGitHub('browse')">Explorar GitHub</button>
+          <button class="btn-secondary" onclick="openConnectionsModal()">Configurar conexiones</button>
+        </div>
+      </div>`;
+    return;
+  }
+
+  hdr.style.display = "flex";
+  chips.style.display = "flex";
+  comp.style.display = "block";
+  drawer.hidden = false;
+  updateRoomHeader(r);
+
+  // Render Messages Feed (deduplicated by event id across SSE reconnects)
+  const itemsHtml = [];
+  const seenEventIds = new Set();
+  let lastDay = "";
+  let tail = null;
+  for (const e of r.events) {
+    if (e.id != null) {
+      if (seenEventIds.has(e.id)) continue;
+      seenEventIds.add(e.id);
+    }
+    const day = dayLabel(e.at);
+    const html = renderEventHtml(e, day === lastDay && sameMessageGroup(tail, e));
+    if (!html) continue;
+    if (day && lastDay !== day) itemsHtml.push(`<div class="feed-day">${esc(day)}</div>`);
+    itemsHtml.push(html);
+    lastDay = day;
+    tail = e;
+  }
+  S.feedDay = lastDay;
+  S.feedTail = tail;
+  if (!itemsHtml.length) itemsHtml.push(`<div class="feed-empty" id="emptyConversation"><strong>Empieza la conversación</strong>Menciona a un agente o pulsa «Buscar mejoras» para revisar este proyecto.</div>`);
+
+  const card = workPanel(r, true);
+  itemsHtml.push(`<div id="inlineWorkSlot">${card || ""}</div>`);
+  itemsHtml.push(`<div id="liveStreamSlot"></div>`);
+  feed.innerHTML = itemsHtml.join("");
+  renderLiveBubble(r.live);
+
+  if (scrollBottom) {
+    const fc = document.getElementById("feedContainer");
+    fc.scrollTop = fc.scrollHeight;
+  }
+
+  renderDrawer(r);
+}
+
+function receiptBadgeHtml(receipt, readBy) {
+  const label = ({failed:"No se pudo responder", local:"Revisado localmente", read:"Respondido", typing:"Trabajando"})[receipt] || "Enviado";
+  const text = receipt === "read" && readBy?.length ? `${label} por ${readBy.join(", ")}` : label;
+  return `<span class="checks ${receipt === "failed" ? 'failed' : receipt === 'read' ? 'read' : ''}" title="${esc(text)}" aria-label="${esc(text)}" role="img">${receipt === "failed" ? '!' : ['read','local','typing'].includes(receipt) ? '✓✓' : '✓'}</span>`;
+}
+
+function sameMessageGroup(previous, event) {
+  if (!previous || previous.technical || event.technical || previous.diff_card || event.diff_card) return false;
+  const chat = e => e.author !== "Sistema" && (e.human || e.member || e.specialist || e.evidence || e.personal_dot);
+  return chat(previous) && chat(event) && previous.author === event.author &&
+    Boolean(previous.human) === Boolean(event.human) && Boolean(previous.personal_dot) === Boolean(event.personal_dot) &&
+    event.at >= previous.at && event.at - previous.at <= 180;
+}
+
+function shortMessage(text) {
+  const words = (text || "").trim().split(/\s+/);
+  if (words.length <= 45) return renderMarkdown(text);
+  const excerpt = words.slice(0, 45).join(" ").replace(/[`*#]/g, "");
+  return `<p class="message-excerpt">${esc(excerpt)}…</p><details class="message-full"><summary>Mensaje completo</summary><div class="full-text">${renderMarkdown(text)}</div></details>`;
+}
+
+function showMessageInfo(id) {
+  const e = S.room?.events.find(event => event.id === id);
+  if (!e) return;
+  const ev = e.evidence || {};
+  const fields = [["Hora", fmtTime(e.at)], ["Rol", e.profile || ev.role], ["Etapa", e.stage],
+    ["Modelo", e.model && agentConnection(e.provider, e.model)], ["Ruta de modelo", e.route_reason],
+    ["Revisión", ev.sha || ev.revision || ev.verified_sha || e.revision], ["Pruebas", ev.test_ref],
+    ["Respuesta de", e.read_by?.join(", ")]];
+  document.getElementById("viewerTitle").textContent = `Información · ${e.author}`;
+  document.getElementById("viewerContent").textContent = fields.filter(([,value]) => value).map(([key,value]) => `${key}: ${value}`).join("\n") || "Sin datos adicionales.";
+  openModal("modalViewer");
+}
+
+function renderEventHtml(e, grouped = false) {
+  if ((e.internal_coordination || e.folded_into_message) && !S.showTechLogs) return "";
+  const evAttr = e.id != null ? ` id="ev-${Number(e.id)}"` : "";
+  const isTechnical = Boolean(e.technical || e.author === "Sistema");
+  const isMaster = Boolean(e.human && !e.personal_dot);
+  const isDekaz = Boolean(e.personal_dot && !isTechnical);
+  const isMine = isMaster || isDekaz;
+  const isAgent = Boolean(e.member || e.specialist || (e.evidence && !isTechnical && !isMine && !e.diff_card));
+
+  if (!isMine && !isAgent) {
+    if (e.diff_card) {
+      const lines = e.text.split("\n");
+      const headLine = lines[0] || "";
+      const checkLine = lines[1] || "";
+      const diffBody = lines.slice(2).join("\n");
+      return `
+        <div class="rich-card work-status"${evAttr}>
+          <strong>Cambio guardado en la rama de trabajo</strong>
+          <div class="work-note">${esc(checkLine)}</div>
+          <details><summary>Ver cambios</summary><code>${esc(headLine)}</code>
+            <div class="diff-box">${renderDiffHtml(diffBody)}</div>
+          </details>
+        </div>`;
+    }
+    if (e.inspection) {
+      if (e.options?.length) return inspectionCard(e);
+      return `
+        <div class="rich-card"${evAttr}>
+          <div class="rich-card-head">
+            <div class="rich-card-title">🔎 ${esc(e.author)}</div>
+            ${e.path ? `<button class="icon-pill" data-path="${esc(e.path)}" onclick="openRepoFile(this.dataset.path)">Ver ${esc(e.path)}</button>` : ""}
+          </div>
+          <div style="font-size:13px;color:var(--ink);white-space:pre-wrap">${esc(e.text)}</div>
+        </div>`;
+    }
+    if (e.notice) {
+      const needsReset = e.text.includes("Nuevo debate");
+      const btnReset = needsReset ? ` <button class="icon-pill" style="margin-left:6px" onclick="resetDebateNow()">🔄 Nuevo debate</button>` : "";
+      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill notice">⚠️ ${esc(e.text)}${btnReset}</div></div>`;
+    }
+    if (["Pruebas", "Validación estática"].includes(e.author) && e.revision && Number.isInteger(e.exit_code)) {
+      return `<div class="sys-pill-row"${evAttr}>
+        <div class="sys-pill ${e.exit_code ? "notice" : ""}">${esc(e.author)} · ${esc(e.text)}
+          <code>${esc(e.revision.slice(0, 10))}</code>
+        </div></div>`;
+    }
+    if (isTechnical) {
+      const ev = e.evidence || null;
+      const tag = ev && (ev.sha || ev.revision || ev.verified_sha) ? ` <code>${esc((ev.verified_sha || ev.sha || ev.revision).slice(0, 10))}</code>` : "";
+      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill">${esc(e.text.split("\n")[0])}${tag}</div></div>`;
+    }
+    if (e.author === "Dekaz" || e.coordination || e.consultation) {
+      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill">⚙️ ${esc(e.text.split("\n")[0])}</div></div>`;
+    }
+    if (S.showTechLogs) {
+      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill">${esc(e.author)} · ${esc(e.text.split("\n")[0])}</div></div>`;
+    }
+    return "";
+  }
+
+  const rowCls = isDekaz ? "mine dekaz-mine" : isMine ? "mine" : "theirs";
+  const time = `<time class="bubble-time">${fmtTime(e.at)}</time>`;
+  const quoteHtml = e.quote ? `
+    <button type="button" class="quote-block quote-link" onclick="scrollToEvent(${Number(e.quote.id)})">
+      <span class="quote-author">${esc(e.quote.author)}</span>
+      <span class="quote-text">${esc(e.quote.text)}</span>
+    </button>` : "";
+
+  let headerHtml = "";
+  if (isMine) {
+    const who = isDekaz ? "Dekaz" : "MASTER";
+    const badge = isDekaz ? "Dot personal" : "Propietario";
+    headerHtml = `
+      <div class="bubble-header">
+        <span class="sender-name">${who}</span>
+        <span class="sender-badge">${badge}</span>
+      </div>`;
+  } else {
+    const roleTxt = roleLabel(e.profile || e.evidence?.role) || "Agente";
+    const editable = e.member && S.room?.members?.some(m => m.id === e.member);
+    const author = editable ? `<button class="sender-link" data-id="${esc(e.member)}" onclick="openEditAgent(this.dataset.id)">${esc(e.author)}</button>` : esc(e.author);
+    headerHtml = `
+      <div class="bubble-header">
+        <span class="sender-name">${author}</span><span class="sender-badge">${esc(roleTxt)}</span>
+      </div>`;
+  }
+
+  const ev = e.evidence || null;
+  const evParts = (!isMine && ev) ? [
+    ev.file || "",
+    ev.kind !== "chat_reply" ? (ev.sha || ev.revision || ev.verified_sha || "").slice(0, 10) : "",
+    ev.test_ref || "",
+    ev.duration ? `duración: ${ev.duration}` : "",
+    ev.decision || "",
+  ].filter(Boolean) : [];
+  const support = Array.isArray(e.specialist_sources) && e.specialist_sources.length ?
+    `<details class="drawer-extra"><summary>Consultas del equipo (${e.specialist_sources.length})</summary>${e.specialist_sources.map(src =>
+      `<p><strong>${esc(src.name)}</strong> · ${esc(src.summary)}</p>`).join("")}</details>` : "";
+  const files = isAgent ? messageFiles(e) : "";
+  const diff = e.diff_preview ? `<pre class="diff-box">${renderDiffHtml(e.diff_preview)}</pre>` + (e.diff_truncated && e.diff_event_id ?
+    `<button class="icon-pill" onclick="scrollToEvent(${Number(e.diff_event_id)})">Ir al diff completo</button>` : "") : "";
+  const evidence = evParts.length || support || files || diff ? `<details class="message-evidence"><summary>${ev?.kind === 'fix' ? 'Ver cambios' : 'Ver evidencia'}</summary>
+    ${evParts.length ? `<p>${esc(evParts.join(" · "))}</p>` : ""}${files}${support}${diff}</details>` : "";
+
+  let checkHtml = "";
+  if (isMaster) {
+    checkHtml = `<span data-receipt-for="${Number(e.id)}">${receiptBadgeHtml(e.receipt, e.read_by)}</span>`;
+  } else if (isDekaz) {
+    checkHtml = receiptBadgeHtml("sent");
+  }
+
+  const avatarNode = agentAvatar({name:e.author, avatar:e.avatar, color:isDekaz ? "#167567" : isMaster ? "#4548ad" : e.color}, "msg-avatar");
+
+  return `
+    <div class="msg-row ${rowCls}${grouped ? ' continued' : ''}"${evAttr}>
+      ${avatarNode}
+      <div class="msg-col">
+        <div class="bubble">
+          ${grouped ? "" : headerHtml}
+          ${quoteHtml}
+          <div class="bubble-text">${isMine ? renderMarkdown(e.text) : shortMessage(e.text)}</div>
+          ${evidence}
+          <div class="bubble-foot">${time}${checkHtml}</div>
+          <div class="message-actions">
+            <button class="reply-btn-inline" data-author="${esc(isMaster ? 'MASTER' : isDekaz ? 'Dekaz' : e.author)}" data-preview="${esc(e.text.split("\n")[0].slice(0, 60))}" onclick="setReply(${Number(e.id)}, this.dataset.author, this.dataset.preview)">↩ Responder</button>
+            <button aria-label="Información del mensaje" title="Información del mensaje" onclick="showMessageInfo(${Number(e.id)})">ⓘ</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function repoIdentity(r) {
+  const repo = r.github_repo;
+  const linked = typeof repo === "string" && /^[\w-]+\/[\w.-]+$/.test(repo) && !repo.endsWith(".");
+  const source = linked ? `<a href="https://github.com/${esc(repo)}" target="_blank" rel="noopener noreferrer" title="Abrir ${esc(repo)} en GitHub">${icon("github")}<b>${esc(r.name === repo ? 'GitHub' : repo)}</b> ↗</a>` :
+    `<span>${icon("folder")}<b>Proyecto local</b></span>`;
+  const target = r.kit_status?.target;
+  return source + (target ? `<span title="Rama de destino: ${esc(target)}">${icon("branch")}<b>${esc(target)}</b></span>` : "");
+}
+
+function updatePinnedMilestone(r) {
+  const bar = document.getElementById("pinnedMilestone");
+  const pc = r.paperclip || {};
+  const active = pc.active_execution;
+  const proposal = pc.proposal;
+  const done = pc.last_delivery;
+  const step = pc.next_step;
+  const phases = {execute:"En preparación", verify:"En revisión", close:"En integración"};
+  const title = active?.title || proposal?.title || step?.title || done?.title || r.kit_status?.task?.title;
+  bar.hidden = !title;
+  if (!title) return;
+  const state = active ? (active.awaiting_master_approval ? "Tu decisión" : phases[active.phase] || "En curso") :
+    proposal ? (proposal.important ? "Tu decisión" : "Propuesta") : step ? "Siguiente paso" : done ? "Integrado" : "En curso";
+  const path = active?.path || proposal?.path || (!step && done?.path) || "";
+  const details = [state, title, path].filter(Boolean).join(" · ");
+  const eventId = active?.delivery_event || proposal?.based_on || (!step && done?.event_id);
+  const visibleEvent = eventId && (r.events || []).some(e => e.id === eventId && !e.internal_coordination);
+  const key = JSON.stringify([details, visibleEvent ? eventId : null]);
+  if (bar.dataset.key === key) return;
+  bar.dataset.key = key;
+  bar.innerHTML = `<span title="${esc(details)}"><strong>📌 Hito fijado</strong>${esc(details)}</span>` +
+    (visibleEvent ? `<button class="icon-pill" onclick="scrollToEvent(${Number(eventId)})">Ir al mensaje</button>` : "");
+}
+
+function updateRoomHeader(r) {
+  updatePinnedMilestone(r);
+  const title = document.getElementById("headerTitle");
+  title.title = title.textContent = r.name;
+  document.getElementById("headerRepo").innerHTML = repoIdentity(r);
+  document.getElementById("btnPersonalDot").textContent = r.personal_dot_enabled ? "Mi Dot · Canal activo" : "Mi Dot de ChatGPT";
+  const dot = document.getElementById("headerDot");
+  const sub = document.getElementById("headerSubtitle");
+  const a = r.automation || {};
+  if (r.blocked) {
+    dot.className = "status-dot paused";
+    sub.textContent = a.detail || "Grupo en pausa";
+  } else if (r.live && r.live.active) {
+    dot.className = "status-dot typing";
+    const qTxt = r.live.queued && r.live.queued.length ? ` (después: @${r.live.queued.join(", @")})` : "";
+    sub.textContent = `${r.live.name} está ${r.live.stage}${qTxt}`;
+  } else {
+    dot.className = "status-dot";
+    sub.textContent = a.can_integrate ? "Pendiente de tu decisión" :
+      a.status === "permission" ? "Permiso pendiente" :
+      a.active ? (a.detail || "Coordinación automática") :
+      r.job_card?.state === "error" ? "Intervención incompleta" :
+      r.paperclip?.active_execution ? `Tarea · ${r.paperclip.active_execution.title}` :
+      r.kit_status?.task ? `Tarea · ${r.kit_status.task.title}` : "Sin actividad";
+  }
+  const count = roomCompanions(r).filter(m => !m.approval_required).length;
+  const advisors = r.engine === "paperclip" ? (r.paperclip?.specialist_profiles || []).filter(p => !p.planned && p.status === "running").length : 0;
+  sub.title = sub.textContent = `${count} agente${count === 1 ? '' : 's'}${advisors ? ` + ${advisors} de apoyo` : ''} · ${sub.textContent}`;
+
+  const search = document.getElementById("btnConsultCode");
+  search.disabled = S.consultBusy || S.workBusy || searchUnavailable(r);
+  search.title = searchUnavailable(r) ? "Disponible al terminar el turno o la tarea" : "Comparar oportunidades de mejora";
+  document.getElementById("consultLabel").textContent = S.consultBusy ? "Consultando…" : "Buscar mejoras";
+  const decision = r.paperclip?.active_execution?.awaiting_master_approval || (!r.paperclip?.active_execution && r.paperclip?.proposal?.important) || a.can_integrate;
+  document.getElementById("btnToggleDrawer").className = `hdr-btn${decision ? ' needs-decision' : ''}`;
+  document.getElementById("detailsButtonLabel").textContent = decision ? "Tu decisión" : "Detalles";
+  const btnStop = document.getElementById("btnStopResume");
+  const pcChain = r.paperclip?.auto_chain;
+  const pcStopVisible = r.engine === "paperclip" && (r.paperclip?.active_execution || pcChain?.active || pcChain?.paused || r.live?.active || r.blocked);
+  btnStop.style.display = pcStopVisible || (r.blocked && (a.can_resume !== false || a.confirm_stop)) ||
+    (!r.blocked && !a.can_integrate && (r.live?.active || a.active || r.job_card?.state === "error")) ? "inline-flex" : "none";
+  btnStop.textContent = (r.blocked || pcChain?.paused) ? "Reanudar" : "Pausar";
+  const btnFinish = document.getElementById("btnFinishRelease");
+  if (btnFinish) {
+    const showFinish = r.engine === "paperclip" && Boolean(r.paperclip?.active_execution || pcChain?.active || pcChain?.paused || pcChain?.finishing || r.live?.active || (r.files && r.files.length > 0));
+    btnFinish.style.display = showFinish ? "inline-flex" : "none";
+    btnFinish.disabled = S.workBusy || Boolean(pcChain?.finishing);
+    btnFinish.textContent = pcChain?.finishing ? "⏳ Finalizando…" : "✅ Finalizar versión";
+  }
+  const retry = document.getElementById("btnRetryTop");
+  retry.style.display = r.retry && !r.job_card && !a.active && !r.blocked && !a.can_retry && !r.pending ? "inline-flex" : "none";
+  if (r.retry) retry.onclick = () => doRetry(r.retry.message_id);
+
+  const chips = document.getElementById("agentChipsBar");
+  const buttons = `<button class="agent-chip" onclick="insertMention('equipo')" title="Mencionar a todo el equipo">${icon("team")} @equipo</button>` +
+    roomCompanions(r).filter(m => !m.approval_required).map(m => {
+      const facts = agentFacts(r, m);
+      const hint = `Mencionar a ${m.name} · ${m.role_name || roleLabel(m.profile)} · ${facts.state} · ${facts.model}`;
+      const edit = m.id ? 'oncontextmenu="event.preventDefault();openEditAgent(this.dataset.id)"' : '';
+      return `<button class="agent-chip" data-name="${esc(m.name)}" data-id="${esc(m.id || '')}" onclick="insertMention(this.dataset.name)" ${edit} title="${esc(hint)}">${agentAvatar(m, 'chip-av')}${esc(m.name)}</button>`;
+    }).join("") + (r.engine === "paperclip" ? `<button class="agent-chip" onclick="insertMention('MASTER_IA')" title="Mencionar al coordinador local">@MASTER_IA</button>` : "");
+  if (buttons !== S.chipMarkup) { chips.innerHTML = buttons; S.chipMarkup = buttons; }
+}
+
+function applyRoomDelta(delta, scrollBottom = false) {
+  if (!S.room || S.room.id !== delta.room_id) return false;
+  const slot = document.getElementById("inlineWorkSlot");
+  if (!slot) return false;
+
+  // Merge updated metadata cleanly into active room
+  for (const k of ["automation", "engine", "paperclip", "team", "team_assessment", "agent_setup", "blocked", "pending",
+                   "limits", "usage", "members", "default_recipient", "kit_status", "work", "draft",
+                   "job_card", "retry", "live"]) {
+    if (k in delta) S.room[k] = delta[k];
+  }
+  if (delta.budget) S.budget = delta.budget;
+  if (delta.room_summary) {
+    const idx = S.rooms.findIndex(x => x.id === delta.room_id);
+    if (idx >= 0) S.rooms[idx] = delta.room_summary;
+  }
+
+  // Append only brand-new events directly to DOM without touching existing nodes
+  const existingIds = new Set((S.room.events || []).map(x => x.id));
+  for (const e of (delta.events || [])) {
+    if (!existingIds.has(e.id)) {
+      S.room.events.push(e);
+      existingIds.add(e.id);
+      if (e.id == null || !document.getElementById(`ev-${e.id}`)) {
+        const day = dayLabel(e.at);
+        const html = renderEventHtml(e, day === S.feedDay && sameMessageGroup(S.feedTail, e));
+        if (html) {
+          document.getElementById("emptyConversation")?.remove();
+          const separator = day && day !== S.feedDay ? `<div class="feed-day">${esc(day)}</div>` : "";
+          slot.insertAdjacentHTML("beforebegin", separator + html);
+          S.feedDay = day;
+          S.feedTail = e;
+        }
+      }
+    }
+  }
+  if (S.room.events.length > 220) S.room.events = S.room.events.slice(-180);
+
+  // Update existing human message receipts in-place
+  for (const [idStr, rec] of Object.entries(delta.receipts || {})) {
+    const el = document.querySelector(`[data-receipt-for="${idStr}"]`);
+    if (el && el.dataset.lastReceipt !== rec) {
+      el.dataset.lastReceipt = rec;
+      el.innerHTML = receiptBadgeHtml(rec, rec === "read" ? ["agent"] : null);
+    }
+  }
+
+  slot.innerHTML = workPanel(S.room, true) || "";
+  renderLiveBubble(S.room.live);
+  updateRoomHeader(S.room);
+  renderSidebar();
+  renderDrawer(S.room);
+
+  if (scrollBottom) {
+    const fc = document.getElementById("feedContainer");
+    fc.scrollTop = fc.scrollHeight;
+  }
+  return true;
+}
+
+function renderLiveBubble(live) {
+  const slot = document.getElementById("liveStreamSlot");
+  if (!slot) return;
+  const fc = document.getElementById("feedContainer");
+  const atBottom = fc && fc.scrollHeight - fc.scrollTop - fc.clientHeight < 170;
+  if (!live || !live.active) {
+    slot.innerHTML = "";
+    return;
+  }
+  const partial = (live.partial || "").trim();
+  const bodyHtml = partial
+    ? `<div class="bubble-text">${renderMarkdown(partial)}<span class="stream-caret">▍</span></div>`
+    : `<div class="typing-dots"><span></span><span></span><span></span></div>`;
+  const member = S.room?.members?.find(m => isLiveMember(live, m));
+  const role = roleLabel(member?.profile || live.profile) || live.role || "Agente";
+  slot.innerHTML = `
+    <div class="msg-row theirs">
+      ${agentAvatar(live, "msg-avatar")}
+      <div class="msg-col">
+        <div class="bubble">
+          <div class="bubble-header">
+            <span class="sender-name">${esc(live.name || live.agent || "Agente")}</span><span class="sender-badge">${esc(role)}</span>
+            <span class="agent-state working">${esc(live.stage || "respondiendo...")}</span><span class="sender-model">${esc(liveModel(live))}</span>
+          </div>
+          ${bodyHtml}
+        </div>
+      </div>
+    </div>`;
+  if (atBottom) fc.scrollTop = fc.scrollHeight;
+}
+
+function actionButton(kind, label, primary = false, disabled = false) {
+  return `<button class="${primary ? 'btn-primary' : 'btn-secondary'}" data-work="${esc(kind)}" ${S.workBusy || disabled ? 'disabled' : ''}>${esc(label)}</button>`;
+}
+
+// One decision model for the conversation and the drawer. Never infer approval
+// or permission to retry from a message, including text generated by an agent.
+function canWithdraw(r) {
+  const a = r?.automation;
+  return Boolean(a?.can_withdraw && a.sha && r.kit_status?.task?.id &&
+    !r.pending && !r.live?.active);
+}
+
+function workPanel(r, inline) {
+  if (r.engine === "paperclip" && r.paperclip?.active_execution) {
+    const ex = r.paperclip.active_execution;
+    const isErr = ["blocked", "review_stop", "uncertain"].includes(ex.state);
+    const isDone = ex.can_integrate;
+    const cls = isDone ? "approved" : isErr ? "error" : "neutral";
+    const statusLabels = {
+      ready: "Listo para avanzar",
+      running: "Ejecutando en Hermes…",
+      blocked: "Detenido · requiere reanudar",
+      paused: "En pausa",
+      uncertain: "Conexión incierta · reconcilia antes de repetir",
+      review_stop: "Detenido tras 2 rechazos",
+      approved: "Aprobado · listo para integrar",
+      awaiting_master_approval: "Cambio grande · requiere aprobación de MASTER",
+      awaiting_pr_checks: "Esperando checks de PR en GitHub",
+      retry_pending: "Preparando reintento compacto",
+    };
+    const btns = [];
+    if (["paused", "blocked", "retry_pending"].includes(ex.state)) {
+      btns.push(`<button class="btn-primary" onclick="paperclipAction('resume')">▶ Reanudar</button>`);
+    }
+    if (ex.awaiting_master_approval) {
+      btns.push(`<button class="btn-primary" onclick="paperclipAction('approve-large', {sha:'${esc(ex.approved_sha || ex.head_sha)}'})">👑 Aprobar cambio grande (MASTER)</button>`);
+    }
+    if (ex.can_integrate && !ex.awaiting_master_approval) {
+      btns.push(`<button class="btn-primary" onclick="paperclipAction('integrate', {sha:'${esc(ex.approved_sha)}'})">🚀 Integrar cambio</button>`);
+    }
+    btns.push(`<button class="btn-secondary" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>`);
+    btns.push(`<button class="btn-secondary" onclick="paperclipAction('cancel')">⛔ Cancelar</button>`);
+    const largeInfo = (ex.large_change_reasons || []).length ? ` · ${ex.large_change_reasons.join(" ")}` : "";
+    const det = (statusLabels[ex.state] || ex.state) + largeInfo + (ex.last_error ? ` · ${ex.last_error}` : "");
+    return `<div class="work-card ${cls}${inline ? ' inline' : ''}">
+      <div class="work-title">Paperclip · ${esc(ex.path)} · ${esc(ex.phase)} (${esc(ex.owner)})</div>
+      <div class="work-detail">${esc(ex.title)}</div>
+      <div class="work-note">${esc(det)}</div>
+      <div class="work-actions">${btns.join("")}</div>
+    </div>`;
+  }
+  const proposal = r.engine === "paperclip" ? r.paperclip?.proposal : null;
+  if (proposal && !inline) {
+    return `<section class="work-status" data-tone="${proposal.important ? 'error' : 'neutral'}">
+      <div class="rich-card-title">${proposal.important ? 'Tu decisión · cambio importante' : 'Propuesta lista'}</div>
+      <div class="work-note">${esc(proposal.title)} · <code>${esc(proposal.path)}</code></div>
+      ${proposal.detail ? `<div class="work-note">${esc(proposal.detail)}</div>` : ''}
+      <details><summary>Qué se va a comprobar</summary><ul>${(proposal.criteria || []).map(c => `<li>${esc(c)}</li>`).join('')}</ul></details>
+      <div class="card-actions"><button class="btn-primary" onclick="startPaperclipProposal(this)"
+        ${searchUnavailable(r) || S.workBusy ? 'disabled' : ''}>${proposal.important ? 'Aprobar e iniciar' : 'Iniciar propuesta'}</button></div>
+    </section>`;
+  }
+  const next = r.engine === "paperclip" ? r.paperclip?.next_step : null;
+  if (next && !inline) {
+    const action = next.kind === "discovery" ? actionButton("discover", "Continuar con el equipo", true, searchUnavailable(r)) :
+      next.kind === "prototype" ? actionButton("preparePrototype", "Preparar encargo", true, searchUnavailable(r)) : "";
+    return `<section class="work-status"><div class="rich-card-title">${esc(next.title)}</div>
+      <div class="work-note">${esc(next.detail)}</div>${action ? `<div class="card-actions">${action}</div>` : ''}</section>`;
+  }
+  const a = r.automation || {}, st = r.kit_status || {}, t = st.task;
+  const jc = r.job_card, draft = r.draft?.report, live = r.live?.active;
+  const path = a.path || r.work?.path || jc?.path || draft?.path;
+  const target = a.target || st.target;
+  const button = actionButton, actions = [];
+  let title = "", detail = "", extra = "", tone = "neutral";
+  if (r.pending) {
+    title = "Queda una operación de Git pendiente";
+    detail = "Recupérala antes de volver a pedir el cambio.";
+    actions.push(button("replay", "Recuperar operación", true));
+  } else if (st.error) {
+    title = "No se pudo comprobar el proyecto";
+    detail = st.error; tone = "error";
+    actions.push(button("refresh", "Actualizar estado", true));
+  } else if (r.blocked || st.paused) {
+    title = "Trabajo en pausa";
+    detail = a.detail || st.paused?.reason || "Conservamos el historial y la tarea.";
+    if (a.confirm_stop) actions.push(button("confirmStop", "Comprobar la parada externa", true));
+    else if (r.blocked && a.can_resume !== false) actions.push(button("resume", "Reanudar", true));
+    if (canWithdraw(r)) {
+      extra = '<div class="work-note">La cancelación conserva la rama y el historial de revisiones. Después puedes encargar otra mejora distinta.</div>';
+      actions.push(button("withdraw", "Cancelar mejora", a.can_resume === false));
+    }
+  } else if (a.status === "permission") {
+    title = "El equipo necesita tu permiso";
+    detail = a.detail || "Para trabajar en este archivo los agentes necesitan enviarlo al proveedor configurado. Puede generar gasto.";
+    if (a.path && a.sha) actions.push(button("authorize", "Autorizar este archivo y continuar", true));
+    actions.push(t ? button("stop", "Pausar") : button("cancel", "Cancelar borrador"));
+  } else if (a.can_integrate && a.sha && target) {
+    tone = "approved";
+    title = "Mejora revisada";
+    detail = a.detail || "Tú decides si quieres integrar este cambio.";
+    extra = `<div class="work-note">${a.reviewer ? `Revisión de ${esc(a.reviewer)} · ` : ''}<code>${esc(a.sha.slice(0, 10))}</code></div>` +
+      (a.tests ? `<div class="work-note">${esc(a.tests)}</div>` : "");
+    if (a.diff) actions.push(button("diff", "Ver cambios"));
+    actions.push(button("integrate", `Integrar en ${target}`, true), button("changes", "Pedir ajustes"));
+    if (r.work) actions.push(button("stop", "Pausar"));
+  } else if ((jc?.state === "error" || a.can_retry || a.status === "error") && !live) {
+    tone = "error";
+    title = jc?.agent ? `${jc.agent} no completó el turno` : "El turno no pudo completarse";
+    const notice = (r.events || []).slice().reverse().find(e => e.notice && jc?.run && e.run === jc.run);
+    detail = a.detail || jc?.error || notice?.text || "La respuesta no se puede entregar. Consulta el aviso de este turno.";
+    if (a.can_retry) actions.push(button("retry", "Reintentar este turno", true));
+    else if (a.can_start && !jc) actions.push(button("auto", "Continuar automáticamente", true));
+    if (jc?.candidate) actions.push(button("apply", "Recuperar entrega guardada", true));
+    if (jc && !jc.candidate) actions.push(button("discard", "Descartar intento"));
+    if (t && !jc?.candidate) actions.push(button("stop", "Pausar"));
+  } else if (jc?.state === "ready" && !a.active && !live) {
+    const review = jc.phase === "verify";
+    title = review ? `${jc.agent} ${jc.decision === "approve" ? "propone aprobar" : "pide correcciones"}` :
+      `Propuesta de ${jc.agent}`;
+    detail = jc.text || (review ? "Comprueba el dictamen antes de registrarlo." : "Comprueba el cambio antes de guardarlo en la rama de trabajo.");
+    if (jc.diff) actions.push(button("diff", "Ver cambios"));
+    if (review || jc.diff) actions.push(button("apply", review ? "Registrar revisión" : "Confirmar y entregar al Kit", true));
+    actions.push(button("discard", "Descartar propuesta"));
+  } else if (a.active || (live && t)) {
+    title = t?.title || "Coordinación en curso";
+    detail = a.detail || (live ? `${r.live.name} · ${r.live.stage}` : "El equipo coordina el siguiente turno.");
+    actions.push(button("stop", "Pausar"));
+  } else if (t) {
+    const labels = {define:"Confirmar criterios", execute:"Pedir cambio al agente", verify:"Pedir revisión independiente", close:"Comprobar integración existente"};
+    title = t.title;
+    detail = a.detail || (t.phase === "close" ? "Queda comprobar que la rama contiene la versión aprobada." : "");
+    const owner = (r.team || []).find(m => m.assigned && m.profile === t.owner);
+    extra = `<div class="work-note">${esc(owner?.name || t.owner)} · ${esc((t.head || "").slice(0, 10))}</div>`;
+    if (a.can_start) actions.push(button("auto", "Continuar automáticamente", true));
+    if (!a.active && !jc && !live && r.work && labels[t.phase])
+      actions.push(button("turn", labels[t.phase], !a.can_start));
+    if (r.work && !jc?.candidate) actions.push(button("stop", "Pausar"));
+    if (a.diff) actions.push(button("diff", "Ver cambios"));
+  } else if (draft) {
+    title = draft.title;
+    detail = draft.fact || a.detail || "Propuesta lista para revisar.";
+    if (draft.line) extra = `<div class="work-note">Línea ${esc(draft.line)}${draft.symbol ? " · " + esc(draft.symbol) : ""}</div>`;
+    if (a.can_start) actions.push(button("auto", "Empezar mejora", true));
+    actions.push(button("draft", "Ajustar propuesta", !a.can_start), button("file", "Ver archivo"));
+  } else if (a.flow?.estado === "integrada") {
+    if (inline) return "";
+    title = "Tarea integrada y comprobada";
+    detail = a.flow.siguiente_accion;
+    tone = "approved";
+  } else if (a.flow?.estado === "bloqueada") {
+    title = "Encargo bloqueado";
+    detail = a.flow.bloqueo;
+    tone = "error";
+  } else {
+    if (inline) return "";
+    title = S.prefs.auto_work === false ? "Conversación manual" : "A la espera de un encargo";
+    detail = a.delegated ? "Dekaz puede iniciar la mejora que elija el equipo." :
+      S.prefs.auto_work === false ? "Puedes revisar una idea antes de empezar." : "El equipo comparará opciones cuando pidas una mejora.";
+    return `<section class="work-status work-idle"><span class="metric-icon">${icon('code')}</span>
+      <div><strong>${esc(title)}</strong><p>${esc(detail)}</p></div></section>` +
+      (live ? "" : `<div class="work-shortcuts">${button('inspect', 'Buscar mejoras', false, S.consultBusy || searchUnavailable(r))}${button('manual', 'Definir manualmente')}</div>`);
+  }
+  const flow = a.flow || {};
+  if (flow.responsable) extra += `<div class="work-note">Responsable: ${esc(flow.responsable)}</div>`;
+  if (flow.siguiente_accion && flow.siguiente_accion !== detail)
+    extra += `<div class="work-note">Siguiente paso: ${esc(flow.siguiente_accion)}</div>`;
+  if (flow.cambio && !t) extra += `<div class="work-note"><code>${esc(flow.cambio.slice(0, 10))}</code></div>`;
+  return `<section class="work-status ${inline ? 'rich-card work-inline' : ''}" data-tone="${tone}">
+    <div class="rich-card-title">${esc(title)}</div>
+    ${path ? `<div class="work-note"><code>${esc(path)}</code></div>` : ""}
+    ${detail ? `<div class="work-note">${esc(detail)}</div>` : ""}
+    ${extra}
+    ${actions.length ? `<div class="card-actions">${actions.join("")}</div>` : ""}
+  </section>`;
+}
+
+function roleLabel(role, team = S.room?.team) {
+  return team?.find(p => p.profile === role)?.role_name || S.catalog_profiles[role] || role;
+}
+
+function agentConnection(provider, model) {
+  const known = {openai:"OpenAI", free:"Gratis", openrouter:"OpenRouter", gemini:"Gemini", groq:"Groq", ollama:"Ollama", deepseek:"DeepSeek", hermes:"Hermes", paperclip:"Paperclip"};
+  const name = known[provider] || S.connections.find(c => c.id === provider)?.label?.split(" (")[0] || provider;
+  return [name, /^(auto|smart)$/i.test(model) ? "Auto" : model].filter(Boolean).join(" · ");
+}
+
+function isLiveMember(live, p) {
+  return !!live?.active && (live.mid && p.id ? live.mid === p.id : live.name === p.name);
+}
+
+function liveModel(live) {
+  const known = live.model && !/^(auto|smart)$/i.test(live.model);
+  return agentConnection(live.provider, known ? live.model : "Modelo por confirmar");
+}
+
+function agentFacts(r, p) {
+  const inTurn = isLiveMember(r.live, p);
+  const active = inTurn || (!r.live && !!p.active);
+  const queued = (r.live?.queued || []).includes(p.name);
+  const assigned = !!p.assigned || (r.engine === "paperclip" && (r.paperclip?.task_participants || []).some(m => m.name === p.name));
+  const failed = p.supportStatus === "error";
+  const state = p.approval_required ? "Alta pendiente" : active ? (r.live?.stage || "En turno") : queued ? "En cola" : failed ? "Falló la consulta" :
+    assigned ? "En tarea · sin turno" : p.vacant ? "Sin agente vinculado" : p.planned ? "En reserva" : p.onDemand ? "Bajo demanda" : "Sin actividad";
+  const model = inTurn ? liveModel(r.live) : agentConnection(p.provider, p.model || "Sin configurar");
+  return {active, assigned, state, model, tone:active ? "working" : failed ? "error" : (queued || assigned) ? "waiting" : ""};
+}
+
+function drawTeam(r) {
+  const memBox = document.getElementById("drawerMembers");
+  const roster = r.members || [], profiles = r.team || [];
+  const paperclip = r.engine === "paperclip";
+  const people = roomCompanions(r).map(m => {
+    const profile = profiles.find(p => p.name === m.name && p.profile === m.profile);
+    return {...profile, ...m};
+  });
+  if (!paperclip) {
+    for (const p of profiles) {
+      if (!people.some(m => m.name === p.name && m.profile === p.profile)) people.push({...p, vacant:!p.provider});
+    }
+  }
+  const groups = {project:people, task:people.filter(p => agentFacts(r,p).assigned), now:people.filter(p => agentFacts(r,p).active)};
+  if (r.live?.active && !groups.now.some(p => p.name === r.live.name)) {
+    const specialist = r.automation?.needs?.find(n => n.name === r.live.name);
+    const liveSupport = {...r.live, active:true, profile:specialist?.skill || r.live.profile || r.live.role || "Agente",
+                         reason:specialist?.reason, deliverable:specialist?.deliverable};
+    groups.now.push(liveSupport);
+  }
+  const labels = {project:"Todos", task:"En tarea", now:"Ahora"};
+  const titles = {project:"Agentes del proyecto", task:"Agentes en tarea", now:"En turno"};
+  document.getElementById("agentListTitle").textContent = `${titles[S.teamView]} (${groups[S.teamView].length})`;
+  const filter = document.getElementById("teamTabs");
+  filter.innerHTML = Object.keys(labels).map(key =>
+    `<option value="${key}">${labels[key]} (${groups[key].length})</option>`).join("");
+  filter.value = S.teamView;
+  const open = new Set(Array.from(memBox.querySelectorAll("details[open]"), el => el.dataset.name));
+  const line = (label, value) => value ? `<p><strong>${esc(label)}</strong> · ${esc(value)}</p>` : "";
+  memBox.innerHTML = groups[S.teamView].map(p => {
+    const editable = roster.find(m => m.name === p.name && m.profile === p.profile);
+    const facts = agentFacts(r, p);
+    const notes = r.paperclip?.memory?.agent_notes || {};
+    const count = Number(notes[(p.name || "").toLowerCase()] || notes[`specialist:${p.profile}`] || 0);
+    return `<details class="team-profile" data-name="${esc(p.name)}" ${open.has(p.name) ? 'open' : ''}>
+      <summary class="member-card">${agentAvatar(p, "avatar-circle")}
+        <span class="member-info"><span class="member-name">${esc(p.name)}
+          <span class="team-role">${esc(p.role_name || roleLabel(p.profile, profiles) || 'Agente')}</span></span>
+          <span class="agent-facts"><span class="agent-state ${facts.tone}">${esc(facts.state)}</span>
+          <span class="team-model" title="${facts.active ? 'Modelo del turno' : 'Modelo configurado'}">${icon('model')}${esc(facts.model)}</span></span>
+          ${p.supportDetail && !facts.active ? `<span class="member-sub team-role">${esc(p.supportDetail)}</span>` : ''}
+        </span>
+      </summary><div class="profile-body">
+      ${line("Motivo", p.reason)}${line("Responsabilidad", p.responsibility)}${line("Entrega", p.deliverable)}
+      ${line("Cuándo interviene", p.activation)}
+      ${count ? line("Memoria privada", `${count} notas de esta sala`) : ''}
+      ${facts.active ? line("Modelo configurado", agentConnection(editable?.provider, editable?.model)) : ""}
+      ${editable ? `<button class="icon-pill" data-id="${esc(editable.id)}" onclick="openEditAgent(this.dataset.id)">${esc(editable.avatar || '')} Configurar agente</button>` : ""}
+      ${p.onDemand && p.profile !== 'review' ? `<button class="icon-pill" data-profile="${esc(p.profile)}" onclick="insertMention(this.dataset.profile)">Consultar</button>` : ""}
+      </div></details>`;
+  }).join("") || `<p class="work-note">${({project:"Analiza el proyecto para configurar el equipo.", task:"Sin asignaciones en esta tarea.", now:"Nadie está trabajando ahora."})[S.teamView]}</p>`;
+  const needs = r.automation?.needs || [];
+  const states = {pending:"Pendiente", active:"En curso", prepared:"Preparada", running:"En curso",
+    blocked:"Bloqueada", done:"Finalizada", ready:"Lista", complete:"Finalizada", completed:"Finalizada",
+    requested:"Solicitada", queued:"En cola", answered:"Resuelta", error:"Error"};
+  const consultations = needs.length ? "<strong>Consultas especializadas</strong>" +
+    needs.map(n => `<details class="team-profile"><summary>${esc(n.name || n.skill)} · ${esc(states[n.status] || n.status)}</summary>
+      ${line("Especialidad", n.skill)}${line("Motivo", n.reason)}${line("Entrega", n.deliverable)}</details>`).join("") : "";
+  const support = paperclip ? (r.paperclip?.specialist_profiles || []).filter(p =>
+    !people.some(m => m.name === p.name) && !(p.planned && p.profile_id === "review")) : [];
+  document.getElementById("drawerNeeds").innerHTML = consultations + (support.length ?
+    `<strong>Apoyo bajo demanda</strong>` + support.map(p =>
+      `<details class="team-profile"><summary>${esc(p.planned ? p.role : `${p.name} · ${p.role}`)}${p.status ? ` · ${esc(states[p.status] || p.status)}` : ''}</summary>
+      ${line("Responsabilidad", p.responsibility)}${line("Entrega", p.deliverable)}${line("Estado", p.detail)}
+      <button class="icon-pill" data-profile="${esc(p.profile_id)}" onclick="insertMention(this.dataset.profile)">Consultar</button></details>`).join("") : "");
+  const lock = searchUnavailable(r) || r.automation?.active;
+  document.getElementById("btnTeamAnalysis").disabled = !!lock || S.workBusy || S.consultBusy;
+  const assessment = r.team_assessment;
+  const levels = {low:"bajo",medium:"medio",high:"alto"};
+  const complexity = {low:"baja",medium:"media",high:"alta"};
+  const setup = r.agent_setup;
+  const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const result = setup && setup.revision === assessment?.revision
+    ? `${count(setup.total,"ficha")} · ${count(setup.updated,"actualizada")} · ${count(setup.created,"nueva")} · ${setup.preserved} sin cambios`
+    : "";
+  document.getElementById("teamAnalysisHelp").textContent = lock ? "Podrás ajustar el equipo entre tareas." : result;
+  document.getElementById("projectAssessment").textContent = assessment ?
+    `Revisión ${assessment.revision.slice(0,10)} · Complejidad ${complexity[assessment.complexity]} · Riesgo ${levels[assessment.risk]}` : "";
+}
+
+function setDetailView(view) {
+  const changed = S.detailView !== view;
+  S.detailView = view;
+  for (const [key, suffix] of [["team","Team"],["activity","Activity"],["preview","Preview"]]) {
+    document.getElementById(`show${suffix}`).ariaPressed = String(key === view);
+    document.getElementById(`details${suffix}`).hidden = key !== view;
+  }
+  if (view !== "preview") {
+    document.getElementById("infoDrawer").classList.remove("preview-wide");
+    const expand = document.getElementById("btnExpandPreview");
+    expand.ariaPressed = "false";
+    expand.textContent = "Ampliar";
+    if (S.preview) { S.preview = null; clearPreviewContent(); }
+  }
+  if (view === "preview" && (changed || S.preview?.room !== S.room?.id)) refreshPreview();
+}
+
+function renderPreviewFiles() {
+  const p = S.preview;
+  const query = document.getElementById("previewSearch").value.trim().toLocaleLowerCase();
+  const results = (p?.files || []).filter(f => f.path.toLocaleLowerCase().includes(query));
+  document.getElementById("previewFiles").innerHTML = results.map(f =>
+    `<button type="button" data-preview-path="${esc(f.path)}" aria-current="${f.path === p.path}">${icon('file')} ${esc(f.path)}</button>`).join("") ||
+    `<p class="work-note">${query ? 'No hay coincidencias.' : 'No hay archivos disponibles para mostrar.'}</p>`;
+}
+
+function clearPreviewContent() {
+  const frame = document.getElementById("previewFrame"), source = document.getElementById("previewSource");
+  if (frame.hasAttribute("srcdoc")) frame.removeAttribute("srcdoc");
+  frame.hidden = source.hidden = true;
+  source.textContent = "";
+}
+
+function openPreviewFile(path) {
+  document.getElementById("infoDrawer").classList.remove("collapsed");
+  document.getElementById("btnToggleDrawer").ariaExpanded = "true";
+  setDetailView("preview");
+  refreshPreview({path});
+}
+
+async function refreshPreview({force = false, path = null} = {}) {
+  const room = S.room?.id;
+  if (!room || S.detailView !== "preview" || document.getElementById("infoDrawer").classList.contains("collapsed")) return;
+  const status = document.getElementById("previewStatus");
+  if (S.preview?.room !== room) {
+    S.preview = {room, sha:"", origin:"", files:[], path:null, request:0};
+    clearPreviewContent();
+    document.getElementById("previewSearch").value = "";
+    document.getElementById("previewVersion").textContent = "Archivos versionados";
+    renderPreviewFiles();
+  }
+  const p = S.preview;
+  if (p.busy && !force && !path) return;
+  const request = ++p.request;
+  const current = () => S.preview === p && S.room?.id === room && p.request === request;
+  const query = (params = {}) => `/api/preview?${new URLSearchParams({room_id:room, ...params})}`;
+  p.busy = true;
+  if (!p.sha || path || force) status.textContent = "Cargando…";
+  try {
+    const catalog = await api(query({revision:force ? "" : p.sha, origin:p.origin}));
+    if (!current()) return;
+    if (catalog.unchanged && !path && !force) {
+      if (p.error) status.textContent = p.error;
+      return;
+    }
+    if (!catalog.unchanged) {
+      p.files = catalog.files;
+      p.sha = catalog.sha;
+      p.origin = catalog.origin;
+      p.path = p.selected && p.files.some(f => f.path === p.path) ? p.path : (catalog.entry || p.files[0]?.path || null);
+      document.getElementById("previewVersion").textContent = `${p.origin === 'delivery' ? 'Entrega en revisión' : 'Rama de destino'} · ${p.sha.slice(0,10)}`;
+    }
+    if (path && p.files.some(f => f.path === path)) { p.path = path; p.selected = true; }
+    renderPreviewFiles();
+    clearPreviewContent();
+    p.error = "";
+    if (!p.path) { status.textContent = "La revisión no contiene archivos de texto admitidos."; return; }
+    const page = await api(query({revision:p.sha, origin:p.origin, path:p.path}));
+    if (!current()) return;
+    if (page.refresh) {
+      p.sha = "";
+      status.textContent = "Hay una nueva revisión. Actualizando…";
+      return;
+    }
+    if (page.html !== undefined) {
+      const frame = document.getElementById("previewFrame");
+      frame.srcdoc = page.html;
+      frame.hidden = false;
+      status.textContent = p.path;
+    } else {
+      const source = document.getElementById("previewSource");
+      source.textContent = page.text;
+      source.hidden = false;
+      status.textContent = `${p.path} · solo lectura`;
+    }
+  } catch (e) {
+    if (current()) status.textContent = p.error = `No se pudo abrir la vista previa: ${e.message}`;
+  } finally {
+    if (current()) p.busy = false;
+  }
+}
+
+function renderDrawer(r) {
+  drawTeam(r);
+  const pendingDecision = r.paperclip?.active_execution?.awaiting_master_approval ? r.paperclip.active_execution.approved_sha :
+    r.paperclip?.proposal?.important ? r.paperclip.proposal.based_on : r.automation?.can_integrate ? r.automation.sha : null;
+  const decisionKey = pendingDecision ? `${r.id}:${pendingDecision}` : null;
+  if (decisionKey && S.decisionPanelKey !== decisionKey && typeof window !== "undefined" && window.matchMedia("(min-width: 960px)").matches) {
+    document.getElementById("infoDrawer").classList.remove("collapsed");
+    document.getElementById("btnToggleDrawer").ariaExpanded = "true";
+  }
+  S.decisionPanelKey = decisionKey;
+  setDetailView(S.detailView);
+  document.getElementById("recentActivity").innerHTML = (r.events || []).slice(-6).reverse().map(e =>
+    `<li><time>${fmtTime(e.at)}</time><strong>${esc(e.author)}</strong><p>${esc(e.text.split("\n")[0].slice(0,110))}</p></li>`
+  ).join("") || `<li class="work-note">Todavía no hay actividad en esta sala.</li>`;
+  document.getElementById("delegationHint").hidden = !r.automation?.delegated;
+  const t = r.kit_status?.task;
+  const a = r.automation || {};
+  const phases = {define:"Preparación", execute:"Desarrollo", verify:"Revisión", close:"Integración"};
+  document.getElementById("kitPhaseBadge").textContent = r.pending ? "Recuperación" :
+    r.blocked ? "En pausa" : a.status === "permission" ? "Permiso" :
+    a.can_integrate ? "Tu decisión" : r.job_card?.state === "error" ? "Incompleta" :
+    r.paperclip?.active_execution?.awaiting_master_approval || r.paperclip?.proposal?.important ? "Tu decisión" :
+    phases[r.paperclip?.active_execution?.phase || t?.phase] || (r.paperclip?.proposal ? "Propuesta" : a.active ? "En curso" : "Disponible");
+  document.getElementById("drawerWorkBox").innerHTML = workPanel(r, false);
+  document.getElementById("btnOpenLimits").disabled = limitsUnavailable(r);
+  document.getElementById("btnOpenLimits").title = r.work ? "Amplía las intervenciones o la reserva de salida" : "Configura la ronda";
+  document.getElementById("btnNewDebateDrawer").disabled = !!(r.pending || r.job_card || r.blocked || r.live?.active || r.kit_status?.running?.length);
+
+  const u = r.usage, lim = r.limits, b = S.budget || {};
+  const pc = r.paperclip || {};
+  const pcExec = pc.active_execution;
+  const pcPartial = !!(b.partial_coverage || pc.spend?.partial_coverage);
+  const mem = pc.memory || {room_notes: 0, agent_notes: {}};
+  const agentMemCount = Object.values(mem.agent_notes || {}).reduce((acc, n) => acc + Number(n || 0), 0);
+  document.getElementById("drawerEngine").innerHTML = `
+    <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-weight:700;color:var(--ink);font-size:12.5px;margin-bottom:6px">
+        <span>Motor de esta sala</span>
+        <span class="sender-badge">${r.engine === "paperclip" ? "Paperclip + Hermes" : "DotKit local"}</span>
+      </div>
+      <div style="font-size:11.5px;line-height:1.45;margin-bottom:6px">
+        <div>Disponibles: <strong>${(pc.available_profiles || []).length}</strong> · En tarea: <strong>${(pc.task_participants || []).length}</strong> · En curso: <strong>${pcExec ? esc(pcExec.phase + " (" + pcExec.owner + ")") : (pc.chat_run ? esc("chat (" + pc.chat_run.agent + ")") : "ninguna")}</strong></div>
+        <div>Memoria sala: <strong>${Number(mem.room_notes || 0)}</strong> · Memoria agentes: <strong>${agentMemCount}</strong></div>
+      </div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap">
+        <button class="icon-pill" onclick="createNewProjectChat()">💬 Nuevo chat</button>
+        <button class="icon-pill" onclick="createLocalBackup()">💾 Respaldo</button>
+        <button class="icon-pill" onclick="paperclipAction('health')">🩺 Salud</button>
+        <button class="icon-pill" onclick="paperclipAction('sync')">${r.engine === "paperclip" ? "Sincronizar equipo" : "Activar Paperclip + Hermes"}</button>
+        ${r.engine === "paperclip" ? `<button class="icon-pill" onclick="paperclipAction('coordinator')">${pc.coordinator?.primary ? 'Volver a seleccionar MASTER IA' : 'Hacer a MASTER IA principal en Paperclip'}</button>` : ''}
+        ${(pc.pending_approvals || []).length ? `<button class="icon-pill" onclick="paperclipAction('approve-onboarding')">✅ Aprobar alta</button>` : ""}
+        ${pcExec && ["paused", "blocked", "retry_pending"].includes(pcExec.state) ? `<button class="icon-pill" onclick="paperclipAction('resume')">▶ Reanudar</button>` : ""}
+        ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>` : ""}
+        ${pcExec && pcExec.awaiting_master_approval ? `<button class="icon-pill" onclick="paperclipAction('approve-large', {sha:'${esc(pcExec.approved_sha || pcExec.head_sha)}'})">👑 Aprobar (MASTER)</button>` : ""}
+        ${pcExec && pcExec.can_integrate && !pcExec.awaiting_master_approval ? `<button class="icon-pill" onclick="paperclipAction('integrate', {sha:'${esc(pcExec.approved_sha)}'})">🚀 Integrar</button>` : ""}
+        ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('cancel')">⛔ Cancelar</button>` : ""}
+      </div>
+    </div>`;
+  document.getElementById("drawerUsage").innerHTML = `
+    <div class="spend-card"><span class="metric-icon">${icon('chart')}</span><div class="spend-body">
+      <div><strong>Gasto total estimado</strong><strong>$${Number(b.spent_usd || 0).toFixed(4)}</strong></div>
+      <div><small>En caché · ${Number(b.cached_tokens || 0)} tok</small>${pcPartial ? '<small>Cobertura parcial</small>' : ''}</div>
+    </div></div>`;
+  document.getElementById("roundDetails").innerHTML = `
+    <div>Intervenciones en ronda · <strong>${Number(u.count)} / ${Number(lim.calls)}</strong></div>
+    ${u.count >= lim.calls ? '<div>Límite de intervenciones alcanzado. Pulsa Ajustar para ampliarlo.</div>' : ''}
+    <div>Tokens de la ronda · <strong>${Number(u.tokens || 0)}</strong></div>
+    <div>Salida por llamada · <strong>${Number(lim.output)} tokens</strong></div>
+    <div>Salida reservada · <strong>${Number(u.reserved)} / ${Number(lim.total)}</strong></div>
+    ${t ? `<div>Intentos del turno · <strong>${Number(t.attempts)} / ${Number(r.kit_status.limits?.max_attempts)}</strong></div>` : ""}
+    <div style="margin-top:6px;font-size:11px;word-break:break-all">Repo: <code>${esc(r.root)}</code></div>
+  `;
+}
+
+async function createNewProjectChat() {
+  if (!S.room) return;
+  const title = prompt("Nombre para el nuevo chat independiente en este proyecto (opcional):", "");
+  if (title === null) return;
+  try {
+    const res = await api("/api/rooms/new-chat", { room_id: S.room.id, title });
+    S.rooms = res.rooms;
+    S.room = res.active_room;
+    renderSidebar();
+    renderRoom(true);
+    toast("Nueva sala creada para el proyecto");
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function createLocalBackup() {
+  try {
+    const res = await api("/api/backup/create", {});
+    toast("Respaldo guardado: " + (res.archive || "ok"));
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function paperclipAction(action, payload = {}) {
+  if (!S.room) return;
+  const roomId = S.room.id;
+  try {
+    const res = await api("/api/paperclip/" + action, { room_id: roomId, ...payload });
+    if (res.room && S.room?.id === roomId) {
+      S.room = res.room;
+      renderRoom(false);
+    }
+    if (res.budget) S.budget = res.budget;
+    toast(action === "coordinator" ? "MASTER IA es el agente principal en Paperclip" : "Paperclip · " + action + " completado");
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function startPaperclipProposal(button) {
+  const p = S.room?.paperclip?.proposal;
+  if (!p || button.disabled || searchUnavailable(S.room)) return;
+  button.disabled = true;
+  try {
+    await paperclipAction("start-proposal", { revision:p.revision, event_id:p.based_on });
+  } finally {
+    button.disabled = false;
+  }
+}
+
+/* Bootstrapping & Real-time SSE Stream */
+async function loadBootstrap(roomId = null, scroll = true) {
+  const url = "/api/bootstrap" + (roomId ? `?room_id=${encodeURIComponent(roomId)}` : "");
+  const data = await api(url);
+  S.prefs = data.prefs;
+  if (data.budget) S.budget = data.budget;
+  if (data.preferred_provider) S.preferred_provider = data.preferred_provider;
+  S.connections = data.connections;
+  S.templates = data.templates;
+  S.roster = data.roster;
+  S.catalog_profiles = data.catalog_profiles;
+  S.rooms = data.rooms;
+  S.room = data.active_room;
+  applyTheme(S.prefs.theme);
+  renderSidebar();
+  renderRoom(scroll);
+}
+
+let currentES = null;
+let closingSent = false;
+
+function notifyWindowClosing() {
+  if (closingSent) return;
+  closingSent = true;
+  if (currentES) {
+    try { currentES.close(); } catch (_) {}
+    currentES = null;
+  }
+  const url = `/api/closing?token=${encodeURIComponent(TOKEN)}`;
+  try {
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon(url, "");
+    } else {
+      fetch(url, { method: "POST", keepalive: true, headers: { "X-DotChat-Token": TOKEN } }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function connectSSE() {
+  if (closingSent) return;
+  if (currentES) { try { currentES.close(); } catch (_) {} }
+  const es = new EventSource(`/api/stream?token=${encodeURIComponent(TOKEN)}`);
+  currentES = es;
+  es.addEventListener("live_typing", ev => {
+    const pkt = JSON.parse(ev.data);
+    const rSum = S.rooms.find(x => x.id === pkt.room_id);
+    if (rSum) { rSum.live = pkt.live; renderSidebar(); }
+    if (S.room && S.room.id === pkt.room_id) {
+      const prev = S.room.live || {};
+      S.room.live = pkt.live || {};
+      if (S.room.live.active && S.room.live.run_id === prev.run_id && prev.partial && S.room.live.partial === undefined) S.room.live.partial = prev.partial;
+      if (!S.room.live.active) S.room.live.partial = "";
+      if (["active","mid","name","stage","provider","model","partial"].some(k => prev?.[k] !== S.room.live?.[k]) ||
+          JSON.stringify(prev?.queued) !== JSON.stringify(S.room.live?.queued)) {
+        updateRoomHeader(S.room);
+        renderDrawer(S.room);
+        document.getElementById("inlineWorkSlot").innerHTML = workPanel(S.room, false) || "";
+      }
+      renderLiveBubble(S.room.live);
+    }
+  });
+  es.addEventListener("live_delta", ev => {
+    const pkt = JSON.parse(ev.data);
+    if (!pkt.live?.active) return;
+    const rSum = S.rooms.find(x => x.id === pkt.room_id);
+    if (rSum) {
+      const changed = rSum.live?.run_id !== pkt.live.run_id || rSum.live?.stage !== pkt.live.stage;
+      rSum.live = pkt.live;
+      if (changed) renderSidebar();
+    }
+    if (!S.room || S.room.id !== pkt.room_id) return;
+    const changed = S.room.live?.run_id !== pkt.live.run_id || S.room.live?.stage !== pkt.live.stage;
+    S.room.live = pkt.live;
+    if (changed) updateRoomHeader(S.room);
+    renderLiveBubble(S.room.live);
+  });
+  es.addEventListener("room_update", async ev => {
+    const pkt = JSON.parse(ev.data);
+    const feed = document.getElementById("feedContainer");
+    const readingLatest = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140;
+    if (S.room && S.room.id === pkt.room_id && S.room.events?.length) {
+      const lastId = S.room.events.reduce((mx, x) => Math.max(mx, Number(x.id || 0)), 0);
+      try {
+        const delta = await api(`/api/room/delta?room_id=${encodeURIComponent(S.room.id)}&after_id=${lastId}`);
+        if (applyRoomDelta(delta, readingLatest)) return;
+      } catch (_) {}
+    }
+    await loadBootstrap(S.room ? S.room.id : pkt.room_id, readingLatest).catch(() => {});
+  });
+  es.onerror = () => {
+    es.close();
+    if (currentES === es) currentES = null;
+    if (!closingSent) setTimeout(connectSSE, 1800);
+  };
+}
+
+/* User Actions */
+async function switchRoom(id) {
+  document.getElementById("projectSidebar").classList.remove("show-list");
+  S.teamView = "project";
+  S.detailView = "team";
+  S.replyTo = null;
+  updateReplyBanner();
+  await loadBootstrap(id, true);
+}
+
+function setReply(id, author, preview) {
+  S.replyTo = { id, author, preview };
+  updateReplyBanner();
+  document.getElementById("msgInput").focus();
+}
+
+function updateReplyBanner() {
+  const b = document.getElementById("replyBanner");
+  if (!S.replyTo) { b.classList.remove("visible"); return; }
+  document.getElementById("replyAuthor").textContent = `Respondiendo a ${S.replyTo.author} (#${S.replyTo.id})`;
+  document.getElementById("replyPreview").textContent = S.replyTo.preview;
+  b.classList.add("visible");
+}
+
+function insertMention(name) {
+  const inp = document.getElementById("msgInput");
+  const prefix = inp.value && !inp.value.endsWith(" ") ? " " : "";
+  inp.value += `${prefix}@${name} `;
+  inp.focus();
+  autoGrow(inp);
+}
+
+function scrollToEvent(id) {
+  const el = document.getElementById(`ev-${id}`);
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+async function sendMessage() {
+  if (!S.room) return;
+  const inp = document.getElementById("msgInput");
+  const text = inp.value.trim();
+  if (!text) return;
+  const replyId = S.replyTo ? S.replyTo.id : null;
+  inp.value = "";
+  autoGrow(inp);
+  S.replyTo = null;
+  updateReplyBanner();
+  closeMenus();
+  try {
+    const res = await api("/api/send", { room_id: S.room.id, text, reply: replyId });
+    S.room = res.room;
+    S.rooms = res.rooms;
+    if (res.budget) S.budget = res.budget;
+    renderSidebar();
+    renderRoom(true);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function searchUnavailable(r) {
+  return !!(r.work || r.job_card || r.live?.active || r.pending || r.blocked ||
+    r.live?.queued?.length || r.kit_status?.task || r.kit_status?.paused || r.kit_status?.running?.length ||
+    (r.engine === "paperclip" && (r.paperclip?.active_execution || r.paperclip?.chat_run || r.paperclip?.chat_recovering)));
+}
+
+async function doConsult(mode) {
+  if (!S.room || S.consultBusy || S.workBusy) return;
+  if (mode !== "team" && searchUnavailable(S.room)) return toast("El equipo está ocupado. Se conserva el turno actual.");
+  const id = S.room.id;
+  S.consultBusy = true;
+  updateRoomHeader(S.room);
+  renderDrawer(S.room);
+  try {
+    const res = await api("/api/consult", { room_id: id, mode });
+    if (S.room?.id !== id) return;
+    S.room = res.room; S.rooms = res.rooms;
+    if (res.budget) S.budget = res.budget;
+    renderSidebar(); renderRoom(true);
+  } catch (e) { toast(e.message, true); }
+  finally {
+    S.consultBusy = false;
+    if (S.room) { updateRoomHeader(S.room); renderDrawer(S.room); }
+  }
+}
+
+async function doRetry(messageId) {
+  try {
+    const res = await api("/api/retry", { room_id: S.room.id, message_id: messageId });
+    S.room = res.room; S.rooms = res.rooms;
+    renderSidebar(); renderRoom(true);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function workAction(kind, payload = {}) {
+  if (!S.room || S.workBusy) return false;
+  const id = S.room.id;
+  S.workBusy = true;
+  document.querySelectorAll("[data-work],#decisionConfirm,#btnStopResume,#btnFinishRelease,#btnTeamAnalysis").forEach(el => el.disabled = true);
+  try {
+    const endpoint = ["stop","resume"].includes(kind) ? "/api/stop" : `/api/work/${kind}`;
+    const body = endpoint === "/api/stop" ? {room_id:id, ...payload} : {room_id:id, ...payload, expected_task:S.room.kit_status?.task?.id || null,
+      expected_run:S.room.job_card?.run || null, expected_op:S.room.automation?.receipt || null,
+      expected_message:S.room.automation?.request_id || null, expected_state:S.room.kit_status?.state_commit || null};
+    if (endpoint === "/api/stop") body.action = kind;
+    const res = await api(endpoint, body);
+    if (S.room?.id !== id) return false;
+    if (kind === "team" && res.team_budget && S.decision?.kind === "team" && S.decision.room === id) {
+      const {current, minimum} = res.team_budget;
+      S.decision.teamCapacity = {minimum, objective:payload.objective};
+      document.getElementById("decisionDetail").innerHTML =
+        `<strong>${esc(S.room.name)}</strong><p>El equipo tiene ${esc(current)} puntos de planificación. Para cubrir las necesidades detectadas hacen falta ${esc(minimum)}.</p>
+        <p>Estos puntos sirven para asignar perfiles. El gasto estimado y las llamadas por ronda se registran aparte.</p>`;
+      document.getElementById("decisionConfirm").textContent = `Configurar con ${minimum} puntos`;
+      return false;
+    }
+    S.room = res.room; S.rooms = res.rooms;
+    if (res.budget) S.budget = res.budget;
+    if (res.roster) S.roster = res.roster;
+    if (res.catalog_profiles) S.catalog_profiles = res.catalog_profiles;
+    renderSidebar();
+    if (kind === "team") S.teamView = "project";
+    return true;
+  } catch (e) {
+    toast(e.message, true);
+    // A lost response may have committed the operation. Read the state once;
+    // neither a retry nor another provider call is safe to infer here.
+    if (S.room?.id === id) await loadBootstrap(id, false).catch(() => {});
+    return false;
+  } finally {
+    S.workBusy = false;
+    document.getElementById("btnStopResume").disabled = false;
+    document.getElementById("decisionConfirm").disabled = false;
+    renderRoom(S.room?.id === id);
+  }
+}
+
+function openDecision(kind) {
+  if (!S.room || S.workBusy) return;
+  if (kind === "team" && (S.consultBusy || searchUnavailable(S.room))) return;
+  if (kind === "withdraw" && !canWithdraw(S.room)) return;
+  const a = S.room.automation || {};
+  const target = a.target || S.room.kit_status?.target;
+  const options = {
+    team: ["Analizar equipo y ajustar agentes", "Nuevo objetivo del proyecto (opcional)", "Autoconfigurar equipo"],
+    changes: ["Pedir ajustes", "¿Qué debe corregir el equipo?", "Enviar al equipo"],
+    integrate: ["Confirmar integración", "", `Integrar en ${target}`],
+    withdraw: ["Cancelar mejora", "Motivo de la cancelación", "Cancelar y archivar"],
+    confirmStop: ["Comprobar la parada externa", "", "He comprobado la parada. Reanudar"],
+  };
+  const [title, label, action] = options[kind];
+  const notes = {
+    team: "Dekaz revisará el código y todas las fichas de esta sala. Ajustará el rol, la especialidad y las instrucciones de cada agente. Conservará las conexiones, los modelos fijos y tus indicaciones personalizadas. Si dejas el objetivo en blanco, se mantiene el actual.",
+    changes: "El equipo deberá revisar los cambios posteriores antes de integrarlos.",
+    integrate: `Se incorporará esta versión revisada a la rama ${target}. La publicación en GitHub es independiente.`,
+    withdraw: (a.confirm_stop ? "Comprueba en el proveedor que la ejecución terminó antes de confirmar. " : "") +
+      "Al confirmar, declaras que la ejecución se ha detenido. La tarea quedará archivada sin integrar. Se conservan la rama, el historial y los dictámenes. Después puedes encargar otra mejora distinta.",
+    confirmStop: "La ejecución local se detuvo, pero falta confirmar la parada externa. Comprueba el estado en el proveedor antes de reanudar para evitar otra llamada.",
+  };
+  S.decision = {kind, room:S.room.id, task:S.room.kit_status?.task?.id, sha:a.sha};
+  document.getElementById("decisionTitle").textContent = title;
+  document.getElementById("decisionLabel").textContent = label;
+  document.getElementById("decisionConfirm").textContent = action;
+  document.getElementById("decisionField").hidden = !label;
+  document.getElementById("decisionText").value = "";
+  const integration = ["integrate","changes","withdraw"].includes(kind);
+  document.getElementById("decisionDetail").innerHTML =
+    `<strong>${esc(S.room.name)}</strong><p>${esc(notes[kind])}</p>` +
+    (integration ? `<div class="work-note">${esc(S.room.kit_status?.task?.title)} · <code>${esc(a.sha)}</code></div>
+      ${a.tests ? `<p>${esc(a.tests)}</p>` : ""}
+      ${a.diff ? `<div class="diff-box">${renderDiffHtml(a.diff)}</div>` : ""}` : "");
+  openModal("modalDecision");
+  if (label) document.getElementById("decisionText").focus();
+}
+
+async function confirmDecision() {
+  const d = S.decision;
+  if (!d || S.workBusy) return;
+  if (d.room !== S.room?.id || d.task !== S.room?.kit_status?.task?.id ||
+      (d.kind === "withdraw" && (!canWithdraw(S.room) || d.sha !== S.room.automation?.sha)) ||
+      (["integrate", "changes"].includes(d.kind) &&
+      (d.sha !== S.room.automation?.sha || !S.room.automation?.can_integrate))) {
+    closeModal("modalDecision");
+    return toast("La sala o la versión ha cambiado. Revisa de nuevo el resultado.", true);
+  }
+  const text = document.getElementById("decisionText").value.trim();
+  if (d.kind === "changes" && !text) return toast("Indica el ajuste que quieres pedir.", true);
+  if (d.kind === "withdraw" && !text) return toast("Indica el motivo de la cancelación.", true);
+  const capacity = d.teamCapacity?.objective === text ? d.teamCapacity.minimum : undefined;
+  const payload = d.kind === "team" ? {objective:text, ...(capacity === undefined ? {} : {capacity})} :
+    d.kind === "withdraw" ? {sha:d.sha,reason:text,stopped:true} :
+    d.kind === "changes" ? {sha:d.sha,reason:text} :
+    d.kind === "confirmStop" ? {confirmed:true} : {sha:d.sha};
+  const ok = await workAction(d.kind === "confirmStop" ? "resume" : d.kind, payload);
+  if (ok && S.decision === d) closeModal("modalDecision");
+}
+
+function runWorkButton(kind) {
+  const r = S.room;
+  if (!r || S.workBusy) return;
+  const a = r.automation || {};
+  switch (kind) {
+    case "auto": return workAction("auto");
+    case "authorize": case "cancel":
+      if (a.status !== "permission" || !a.path || !a.sha) return;
+      return workAction(kind === "authorize" ? "auto" : "cancel", {
+        sha:a.sha, path:a.path, ...(kind === "authorize" ? {authorize:true} : {})});
+    case "turn": case "retry": case "apply": case "discard": case "replay": case "stop":
+      return workAction(kind);
+    case "resume":
+      if (a.confirm_stop) return openDecision("confirmStop");
+      if (r.blocked && a.can_resume !== false) return workAction("resume");
+      return;
+    case "integrate": case "changes": case "withdraw": case "confirmStop": case "team": return openDecision(kind);
+    case "draft": return openWorkModal(true);
+    case "manual": return openWorkModal(false);
+    case "inspect": return doConsult("search");
+    case "discover": return doConsult("search");
+    case "preparePrototype": {
+      const command = r.paperclip?.next_step?.command;
+      const input = document.getElementById("msgInput");
+      if (!command) return;
+      if (!input.value.trim()) input.value = command;
+      autoGrow(input);
+      input.focus();
+      return;
+    }
+    case "refresh": return loadBootstrap(r.id, false).catch(e => toast(e.message, true));
+    case "file": return openRepoFile(r.draft.report.path);
+    case "diff":
+      document.getElementById("viewerTitle").textContent = `Cambios · ${(a.sha || r.job_card?.sha || "").slice(0, 10)}`;
+      document.getElementById("viewerContent").innerHTML = renderDiffHtml(r.job_card?.diff || a.diff || "");
+      return openModal("modalViewer");
+  }
+}
+
+async function resetDebateNow() {
+  if (!S.room) return;
+  try {
+    const res = await api("/api/new-discussion", { room_id: S.room.id });
+    S.room = res.room; S.rooms = res.rooms;
+    renderSidebar(); renderRoom(true);
+    toast("Nuevo debate listo · ya puedes enviar mensajes");
+  } catch (e) { toast(e.message, true); }
+}
+
+async function openRepoFile(path) {
+  if (!S.room) return;
+  try {
+    const data = await api(`/api/file?room_id=${encodeURIComponent(S.room.id)}&path=${encodeURIComponent(path)}`);
+    document.getElementById("viewerTitle").textContent = `📄 ${data.path} (${data.sha})`;
+    document.getElementById("viewerContent").textContent = data.content;
+    openModal("modalViewer");
+  } catch (e) { toast(e.message, true); }
+}
+
+/* Modals Management */
+function openModal(id) { document.getElementById(id).classList.add("open"); }
+function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+
+function limitsUnavailable(room) {
+  return !room || !!(room.pending || room.live?.active || room.automation?.confirm_stop);
+}
+
+function openLimitsModal() {
+  const room = S.room;
+  if (limitsUnavailable(room)) return;
+  const {calls, seconds, output, total} = room.limits;
+  const active = Boolean(room.work);
+  const callsInput = document.getElementById("limCalls");
+  const secondsInput = document.getElementById("limSeconds");
+  const outputInput = document.getElementById("limOutput");
+  const totalInput = document.getElementById("limTotal");
+  callsInput.value = calls;
+  callsInput.min = active ? calls : 1;
+  secondsInput.value = seconds;
+  secondsInput.disabled = active;
+  outputInput.value = output;
+  outputInput.disabled = active;
+  totalInput.value = total;
+  totalInput.min = active ? total : 128;
+  document.getElementById("limWorkHint").hidden = !active;
+  S.limitsRoom = room.id;
+  openModal("modalLimits");
+}
+
+async function saveRoundLimits() {
+  const room = S.room;
+  if (!room || S.limitsRoom !== room.id) return;
+  if (limitsUnavailable(room)) return toast("Espera a que termine la operación en curso.", true);
+  const calls = document.getElementById("limCalls").value;
+  const total = document.getElementById("limTotal").value;
+  if (room.work && (Number(calls) < room.limits.calls || Number(total) < room.limits.total)) {
+    return toast("Durante una mejora solo puedes ampliar las intervenciones y la reserva de salida.", true);
+  }
+  try {
+    const res = await api("/api/limits", {
+      room_id: room.id,
+      calls,
+      seconds: room.work ? room.limits.seconds : document.getElementById("limSeconds").value,
+      output: room.work ? room.limits.output : document.getElementById("limOutput").value,
+      total,
+    });
+    if (room.id !== S.room?.id) return;
+    S.room = res.room;
+    closeModal("modalLimits");
+    renderRoom(false);
+    toast("Límites de ronda actualizados");
+  } catch (e) { toast(e.message, true); }
+}
+
+/* Connections & Free Models Modal */
+async function openConnectionsModal() {
+  openModal("modalConnections");
+  try {
+    const data = await api("/api/connections");
+    S.connections = data.connections;
+    S.prefs = data.prefs;
+    if (data.budget) S.budget = data.budget;
+    document.getElementById("prefDefaultProvider").value = S.prefs.default_provider || "openai";
+    document.getElementById("prefFreePrimary").value = S.prefs.free_primary || "openrouter";
+    document.getElementById("prefMaxHops").value = String(S.prefs.max_hops ?? 3);
+    document.getElementById("prefAutonomousCycles").value = String(S.prefs.autonomous_cycles ?? -1);
+    document.getElementById("prefAutoWork").checked = S.prefs.auto_work !== false;
+    document.getElementById("prefDelegated").checked = S.prefs.delegated === true;
+    renderConnectionsList();
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderConnectionsList() {
+  const box = document.getElementById("connectionsList");
+  box.innerHTML = S.connections.filter(c => !["free", "bridge"].includes(c.id)).map(c => `
+    <div class="provider-card">
+      <div class="provider-head">
+        <div class="provider-title">
+          <span>${esc(c.label)}</span>
+          <span class="${c.free ? 'badge-free' : 'badge-paid'}">${c.free ? 'Gratis $0' : 'Pago / Custom'}</span>
+        </div>
+        <span style="font-size:12px;font-weight:700;color:${c.configured ? '#16a34a' : 'var(--muted)'}">
+          ${c.configured ? `✅ Activa (${esc(c.masked)})` : '⚪ Sin clave'}
+        </span>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+        ${esc(c.note)}
+        ${c.help_url ? ` · <a href="${esc(c.help_url)}" target="_blank" style="color:var(--accent);font-weight:700;white-space:nowrap">Obtener API Key&nbsp;↗</a>` : ""}
+      </div>
+      ${c.custom_url_supported ? `
+        <div style="margin-bottom:7px">
+          <input type="text" id="url-${c.id}" value="${esc(c.custom_url || '')}" placeholder="URL Base: ej. http://127.0.0.1:1234/v1/chat/completions" style="width:100%;padding:7px 10px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);color:var(--ink);font-size:12.5px">
+        </div>` : ""}
+      <div style="display:flex;gap:7px;align-items:center">
+        ${c.needs_key || c.custom_url_supported ? `
+          <input type="password" id="key-${c.id}" placeholder="${c.configured ? 'Pegar nueva API key para actualizar…' : 'Pega aquí tu API key (se cifra con DPAPI)…'}" style="flex:1;padding:8px 11px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);color:var(--ink);font-size:12.5px">
+          <button class="btn-primary" onclick="saveProviderKey('${c.id}')">Guardar</button>
+          ${c.configured && c.source === 'vault' ? `<button class="btn-secondary" onclick="clearProviderKey('${c.id}')">Borrar</button>` : ""}
+        ` : `<div style="flex:1;font-size:12px;color:var(--muted)">Detectado automáticamente en local (${esc(c.masked)})</div>`}
+        <button class="btn-secondary" onclick="pingProviderCard('${c.id}', '${esc(c.default_model)}')">⚡ Probar</button>
+      </div>
+      <div id="ping-${c.id}" style="font-size:12px;margin-top:6px"></div>
+    </div>
+  `).join("");
+}
+
+async function saveProviderKey(pid) {
+  const keyEl = document.getElementById(`key-${pid}`);
+  const urlEl = document.getElementById(`url-${pid}`);
+  const api_key = keyEl ? keyEl.value.trim() : "";
+  const custom_url = urlEl ? urlEl.value.trim() : "";
+  try {
+    const data = await api("/api/connections", { provider: pid, api_key, custom_url });
+    S.connections = data.connections;
+    renderConnectionsList();
+    renderSidebar();
+    toast("Conexión guardada y cifrada con DPAPI");
+  } catch (e) { toast(e.message, true); }
+}
+
+async function clearProviderKey(pid) {
+  try {
+    const data = await api("/api/connections", { provider: pid, clear: true });
+    S.connections = data.connections;
+    renderConnectionsList();
+    renderSidebar();
+    toast("Clave eliminada");
+  } catch (e) { toast(e.message, true); }
+}
+
+async function pingProviderCard(pid, defModel) {
+  const out = document.getElementById(`ping-${pid}`);
+  const keyEl = document.getElementById(`key-${pid}`);
+  const urlEl = document.getElementById(`url-${pid}`);
+  out.textContent = "⏳ Probando conexión...";
+  out.style.color = "var(--muted)";
+  try {
+    const res = await api("/api/connections/test", {
+      provider: pid,
+      api_key: keyEl ? keyEl.value.trim() : "",
+      custom_url: urlEl ? urlEl.value.trim() : "",
+      model: defModel,
+    });
+    out.textContent = (res.ok ? "✅ " : "❌ ") + res.detail;
+    out.style.color = res.ok ? "#16a34a" : "#e11d48";
+  } catch (e) {
+    out.textContent = "❌ " + e.message;
+    out.style.color = "#e11d48";
+  }
+}
+
+/* Agent Creation / Per-Agent API Configuration Modal */
+function populateAgentSelectors(selectedProfile = "invitado", selectedProvider = "free") {
+  const profSel = document.getElementById("agProfile");
+  const avail = S.room?.kit_status?.available || [];
+  const allRoles = Array.from(new Set([...avail, ...(S.room?.team || []).map(p => p.profile),
+    ...Object.keys(S.catalog_profiles), selectedProfile, "invitado"]));
+  profSel.innerHTML = allRoles.map(r =>
+    `<option value="${esc(r)}" title="${esc(r)}">${esc(roleLabel(r))}</option>`
+  ).join("");
+  profSel.value = selectedProfile;
+
+  const provSel = document.getElementById("agProvider");
+  // A saved connector can be absent from this installation's list of suggestions.
+  const options = [...S.connections];
+  if (!options.some(c => c.id === selectedProvider)) options.push({id:selectedProvider, label:selectedProvider});
+  provSel.innerHTML = options.map(c =>
+    `<option value="${esc(c.id)}" title="${esc(c.label)}">${esc(agentConnection(c.id))}</option>`
+  ).join("");
+  provSel.value = selectedProvider;
+  onAgentProviderChange();
+}
+
+function showAgentAssignment() {
+  const box = document.getElementById("agAssignment");
+  const role = document.getElementById("agProfile").value;
+  const pid = document.getElementById("agProvider").value;
+  const model = document.getElementById("agModel").value.trim() || "auto";
+  const conn = S.connections.find(c => c.id === pid);
+  document.getElementById("agProviderHint").textContent = pid === "openai" && !/^(auto|smart)$/i.test(model)
+    ? "Modelo fijo. Escribe auto para elegir el modelo según la tarea." : conn?.note || "";
+  const mid = document.getElementById("agMid").value;
+  box.hidden = !mid;
+  if (!mid) return;
+  const member = S.room?.members.find(m => m.id === mid);
+  const assignment = S.room?.team?.find(p => p.profile === role && p.name === member?.name);
+  const skills = (assignment?.skills || []).filter(s => s !== role).map(s => roleLabel(s));
+  box.innerHTML = `<div class="ag-role"><strong>${esc(roleLabel(role))}</strong>
+    <span class="ag-connection">${esc(agentConnection(pid, model))}</span></div>` +
+    (skills.length ? `<div class="ag-specialty">${esc(skills.join(" · "))}</div>` : "") +
+    (assignment?.deliverable ? `<div class="ag-specialty"><strong>Entrega</strong> · ${esc(assignment.deliverable)}</div>` : "");
+}
+
+function onAgentProviderChange() {
+  const pid = document.getElementById("agProvider").value;
+  const conn = S.connections.find(c => c.id === pid);
+  const dl = document.getElementById("agModelSuggestions");
+  const modInp = document.getElementById("agModel");
+  const urlWrap = document.getElementById("agCustomUrlWrap");
+
+  urlWrap.style.display = pid === "custom" ? "block" : "none";
+  dl.innerHTML = (conn?.models || []).map(m => `<option value="${esc(m)}"></option>`).join("");
+  if (conn && (!modInp.value || modInp.dataset.autoSet === "1")) {
+    modInp.value = conn.default_model || "auto";
+    modInp.dataset.autoSet = "1";
+  }
+  showAgentAssignment();
+}
+
+function openNewAgent() {
+  document.getElementById("agentModalTitle").textContent = "✨ Añadir Agente al Grupo";
+  document.getElementById("agentTemplatesSection").style.display = "block";
+  document.getElementById("btnDetachAgent").style.display = "none";
+  document.getElementById("agMid").value = "";
+  document.getElementById("agName").value = "";
+  document.getElementById("agAvatar").value = "✨";
+  document.getElementById("agColor").value = "#8b5cf6";
+  document.getElementById("agAlias").value = "DEFAULT";
+  document.getElementById("agCustomUrl").value = "";
+  document.getElementById("agInstructions").value = "";
+  document.getElementById("agPingResult").textContent = "";
+  const modInp = document.getElementById("agModel");
+  modInp.value = "auto";
+  modInp.dataset.autoSet = "1";
+  const vacant = S.room?.kit_status?.available?.find(role => !S.room.members.some(m => m.profile === role));
+  populateAgentSelectors(vacant || "invitado", S.preferred_provider || "free");
+
+  // Render 1-click templates
+  const grid = document.getElementById("agentTemplatesGrid");
+  grid.innerHTML = S.templates.map(t => `
+    <div class="tpl-card" data-key="${esc(t.key)}" onclick="quickAddTemplate(this.dataset.key)">
+      <div class="avatar-circle" style="width:36px;height:36px;font-size:17px;background:${esc(t.color)}">${esc(t.avatar)}</div>
+      <div>
+        <div style="font-weight:800;font-size:13.5px">@${esc(t.name)} · <span style="color:var(--accent)">${esc(t.profile)}</span></div>
+        <div style="font-size:11.5px;color:var(--muted);line-height:1.35">${esc(t.instructions.slice(0, 72))}…</div>
+      </div>
+    </div>`).join("");
+
+  // Reusable agents from other projects
+  const inRoom = new Set((S.room ? S.room.members : []).map(m => m.id));
+  const others = S.roster.filter(m => !inRoom.has(m.id));
+  const exBox = document.getElementById("existingRosterBox");
+  if (others.length && S.room) {
+    exBox.style.display = "block";
+    document.getElementById("existingAgentSelect").innerHTML = others.map(m =>
+      `<option value="${m.id}">${esc(m.avatar)} @${esc(m.name)} (${esc(m.profile)} · ${esc(m.provider)})</option>`
+    ).join("");
+  } else {
+    exBox.style.display = "none";
+  }
+  openModal("modalAgent");
+}
+
+async function quickAddTemplate(tplKey) {
+  const t = S.templates.find(x => x.key === tplKey);
+  if (!t || !S.room) return;
+  let name = t.name, n = 2;
+  const taken = new Set(S.room.members.map(m => m.name.toLowerCase()));
+  while (taken.has(name.toLowerCase())) { name = `${t.name}${n++}`; }
+  const profile = t.profile;
+  try {
+    const data = await api("/api/agents/save", {
+      room_id: S.room.id,
+      name,
+      profile,
+      provider: S.preferred_provider || "free",
+      alias: "DEFAULT",
+      model: "auto",
+      instructions: t.instructions,
+      avatar: t.avatar,
+      color: t.color,
+    });
+    S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
+    closeModal("modalAgent");
+    renderSidebar(); renderRoom(true);
+    toast(`@${name} se ha unido al grupo con el perfil ${profile}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+function openEditAgent(mid) {
+  const m = S.room ? S.room.members.find(x => x.id === mid) : S.roster.find(x => x.id === mid);
+  if (!m) return;
+  document.getElementById("agentModalTitle").textContent = `${m.avatar || "✨"} Perfil y API de @${m.name}`;
+  document.getElementById("agentTemplatesSection").style.display = "none";
+  document.getElementById("btnDetachAgent").style.display = S.room ? "inline-flex" : "none";
+  document.getElementById("agMid").value = m.id;
+  document.getElementById("agName").value = m.name;
+  document.getElementById("agAvatar").value = m.avatar || "✨";
+  document.getElementById("agColor").value = m.color || "#8b5cf6";
+  document.getElementById("agAlias").value = m.alias || "DEFAULT";
+  document.getElementById("agCustomUrl").value = m.custom_url || "";
+  document.getElementById("agInstructions").value = m.instructions || "";
+  document.getElementById("agPingResult").textContent = "";
+  const modInp = document.getElementById("agModel");
+  modInp.value = m.model || "auto";
+  modInp.dataset.autoSet = "0";
+  populateAgentSelectors(m.profile, m.provider);
+  modInp.value = m.model || "auto";
+  openModal("modalAgent");
+}
+
+/* Project Onboarding Modal */
+function openProjectModal() {
+  document.getElementById("projPath").value = "";
+  document.getElementById("projName").value = "";
+  document.getElementById("projObjective").value = "";
+  document.getElementById("projStarterTeam").checked = true;
+  openModal("modalProject");
+}
+
+/* Nueva Mejora Modal */
+async function openWorkModal(useDraft = false) {
+  if (!S.room) return;
+  S.useDraftInModal = useDraft;
+  const draft = useDraft && S.room.draft ? S.room.draft.report : null;
+  document.getElementById("wkTitle").value = draft ? draft.title : "";
+  document.getElementById("wkPath").value = draft ? draft.path : (S.room.files[0] ? S.room.files[0].path : "");
+  document.getElementById("wkCriteria").value = draft ? (draft.criteria || []).join("\n") : "";
+  document.getElementById("wkFilesList").innerHTML = S.room.files.map(f => `<option value="${esc(f.path)}"></option>`).join("");
+
+  const pNeeds = S.room.project_needs || [];
+  const activeNeeds = new Set(S.room.task_needs || []);
+  document.getElementById("wkNeedsBox").innerHTML = pNeeds.map(n => `
+    <label style="display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;background:var(--input-bg);font-size:12.5px;cursor:pointer">
+      <input type="checkbox" class="wk-need-cb" value="${esc(n)}" ${activeNeeds.has(n) ? "checked" : ""} onchange="refreshWorkBindings()">
+      <span>${esc(S.catalog_profiles[n] || n)}</span>
+    </label>`).join("");
+
+  await refreshWorkBindings();
+  openModal("modalWork");
+}
+
+async function refreshWorkBindings() {
+  if (!S.room) return;
+  const needs = Array.from(document.querySelectorAll(".wk-need-cb:checked")).map(cb => cb.value);
+  const box = document.getElementById("wkBindingsBox");
+  if (!needs.length) { box.innerHTML = `<small style="color:#e11d48">Marca al menos una competencia.</small>`; return; }
+  try {
+    const res = await api("/api/work/plan", { room_id: S.room.id, needs });
+    box.innerHTML = res.roles.map(role => {
+      const candidates = S.room.members.filter(m => m.profile === role);
+      if (!candidates.length) {
+        return `<div style="font-size:12.5px;color:#e11d48;margin-bottom:6px">
+          ⚠️ Falta un agente con rol <strong>${esc(role)}</strong> en el grupo. Añádelo primero.
+        </div>`;
+      }
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:7px;gap:10px">
+          <span style="font-size:13px;font-weight:600">${esc(S.catalog_profiles[role] || role)} (<code>${esc(role)}</code>)</span>
+          <select class="wk-bind-sel" data-role="${esc(role)}" style="flex:1;max-width:260px;padding:6px 10px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);color:var(--ink)">
+            ${candidates.map(m => `<option value="${m.id}">${esc(m.avatar)} @${esc(m.name)} (${esc(m.provider)})</option>`).join("")}
+          </select>
+        </div>`;
+    }).join("");
+  } catch (e) {
+    box.innerHTML = `<small style="color:#e11d48">${esc(e.message)}</small>`;
+  }
+}
+
+/* Composer Autocomplete (@agent and #file) */
+function updateAutocomplete() {
+  const inp = document.getElementById("msgInput");
+  const pop = document.getElementById("suggestPopover");
+  if (!S.room) { pop.classList.remove("visible"); return; }
+  const before = inp.value.slice(0, inp.selectionStart);
+  const atMatch = before.match(/(?:^|\s)@([\p{L}\p{N}_-]*)$/u);
+  const hashMatch = before.match(/(?:^|\s)#([a-zA-Z0-9_./-]*)$/);
+
+  if (atMatch) {
+    const q = atMatch[1].toLowerCase();
+    const items = [
+      { kind: "@", insert: "equipo", label: "🤝 @equipo", sub: "Debate entre todos los agentes" },
+      ...roomCompanions(S.room).filter(m => !m.approval_required).map(m => ({
+        kind: "@", insert: m.name, label: `${m.avatar || ""} @${m.name}`, sub: `${m.role_name || m.profile} · ${m.provider}`
+      }))
+    ].filter(x => x.insert.toLowerCase().includes(q));
+    showSuggest(items, atMatch[0].length - (atMatch[0].startsWith(" ") ? 1 : 0));
+  } else if (hashMatch) {
+    const q = hashMatch[1].toLowerCase();
+    const items = (S.room.files || [])
+      .filter(f => f.path.toLowerCase().includes(q))
+      .slice(0, 12)
+      .map(f => ({ kind: "#", insert: f.path, label: `📄 #${f.path}`, sub: `${(f.size / 1024).toFixed(1)} KB` }));
+    showSuggest(items, hashMatch[0].length - (hashMatch[0].startsWith(" ") ? 1 : 0));
+  } else {
+    pop.classList.remove("visible");
+    S.suggestItems = [];
+  }
+}
+
+function showSuggest(items, replaceLen) {
+  const pop = document.getElementById("suggestPopover");
+  S.suggestItems = items.map(x => ({ ...x, replaceLen }));
+  S.suggestIdx = 0;
+  if (!items.length) { pop.classList.remove("visible"); return; }
+  pop.innerHTML = S.suggestItems.map((it, i) => `
+    <div class="suggest-item ${i === 0 ? 'active' : ''}" onclick="applySuggest(${i})">
+      <div style="flex:1;font-weight:700">${esc(it.label)}</div>
+      <small style="color:var(--muted)">${esc(it.sub)}</small>
+    </div>`).join("");
+  pop.classList.add("visible");
+}
+
+function applySuggest(idx) {
+  const it = S.suggestItems[idx];
+  if (!it) return;
+  const inp = document.getElementById("msgInput");
+  const pos = inp.selectionStart;
+  const start = pos - it.replaceLen;
+  inp.value = inp.value.slice(0, start) + it.kind + it.insert + " " + inp.value.slice(pos);
+  document.getElementById("suggestPopover").classList.remove("visible");
+  S.suggestItems = [];
+  inp.focus();
+}
+
+function autoGrow(el) {
+  el.style.height = "auto";
+  const next = Math.min(130, el.scrollHeight);
+  el.style.height = next + "px";
+  el.style.overflowY = el.scrollHeight > 130 ? "auto" : "hidden";
+}
+
+function closeMenus() {
+  document.getElementById("plusMenu").classList.remove("visible");
+  document.getElementById("emojiMenu").classList.remove("visible");
+  document.getElementById("suggestPopover").classList.remove("visible");
+}
+
+/* Wire DOM Events */
+document.addEventListener("DOMContentLoaded", async () => {
+  const compact = window.matchMedia("(max-width: 959px)");
+  const drawer = document.getElementById("infoDrawer"), toggle = document.getElementById("btnToggleDrawer");
+  function collapseDrawer(collapse) {
+    drawer.classList.toggle("collapsed", collapse);
+    toggle.ariaExpanded = String(!collapse);
+  }
+  collapseDrawer(compact.matches);
+  compact.addEventListener("change", e => collapseDrawer(e.matches));
+  // Emoji Grid
+  document.getElementById("emojiGrid").innerHTML = EMOJIS.map(em =>
+    `<button class="emoji-btn" onclick="const i=document.getElementById('msgInput');i.value+='${em}';i.focus();closeMenus()">${em}</button>`
+  ).join("");
+
+  // Close buttons on modals
+  document.querySelectorAll("[data-close]").forEach(btn => {
+    btn.onclick = () => closeModal(btn.dataset.close);
+  });
+
+  document.getElementById("btnTheme").onclick = async () => {
+    const next = THEMES[(THEMES.indexOf(S.prefs.theme) + 1) % THEMES.length];
+    applyTheme(next);
+    try { await api("/api/prefs", { theme: next }); } catch (_) {}
+  };
+
+  document.getElementById("btnConnectionsTop").onclick = openConnectionsModal;
+  document.getElementById("btnLinkProject").onclick = openProjectModal;
+  document.getElementById("btnGitHub").onclick = () => openGitHub("browse");
+  document.getElementById("btnRoomGitHub").onclick = () => openGitHub("current");
+  document.getElementById("btnPersonalDot").onclick = () => openPersonalDot();
+  document.getElementById("chatSearch").oninput = renderSidebar;
+
+  toggle.onclick = () => {
+    const opening = drawer.classList.contains("collapsed");
+    collapseDrawer(!opening);
+    if (opening && S.detailView === "preview") refreshPreview();
+    if (opening && compact.matches) document.getElementById("btnHideDrawer").focus();
+  };
+  document.getElementById("btnHideDrawer").onclick = () => { collapseDrawer(true); toggle.focus(); };
+  document.getElementById("showTeam").onclick = () => setDetailView("team");
+  document.getElementById("showActivity").onclick = () => setDetailView("activity");
+  document.getElementById("showPreview").onclick = () => setDetailView("preview");
+  document.getElementById("btnRefreshPreview").onclick = () => refreshPreview({force:true});
+  document.getElementById("previewSearch").oninput = renderPreviewFiles;
+  document.getElementById("previewFiles").onclick = event => {
+    const file = event.target.closest("[data-preview-path]");
+    if (file) refreshPreview({path:file.dataset.previewPath});
+  };
+  const expand = document.getElementById("btnExpandPreview");
+  expand.onclick = () => {
+    const wide = drawer.classList.toggle("preview-wide");
+    expand.ariaPressed = String(wide);
+    expand.textContent = wide ? "Reducir" : "Ampliar";
+  };
+  setInterval(() => refreshPreview(), 2500);
+  document.getElementById("btnToggleLogs").onclick = () => {
+    S.showTechLogs = !S.showTechLogs;
+    document.getElementById("btnToggleLogs").ariaPressed = String(S.showTechLogs);
+    renderRoom(false);
+    toast(S.showTechLogs ? "Mostrando eventos técnicos del Kit" : "Vista limpia de conversación");
+  };
+
+  document.getElementById("btnTeamDebate").onclick = () => doConsult("team");
+  document.getElementById("btnConsultCode").onclick = () => doConsult("search");
+  document.getElementById("btnStopResume").onclick = () => runWorkButton((S.room?.blocked || S.room?.paperclip?.auto_chain?.paused) ? "resume" : "stop");
+  document.getElementById("btnFinishRelease").onclick = async () => {
+    if (!S.room || S.workBusy) return;
+    const btn = document.getElementById("btnFinishRelease");
+    btn.disabled = true;
+    try {
+      const data = await api("/api/paperclip/finish-release", { room_id: S.room.id });
+      if (data.room) S.room = data.room;
+      renderRoom(false);
+      toast("Cerrando versión utilizable…");
+    } catch (e) {
+      btn.disabled = false;
+      toast(e.message, true);
+    }
+  };
+  document.getElementById("decisionConfirm").onclick = confirmDecision;
+  document.getElementById("btnTeamAnalysis").onclick = () => runWorkButton("team");
+  document.getElementById("teamTabs").onchange = e => {
+    if (!S.room) return;
+    S.teamView = e.target.value;
+    drawTeam(S.room);
+  };
+  for (const id of ["feedInner", "drawerWorkBox"]) {
+    document.getElementById(id).addEventListener("click", e => {
+      const btn = e.target.closest("button[data-work]");
+      if (btn && !btn.disabled) runWorkButton(btn.dataset.work);
+    });
+  }
+
+  document.getElementById("btnAddAgent").onclick = openNewAgent;
+  document.getElementById("agProfile").onchange = showAgentAssignment;
+  document.getElementById("agProvider").onchange = onAgentProviderChange;
+  document.getElementById("agModel").oninput = e => { e.target.dataset.autoSet = "0"; showAgentAssignment(); };
+
+  document.getElementById("btnApplyOpenAIAll").onclick = async () => {
+    try {
+      const data = await api("/api/agents/apply-all", { provider: "openai", model: "auto" });
+      S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
+      if (data.budget) S.budget = data.budget;
+      renderSidebar(); renderRoom(false);
+      toast(`✅ ${data.updated_agents} agentes configurados en OpenAI Smart Auto`);
+    } catch (e) { toast(e.message, true); }
+  };
+
+  document.getElementById("btnSavePrefs").onclick = async () => {
+    try {
+      const default_provider = document.getElementById("prefDefaultProvider").value;
+      const free_primary = document.getElementById("prefFreePrimary").value;
+      const max_hops = parseInt(document.getElementById("prefMaxHops").value, 10);
+      const autonomous_cycles = parseInt(document.getElementById("prefAutonomousCycles").value, 10);
+      const auto_work = document.getElementById("prefAutoWork").checked;
+      const delegated = document.getElementById("prefDelegated").checked;
+      const data = await api("/api/prefs", { default_provider, free_primary, max_hops, autonomous_cycles, auto_handoff: max_hops > 0,
+        auto_work, delegated, room_id:S.room?.id });
+      S.prefs = data.prefs;
+      S.preferred_provider = data.preferred_provider;
+      if (data.budget) S.budget = data.budget;
+      closeModal("modalConnections");
+      await loadBootstrap(S.room?.id, false);
+      toast("Preferencias guardadas");
+    } catch (e) { toast(e.message, true); }
+  };
+
+  document.getElementById("btnAttachExisting").onclick = async () => {
+    if (!S.room) return;
+    const mid = document.getElementById("existingAgentSelect").value;
+    try {
+      const data = await api("/api/agents/save", { room_id: S.room.id, attach_existing: mid });
+      S.rooms = data.rooms; S.room = data.active_room;
+      closeModal("modalAgent"); renderSidebar(); renderRoom(true);
+    } catch (e) { toast(e.message, true); }
+  };
+
+  document.getElementById("btnTestAgentApi").onclick = async () => {
+    const out = document.getElementById("agPingResult");
+    out.textContent = "⏳ Verificando API del agente...";
+    out.style.color = "var(--muted)";
+    try {
+      const res = await api("/api/connections/test", {
+        provider: document.getElementById("agProvider").value,
+        alias: document.getElementById("agAlias").value.trim() || "DEFAULT",
+        model: document.getElementById("agModel").value.trim(),
+        custom_url: document.getElementById("agCustomUrl").value.trim(),
+      });
+      out.textContent = (res.ok ? "✅ " : "❌ ") + res.detail;
+      out.style.color = res.ok ? "#16a34a" : "#e11d48";
+    } catch (e) {
+      out.textContent = "❌ " + e.message;
+      out.style.color = "#e11d48";
+    }
+  };
+
+  document.getElementById("btnSaveAgent").onclick = async () => {
+    try {
+      const payload = {
+        room_id: S.room ? S.room.id : null,
+        mid: document.getElementById("agMid").value || null,
+        name: document.getElementById("agName").value.trim(),
+        avatar: document.getElementById("agAvatar").value.trim() || "✨",
+        color: document.getElementById("agColor").value,
+        profile: document.getElementById("agProfile").value,
+        provider: document.getElementById("agProvider").value,
+        alias: document.getElementById("agAlias").value.trim() || "DEFAULT",
+        model: document.getElementById("agModel").value.trim() || "auto",
+        custom_url: document.getElementById("agCustomUrl").value.trim(),
+        instructions: document.getElementById("agInstructions").value.trim(),
+      };
+      const data = await api("/api/agents/save", payload);
+      S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
+      closeModal("modalAgent");
+      renderSidebar(); renderRoom(false);
+      toast("Agente guardado");
+    } catch (e) { toast(e.message, true); }
+  };
+
+  document.getElementById("btnDetachAgent").onclick = async () => {
+    const mid = document.getElementById("agMid").value;
+    if (!S.room || !mid) return;
+    try {
+      const data = await api("/api/agents/detach", { room_id: S.room.id, mid });
+      S.rooms = data.rooms; S.room = data.active_room;
+      closeModal("modalAgent"); renderSidebar(); renderRoom(false);
+    } catch (e) { toast(e.message, true); }
+  };
+
+  document.getElementById("btnBrowseFolder").onclick = async () => {
+    try {
+      const res = await api("/api/pick-folder", {});
+      if (res.path) document.getElementById("projPath").value = res.path;
+    } catch (e) { toast(e.message, true); }
+  };
+
+  document.getElementById("btnConfirmProject").onclick = async e => {
+    const path = document.getElementById("projPath").value.trim();
+    if (!path) { toast("Selecciona la carpeta del proyecto", true); return; }
+    const btn = e.currentTarget;
+    if (btn.disabled) return;
+    btn.disabled = true; btn.textContent = "Inspeccionando el proyecto…";
+    try {
+      const data = await api("/api/projects/link", {
+        path,
+        project_name: document.getElementById("projName").value.trim(),
+        objective: document.getElementById("projObjective").value.trim(),
+        starter_team: document.getElementById("projStarterTeam").checked,
+      });
+      S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
+      S.teamView = "project";
+      S.detailView = "team";
+      document.getElementById("projectSidebar").classList.remove("show-list");
+      if (!compact.matches) collapseDrawer(false);
+      closeModal("modalProject");
+      renderSidebar(); renderRoom(true);
+      toast("Proyecto vinculado correctamente");
+    } catch (e) { toast(e.message, true); }
+    finally { btn.disabled = false; btn.textContent = "Vincular y abrir chat"; }
+  };
+
+  document.getElementById("btnStartWork").onclick = async () => {
+    if (!S.room) return;
+    const needs = Array.from(document.querySelectorAll(".wk-need-cb:checked")).map(cb => cb.value);
+    const bindings = {};
+    document.querySelectorAll(".wk-bind-sel").forEach(sel => { bindings[sel.dataset.role] = sel.value; });
+    const criteria = document.getElementById("wkCriteria").value.split("\n").map(x => x.trim()).filter(Boolean);
+    try {
+      const res = await api("/api/work/start", {
+        room_id: S.room.id,
+        title: document.getElementById("wkTitle").value.trim(),
+        path: document.getElementById("wkPath").value.trim(),
+        criteria,
+        needs,
+        bindings,
+        use_draft: S.useDraftInModal,
+      });
+      S.room = res.room; S.rooms = res.rooms;
+      closeModal("modalWork");
+      renderSidebar(); renderRoom(true);
+      toast("Mejora iniciada · confirma criterios en el panel derecho");
+    } catch (e) { toast(e.message, true); }
+  };
+
+  document.getElementById("btnNewDebateDrawer").onclick = resetDebateNow;
+  document.getElementById("btnOpenLimits").onclick = openLimitsModal;
+  document.getElementById("btnSaveLimits").onclick = saveRoundLimits;
+
+  // Composer interactions
+  const inp = document.getElementById("msgInput");
+  inp.oninput = () => { autoGrow(inp); updateAutocomplete(); };
+  inp.onkeydown = e => {
+    if (S.suggestItems.length) {
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        applySuggest(S.suggestIdx);
+        return;
+      }
+      if (e.key === "Escape") {
+        closeMenus();
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  };
+
+  document.getElementById("btnSend").onclick = sendMessage;
+  document.getElementById("btnCancelReply").onclick = () => { S.replyTo = null; updateReplyBanner(); };
+
+  document.getElementById("btnPlus").onclick = e => {
+    e.stopPropagation();
+    document.getElementById("emojiMenu").classList.remove("visible");
+    document.getElementById("plusMenu").classList.toggle("visible");
+  };
+  document.getElementById("btnEmoji").onclick = e => {
+    e.stopPropagation();
+    document.getElementById("plusMenu").classList.remove("visible");
+    document.getElementById("emojiMenu").classList.toggle("visible");
+  };
+  document.getElementById("btnAtHint").onclick = () => {
+    inp.value += (inp.value && !inp.value.endsWith(" ") ? " @" : "@");
+    inp.focus(); updateAutocomplete();
+  };
+  document.getElementById("btnHashHint").onclick = () => {
+    inp.value += (inp.value && !inp.value.endsWith(" ") ? " #" : "#");
+    inp.focus(); updateAutocomplete();
+  };
+
+  document.querySelectorAll("#plusMenu .quick-menu-item").forEach(item => {
+    item.onclick = async () => {
+      closeMenus();
+      const act = item.dataset.act;
+      if (act === "attach-file") {
+        inp.value += (inp.value && !inp.value.endsWith(" ") ? " #" : "#");
+        inp.focus(); updateAutocomplete();
+      } else if (act === "team-round") {
+        doConsult("team");
+        } else if (act === "search-code") {
+          doConsult("search");
+        } else if (act === "inspect-code") {
+        doConsult("inspect");
+      } else if (act === "new-work") {
+        openWorkModal(false);
+      } else if (act === "new-debate" && S.room) {
+        try {
+          const res = await api("/api/new-discussion", { room_id: S.room.id });
+          S.room = res.room; renderRoom(true);
+        } catch (err) { toast(err.message, true); }
+      }
+    };
+  });
+
+  document.addEventListener("click", e => {
+    if (!e.target.closest(".composer-inner")) closeMenus();
+  });
+
+  window.addEventListener("pagehide", notifyWindowClosing);
+  setInterval(() => {
+    if (!closingSent) fetch("/api/heartbeat", { method: "POST", headers: { "X-DotChat-Token": TOKEN } }).catch(() => {});
+  }, 3000);
+
+  let bootErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await loadBootstrap(null, true);
+      bootErr = null;
+      break;
+    } catch (err) {
+      bootErr = err;
+      await new Promise(r => setTimeout(r, 350));
+    }
+  }
+  if (bootErr) {
+    toast("No se pudo cargar la sesión: " + (bootErr.message || "error local"), true);
+  }
+  connectSSE();
+});

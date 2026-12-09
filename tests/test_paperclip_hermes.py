@@ -4,14 +4,16 @@ from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from urllib.parse import parse_qs, urlparse
 
-from dotchat import automation, backup, dot_link, hermes, paperclip, paperclip_engine, providers, webapp
+from dotchat import automation, backup, dot_link, hermes, paperclip, paperclip_engine, preview, providers, webapp
 from dotchat.gitops import git
 from dotchat.store import StoreDB
 from dotkit import cli as dotkit_cli
@@ -53,6 +55,8 @@ class MockHermesServer:
         self.seen_session_keys = []
         self.cancelled = []
         self.run_calls = 0
+        self.stream_chunks: list[str] | None = None
+        self.stream_calls = []
 
         parent = self
 
@@ -95,6 +99,20 @@ class MockHermesServer:
                     return
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if self.path == "/v1/chat/completions" and parent.stream_chunks is not None:
+                    parent.stream_calls.append(body)
+                    if not body.get("stream"):
+                        return self._send(200, {"choices": [{"message": {"content": "".join(parent.stream_chunks)}}]})
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for delta in parent.stream_chunks:
+                        pkt = {"choices": [{"delta": {"content": delta}}]}
+                        self.wfile.write(("data: " + json.dumps(pkt) + "\n\n").encode("utf-8"))
+                        self.wfile.flush()
+                        time.sleep(0.14)
+                    self.wfile.write(b'data: {"choices":[{"finish_reason":"stop"}],"usage":{"total_tokens":20}}\n\ndata: [DONE]\n\n')
+                    return
                 if self.path == "/v1/runs":
                     parent.run_calls += 1
                     skey = self.headers.get("X-Hermes-Session-Key", "")
@@ -358,6 +376,59 @@ class PaperclipHermesAcceptanceTests(unittest.TestCase):
         self.assertEqual(cfg["adapterConfig"]["sessionKeyStrategy"], "run")
         self.assertTrue(cfg["adapterConfig"]["kanbanDisabled"])
         self.assertEqual(cfg["adapterConfig"]["concurrency"], 1)
+
+    def test_streaming_fast_path_reports_deltas_and_cumulative_text(self):
+        self.hermes_srv.stream_chunks = ["Hola", " de", " nuevo."]
+        client = hermes.HermesClient(self.hermes_srv.url, self.hermes_srv.api_key)
+        deltas = []
+        result = client.chat_completion("chat-test", "gpt-6.2-sol", [{"role": "user", "content": "Saluda"}],
+                                        toolsets=[], on_delta=lambda delta, text: deltas.append((delta, text)))
+        self.assertEqual(deltas, [("Hola", "Hola"), (" de", "Hola de"), (" nuevo.", "Hola de nuevo.")])
+        self.assertEqual(result["text"], "Hola de nuevo.")
+        self.assertEqual(result["usage"]["total_tokens"], 20)
+        self.assertEqual(self.hermes_srv.stream_calls[0]["toolsets"], [])
+        self.assertEqual(self.hermes_srv.run_calls, 0)
+
+    def test_multifile_smoke_gates_review_and_preview_shows_only_the_validated_bundle(self):
+        self._enable_paperclip()
+        paths = ["prototype.html", "screen.css", "main.js"]
+        task = paperclip_engine.submit_request(self.room, title="Prototipo", criteria=["Mostrar el saludo"],
+                                               path=paths[0], extra_paths=paths[1:], prototype=True,
+                                               request_id="preview-bundle")["task"]
+        changes = [{"path": "prototype.html", "content": '<link rel="stylesheet" href="screen.css"><h1>Vista de entrega</h1>'
+                    '<script defer src="main.js"></script><a href="https://example.invalid">Enlace</a>'
+                    '<meta http-equiv="refresh" content="0; url=https://example.invalid/">'},
+                   {"path": "screen.css", "content": "h1 {color: green}"},
+                   {"path": "main.js", "content": "const = broken;"}]
+        before = preview.preview_data(self.room, "main")
+        self.assertEqual(before["origin"], "target")
+        self.assertNotIn(paths[0], {f["path"] for f in before["files"]})
+        self.hermes_srv.next_response = {"state": "completed", "finish_reason": "stop",
+                                         "text": json.dumps({"text": "Vista lista", "base_sha": self.base_sha, "changes": changes})}
+        if shutil.which("node"):
+            rejected = paperclip_engine.run_next_turn(self.room)
+            self.assertFalse(rejected["accepted"])
+            self.assertEqual(task["phase"], "execute")
+            self.assertEqual(task["head_sha"], self.base_sha)
+            self.assertFalse(git(self.repo, "for-each-ref", "--format=%(objectname)", task["branch_ref"]))
+
+        changes[2]["content"] = "document.querySelector('h1').dataset.ready = 'true';"
+        self.hermes_srv.next_response["text"] = json.dumps({"text": "Vista lista", "base_sha": self.base_sha, "changes": changes})
+        accepted = paperclip_engine.run_next_turn(self.room)
+        self.assertTrue(accepted["accepted"])
+        self.assertEqual(accepted["task"]["phase"], "verify")
+        self.assertEqual(set(accepted["delivery"]["paths"]), set(paths))
+        self.assertTrue(accepted["delivery"]["tests"]["ok"])
+        self.assertFalse((self.repo / paths[0]).exists())
+        catalog = preview.preview_data(self.room, "main")
+        self.assertEqual((catalog["origin"], catalog["entry"]), ("delivery", paths[0]))
+        self.assertEqual(catalog["sha"], accepted["delivery"]["sha"])
+        self.assertTrue(preview.preview_data(self.room, "main", revision=before["sha"], origin="target", path=paths[0])["refresh"])
+        rendered = preview.preview_data(self.room, "main", revision=catalog["sha"], origin=catalog["origin"], path=paths[0])["html"]
+        self.assertIn("Content-Security-Policy", rendered)
+        self.assertIn("h1 {color: green}", rendered)
+        self.assertIn("dataset.ready", rendered)
+        self.assertNotIn("https://example.invalid", rendered)
 
     # --- Acceptance Criterion 1: Chat + MiDot.py Bridge Same Request ID -> 1 Task, 1 Turn, 1 Delivery ---
 
@@ -644,6 +715,7 @@ class PaperclipHermesAcceptanceTests(unittest.TestCase):
         self.room.set_engine("paperclip", {"base_url": self.pc_srv.url, "hermes_url": self.hermes_srv.url})
         synced = paperclip_engine.sync_team(self.room)
         self.assertTrue(len(synced["pending_approvals"]) > 0)
+        self.assertFalse(any((e.get("evidence") or {}).get("kind") == "team_join" for e in self.room.events()))
 
         # Submitting before onboarding approval is blocked clearly
         with self.assertRaises(ValueError):
@@ -651,6 +723,8 @@ class PaperclipHermesAcceptanceTests(unittest.TestCase):
 
         # Single-step onboarding approval unlocks team
         paperclip_engine.approve_pending_onboarding(self.room)
+        welcomed = {e["author"] for e in self.room.events() if (e.get("evidence") or {}).get("kind") == "team_join"}
+        self.assertEqual(welcomed, {p["name"] for p in synced["profiles"]})
         paperclip_engine.submit_request(self.room, title="Persistencia", criteria=["Revisar"], path="app.py", request_id="onb-1")
 
         # On-demand read-only specialist runs once, answers, terminates, defers permanent admission

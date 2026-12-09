@@ -9,7 +9,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -106,8 +108,11 @@ def static_check(path, code):
     check(isinstance(code, str) and 0 < len(code.encode("utf-8")) <= MAX_SOURCE_BYTES and "\0" not in code,
           "Contenido vacío, binario o demasiado largo")
     if path.endswith((".py", ".pyw")):
-        tree = ast.parse(code, filename=path)
-        compile(tree, path, "exec")
+        try:
+            tree = ast.parse(code, filename=path)
+            compile(tree, path, "exec")
+        except SyntaxError as exc:
+            raise ValueError(f"Sintaxis inválida en {path}:{exc.lineno}: {exc.msg}") from None
         return "Compilación Python sin ejecución · salida 0"
     if path.endswith(".json"):
         json.loads(code)
@@ -129,6 +134,32 @@ def validate_scope(repo, base_sha, candidate_sha, allowed_paths):
     return changed
 
 
+def _normalize_change(repo, parent_sha, base_sha, item, scope, *, default_path=None):
+    check(isinstance(item, dict), "Cada cambio debe ser un objeto JSON.")
+    path = str(item.get("path") or default_path or "").strip().replace("\\", "/")
+    check(path in scope, "El parche apunta a un archivo fuera del alcance autorizado: " + str(path))
+    edits = item.get("edits")
+    content = item.get("content")
+    exists = bool(run_git(repo, "ls-tree", parent_sha, "--", path))
+    create = bool(item.get("create")) or (not exists and content is not None and edits is None)
+    if create:
+        check(parent_sha == base_sha, "La creación solo se permite sobre la base inicial del encargo.")
+        check(not exists, "El archivo autorizado para crear ya existe: " + path)
+        check(isinstance(content, str) and edits is None, "Para crear un archivo se necesita content completo, sin edits.")
+        base_code = ""
+    else:
+        base_code = read_blob(repo, parent_sha, path)
+    if edits is not None and content is None:
+        new_code = apply_structured_edits(base_code, edits)
+    elif isinstance(content, str):
+        new_code = content
+    else:
+        raise ValueError("Cada cambio debe incluir content o edits válidos: " + path)
+    check(new_code != base_code, "El parche no introduce cambios respecto a la versión actual: " + path)
+    summary = static_check(path, new_code)
+    return {"path": path, "new_code": new_code, "create": create, "summary": summary}
+
+
 def apply_isolated_patch(
     repo,
     base_sha,
@@ -142,44 +173,105 @@ def apply_isolated_patch(
     commit_message="dotkit isolated delivery",
     rejected_trees=(),
     create=False,
+    changes=None,
+    before_publish=None,
 ):
-    """Apply a structured patch in an isolated Git index without modifying the user's checkout."""
+    """Apply one or more structured file changes in an isolated Git index without modifying the user's checkout."""
     scope = list(allowed_paths) if allowed_paths is not None else [path]
-    check(path in scope, "El parche apunta a un archivo fuera del alcance autorizado: " + str(path))
+    check(scope and all(valid_scope_path(p) for p in scope), "Alcance de archivos inválido")
+    check(len(scope) <= 5, "La entrega incluye demasiados archivos; máximo 5 por turno.")
     parent_sha = expected_head or base_sha
-    if create:
-        check(valid_scope_path(path) and scope == [path] and parent_sha == base_sha and SHA.fullmatch(base_sha),
-              "La creación solo se permite para el archivo autorizado sobre su base inicial.")
-        check(not run_git(repo, "ls-tree", parent_sha, "--", path), "El archivo autorizado para crear ya existe.")
-        check(isinstance(content, str) and edits is None, "Para crear el archivo se necesita content completo, sin edits.")
-        base_code = ""
-    else:
-        base_code = read_blob(repo, parent_sha, path)
-    if edits is not None and content is None:
-        new_code = apply_structured_edits(base_code, edits)
-    elif isinstance(content, str):
-        new_code = content
-    else:
-        raise ValueError("El parche debe incluir content o edits válidos")
-    check(new_code != base_code, "El parche no introduce cambios respecto a la versión actual")
-    summary = static_check(path, new_code)
+    items = changes if isinstance(changes, list) and changes else [{"path": path, "content": content, "edits": edits, "create": create}]
+    normalized = []
+    seen = set()
+    for item in items:
+        change = _normalize_change(repo, parent_sha, base_sha, item, scope, default_path=path)
+        check(change["path"] not in seen, "El parche repite el mismo archivo: " + change["path"])
+        seen.add(change["path"])
+        normalized.append(change)
+    check(normalized, "El parche no incluye cambios válidos.")
 
     with tempfile.TemporaryDirectory(prefix="dotkit-idx-") as tmp:
         index = Path(tmp) / "index"
         run_git(repo, "read-tree", parent_sha, index=index)
-        oid = run_git(repo, "hash-object", "-w", "--stdin", data=new_code.encode("utf-8"))
-        run_git(repo, "update-index", *(["--add"] if create else []), "--cacheinfo", "100644", oid, path, index=index)
+        summaries = []
+        for change in normalized:
+            oid = run_git(repo, "hash-object", "-w", "--stdin", data=change["new_code"].encode("utf-8"))
+            run_git(repo, "update-index", *(["--add"] if change["create"] else []), "--cacheinfo", "100644", oid, change["path"], index=index)
+            summaries.append(f"{change['path']}: {change['summary']}")
         tree = run_git(repo, "write-tree", index=index)
         check(tree not in set(rejected_trees), "El contenido coincide con una entrega ya rechazada")
         sha = run_git(repo, "commit-tree", tree, "-p", parent_sha, "-m", commit_message)
-        validate_scope(repo, base_sha, sha, scope)
-        diff = run_git(repo, "diff", "--no-ext-diff", "--no-textconv", base_sha, sha, "--", path)
+        changed = validate_scope(repo, base_sha, sha, scope)
+        diff = run_git(repo, "diff", "--no-ext-diff", "--no-textconv", base_sha, sha, "--", *changed)
+        result = dict(sha=sha, tree=tree, path=normalized[0]["path"], paths=changed, diff=diff, summary=" | ".join(summaries))
+        if before_publish:
+            before_publish(result)
         if branch_ref:
             current_ref = run_git(repo, "for-each-ref", "--format=%(objectname)", branch_ref)
             if current_ref != sha:
+                check(not current_ref or current_ref == parent_sha, "La rama de trabajo cambió durante la entrega.")
                 expected = "0" * len(parent_sha) if not current_ref else current_ref
                 run_git(repo, "update-ref", branch_ref, sha, expected)
-    return dict(sha=sha, tree=tree, path=path, diff=diff, summary=summary)
+    return result
+
+
+def run_smoke_checks(repo, sha, paths, *, timeout=20):
+    check(isinstance(sha, str) and bool(SHA.fullmatch(sha)), "SHA invalido para smoke checks")
+    paths = [str(p).strip().replace("\\", "/") for p in (paths or []) if str(p).strip()]
+    if not paths:
+        return dict(ok=True, tested=False, summary="Sin archivos para smoke check.")
+    results = []
+    node = shutil.which("node")
+    with tempfile.TemporaryDirectory(prefix="dotkit-smoke-") as tmp:
+        wt = Path(tmp) / "worktree"
+        try:
+            run_git(repo, "worktree", "add", "--detach", str(wt), sha)
+            for path in paths[:5]:
+                full = wt / path
+                if not full.exists() or not full.is_file():
+                    return dict(ok=False, tested=True, summary=f"Smoke check fallo: falta {path} en el worktree.")
+                suffix = Path(path).suffix.lower()
+                if suffix in (".py", ".pyw"):
+                    proc = subprocess.run([sys.executable, "-m", "py_compile", path], cwd=str(wt), capture_output=True, timeout=timeout,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    if proc.returncode != 0:
+                        err = ((proc.stdout or b"") + b"\n" + (proc.stderr or b"")).decode("utf-8", "replace").strip()[-800:]
+                        return dict(ok=False, tested=True, summary=f"Smoke check Python fallo en {path}.", stdout=err)
+                    results.append(f"py_compile:{path}")
+                elif suffix == ".json":
+                    try:
+                        json.loads(full.read_text(encoding="utf-8"))
+                    except Exception as exc:
+                        return dict(ok=False, tested=True, summary=f"Smoke check JSON fallo en {path}: {exc}")
+                    results.append(f"json:{path}")
+                elif suffix in (".js", ".mjs", ".cjs"):
+                    if not node:
+                        results.append(f"node-skip:{path}")
+                        continue
+                    proc = subprocess.run([node, "--check", path], cwd=str(wt), capture_output=True, timeout=timeout,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    if proc.returncode != 0:
+                        out = ((proc.stdout or b"") + b"\n" + (proc.stderr or b"")).decode("utf-8", "replace").strip()[-800:]
+                        return dict(ok=False, tested=True, summary=f"Smoke check JS falló en {path}.", stdout=out)
+                    else:
+                        results.append(f"node-check:{path}")
+                elif suffix in (".html", ".htm"):
+                    text = full.read_text(encoding="utf-8")
+                    if not re.search(r"<[a-z][\w:-]*(?:\s[^<>]*|/?)>", text, re.IGNORECASE):
+                        return dict(ok=False, tested=True, summary=f"Smoke check HTML falló en {path}: falta marcado HTML.")
+                    results.append(f"html:{path}")
+                else:
+                    full.read_text(encoding="utf-8")
+                    results.append(f"utf8:{path}")
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+            return dict(ok=False, tested=True, summary=f"No se pudo completar el smoke check: {str(exc)[:240]}")
+        finally:
+            try:
+                run_git(repo, "worktree", "remove", "--force", str(wt))
+            except ValueError:
+                pass
+    return dict(ok=True, tested=True, summary="Smoke checks OK" + (": " + ", ".join(results) if results else "."), checks=results)
 
 
 def run_isolated_tests(repo, sha, command=None, *, timeout=60):
