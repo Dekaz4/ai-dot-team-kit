@@ -292,8 +292,15 @@ def _roster_versions(room):
 
 def team_sync_needed(room):
     pc = _pc(room)
+    stale_auto_model = any(
+        isinstance(p, dict)
+        and (p.get("requested_model") or "auto").strip().lower() in ("auto", "smart")
+        and p.get("model") in ("gpt-6.2-sol", "gpt-5-mini")
+        for p in (pc.get("agent_map") or {}).values()
+    )
     return (not pc.get("team_synced") or pc.get("roster_versions") != _roster_versions(room)
             or bool(pc.get("project_id") and not pc.get("named_roster"))
+            or stale_auto_model
             or bool(pc.get("pending_permanent_specialists") or pc.get("pending_team_changes")))
 
 
@@ -897,9 +904,9 @@ def _prototype_author(room, pc, pclient, hclient):
     policy = profile_policy(profile, "execute", ["prototype.html"])
     instructions = "Implementa un prototipo interactivo y usable en un HTML autónomo. Representa las hipótesis con datos de ejemplo; no añadas dependencias."
     spec = dict(profile_id=profile, role_profile_id="frontend", name="Vega Web", role="Prototipado web", role_kind="execute",
-                room_id=room.id, project_id=pc["project_id"], provider="openai", model="gpt-5-mini", requested_model="auto",
+                room_id=room.id, project_id=pc["project_id"], provider="openai", model="gpt-6-luna", requested_model="auto",
                 responsibility=instructions, skills=["frontend"],
-                **hermes_gateway_adapter_config(hclient.base_url, "gpt-5-mini", policy,
+                **hermes_gateway_adapter_config(hclient.base_url, "gpt-6-luna", policy,
                                                 api_key=hclient.api_key, paperclip_url=pclient.base_url, instructions=instructions))
     synced = pclient.sync_agent(pc.get("company_id", ""), spec)
     entry = {**{k: spec[k] for k in ("profile_id", "role_profile_id", "role_kind", "name", "role", "provider", "model", "requested_model", "responsibility", "skills")},
@@ -1648,7 +1655,9 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             user_text=task["title"], source_len=total_raw_len,
             diff_len=len(prompt_payload.get("diff") or ""),
             rejections=len(task.get("rejections") or []) + (1 if task.get("compact_retry") else 0),
-            limit_output=4000, has_work_spec=bool(wspec), paperclip_worker=True, **_project_routing_context(room),
+            limit_output=4000, has_work_spec=bool(wspec), paperclip_worker=True,
+            work_spec_risk=(wspec or {}).get("risk", "normal"),
+            **_project_routing_context(room),
         )
         actor["model"] = route["primary_model"]
         task["active_run"]["route_model"] = route["primary_model"]
@@ -2608,6 +2617,7 @@ def status_view(room, *, config=None, files=None):
             "can_integrate": bool(task.get("approved_sha") and task["approved_sha"] == task["head_sha"] and task["state"] in ("approved", "awaiting_master_approval")),
             "work_spec": {
                 "mode": (task.get("work_spec") or {}).get("mode", "local_ast"),
+                "risk": (task.get("work_spec") or {}).get("risk", "normal"),
                 "files_scope": list((task.get("work_spec") or {}).get("files_scope") or task.get("allowed_paths") or [task["path"]]),
                 "exact_changes": list((task.get("work_spec") or {}).get("exact_changes") or [])[:4],
                 "director_summary": (task.get("work_spec") or {}).get("director_summary", ""),

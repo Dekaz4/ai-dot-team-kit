@@ -1,2 +1,2 @@
 """AI Dot Team Kit. Orquestación de equipos por proyecto."""
-__version__ = "1.3.1"
+__version__ = "1.4.0"

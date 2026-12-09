@@ -15,6 +15,22 @@ _STOP_WORDS = {
     "aplicar", "mejora", "mejorar", "acordada", "prioritaria", "archivo", "archivos",
     "cambio", "cambios", "codigo", "proyecto", "equipo", "master", "version", "actual",
 }
+_HIGH_RISK_RE = re.compile(
+    r"(?i)\b(?:auth|autenticaci[oó]n|permiso|permission|acl|rbac|secret|token|password|credential|"
+    r"oauth|pago|payment|stripe|sqlite|migraci[oó]n|migration|drop\s+table|delete\s+from|"
+    r"rmtree|unlink|concurrencia|concurrency|deadlock|seguridad|vulnerabilidad|cripto)\b"
+)
+
+
+def infer_work_spec_risk(paths, query_text="", focal_tests=None):
+    """Deterministic risk semaphore ('normal' | 'high') for QA escalation."""
+    combined = " ".join([*(paths or []), query_text or ""])
+    if _HIGH_RISK_RE.search(combined):
+        return "high"
+    py_code_touched = any(str(p).lower().endswith((".py", ".pyw")) and "test" not in str(p).lower() for p in (paths or []))
+    if len(paths or []) >= 4 and py_code_touched and not focal_tests:
+        return "high"
+    return "normal"
 
 
 def _keywords(text):
@@ -300,6 +316,7 @@ def build_local_work_spec(repo_root, base_sha, paths, title, criteria, *, replie
             exact_changes.append(c)
 
     focal_tests = discover_focal_tests(repo_root, base_sha, repo_files or [], norm_paths)
+    risk = infer_work_spec_risk(norm_paths, query, focal_tests=focal_tests)
     checks = list(clean_criteria) if clean_criteria else [f"Aplicar cambio verificable en {', '.join(norm_paths)}"]
     checks.append("Superar smoke checks estáticos sin regresiones colaterales.")
 
@@ -307,6 +324,7 @@ def build_local_work_spec(repo_root, base_sha, paths, title, criteria, *, replie
         "version": "1.0",
         "compiled_by": "MASTER IA",
         "mode": "local_ast",
+        "risk": risk,
         "files_scope": norm_paths,
         "target_anchors": target_anchors,
         "exact_changes": exact_changes[:6],
@@ -343,10 +361,12 @@ def compile_work_spec_with_master(room, *, paths, title, criteria, user_text="",
 
     run_id = f"wspec-{room.id[:8]}-{uid()[:8]}"
     sys_prompt = (
-        "Eres MASTER IA, arquitecto principal del estudio. Tu misión es masticar el encargo al 100% "
-        "para que un desarrollador rápido (modelo mini) solo tenga que tirar código hacia delante sin explorar ni dudar. "
+        "Eres MASTER IA (Astra), arquitecto principal del estudio. Tu misión NO es pedir un modelo caro para quien pica código, "
+        "sino masticar y trocear el encargo al 100% para que un ejecutor rápido (gpt-6-luna) lo clave a la primera sin explorar ni dudar. "
+        "Marca además el semáforo 'risk' ('normal' o 'high') para decidir si QA revisa en Luna ('normal') o sube a Sol/Astra ('high': permisos, seguridad, pagos, borrados, SQLite/concurrencia crítica o cambio delicado sin tests). "
         "Devuelve SOLO un objeto JSON con: "
         '{"director_summary":"cierre humano natural de 1-2 frases para el chat",'
+        '"risk":"normal|high",'
         '"files_scope":["ruta"],'
         '"target_anchors":[{"path":"ruta","symbols":["fn"],"ranges":[[inicio,fin]]}],'
         '"exact_changes":["instrucción imperativa exacta por archivo, entradas/salidas y casos borde"],'
@@ -391,6 +411,8 @@ def compile_work_spec_with_master(room, *, paths, title, criteria, user_text="",
         spec = dict(base_spec)
         spec["mode"] = "master_architect"
         spec["model"] = engine._hermes_model(resp, MASTER_MODEL)
+        raw_risk = str(parsed.get("risk") or "").strip().lower()
+        spec["risk"] = "high" if (raw_risk == "high" or base_spec.get("risk") == "high") else "normal"
         spec["files_scope"] = merged_paths[:5]
         spec["exact_changes"] = [safe(str(x).strip(), max_len=360) for x in parsed["exact_changes"] if str(x).strip()][:6] or base_spec["exact_changes"]
         if isinstance(parsed.get("do_not_touch"), list) and parsed["do_not_touch"]:

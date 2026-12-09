@@ -531,7 +531,9 @@ function showActiveWorkSpec() {
   const mq = pc.milestone_queue || [];
   const lines = [];
   if (ws) {
+    const riskTxt = ws.risk === "high" ? "ALTO (QA sube a Sol / Astra)" : "NORMAL (Cascada rápida en gpt-6-luna)";
     lines.push(`Compilador: MASTER IA (${ws.mode === "master_architect" ? "Arquitecto Astra" : "AST + anclas locales"})`);
+    lines.push(`Semáforo de riesgo QA: ${riskTxt}`);
     if (ws.director_summary) lines.push(`Resumen: ${ws.director_summary}`);
     if (ws.files_scope?.length) lines.push(`Alcance (${ws.files_scope.length}): ${ws.files_scope.join(", ")}`);
     if (ws.exact_changes?.length) lines.push("\nInstrucciones masticadas:\n- " + ws.exact_changes.join("\n- "));

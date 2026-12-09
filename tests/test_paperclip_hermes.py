@@ -86,7 +86,7 @@ class MockHermesServer:
                 if self.path == "/v1/capabilities":
                     return self._send(200, {"tools": ["read_only", "propose_patch"], "session_key_strategy": "run"})
                 if self.path == "/v1/models":
-                    return self._send(200, {"data": [{"id": "gpt-6.2-sol"}, {"id": "gpt-6.2-astra"}, {"id": "gpt-5-mini"}]})
+                    return self._send(200, {"data": [{"id": "gpt-6-luna"}, {"id": "gpt-6.2-sol"}, {"id": "gpt-6.2-astra"}, {"id": "gpt-5-mini"}]})
                 if self.path.startswith("/v1/runs/"):
                     rid = self.path.split("/v1/runs/", 1)[1]
                     if rid not in parent.runs:

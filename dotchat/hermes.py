@@ -257,18 +257,25 @@ class HermesClient:
             data["model"] = fallback_model
         return data
 
+    def _resolve_available_model(self, model):
+        effective = model
+        try:
+            avail = self.models()
+            if avail and effective not in avail:
+                for cand in ("gpt-6-luna", "gpt-5-mini", "gpt-6.2-sol", "gpt-6.2-astra"):
+                    if cand in avail:
+                        return cand
+                return avail[0]
+        except HermesError:
+            pass
+        return effective
+
     def start_run(self, run_id, model, messages, policy, *, max_tokens=1500, idempotency_key=None, reasoning_effort=None, metadata=None):
         """Launch an isolated per-run execution on Hermes Gateway (native /v1/runs + chat/completions fallback)."""
         if not isinstance(policy, dict) or policy.get("session_key_strategy") != "run":
             raise HermesError("permission", "La ejecución en Hermes exige aislamiento por turno (sessionKeyStrategy=run).", run_id=run_id)
         idem = str(idempotency_key or run_id)
-        effective_model = model
-        try:
-            avail = self.models()
-            if avail and effective_model not in avail:
-                effective_model = avail[0]
-        except HermesError:
-            pass
+        effective_model = self._resolve_available_model(model)
 
         # Build plain text input for native Hermes 0.23.x POST /v1/runs while preserving messages for compat servers
         parts = []
@@ -311,6 +318,7 @@ class HermesClient:
                         toolsets=None, on_delta=None, fallback_runs=True):
         """Direct OpenAI-compatible completion (fast path, no tool loop/session run)."""
         idem = str(idempotency_key or run_id)
+        model = self._resolve_available_model(model)
         payload = {
             "model": model,
             "messages": messages,

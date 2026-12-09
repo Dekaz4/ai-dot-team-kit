@@ -189,7 +189,7 @@ PROVIDER_CATALOG = {
         "needs_key": True,
         "custom_url": True,
         "default_model": "auto",
-        "models": ["auto", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-5-mini", "gpt-5"],
+        "models": ["auto", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-5-mini", "gpt-5"],
         "note": "Servidor HTTP privado de Hermes Agent (por defecto http://127.0.0.1:8642) conectado con sesión por turno.",
     },
 }

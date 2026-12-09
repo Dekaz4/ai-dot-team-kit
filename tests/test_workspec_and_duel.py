@@ -68,15 +68,23 @@ class FuzzyPatcherAndWorkSpecTests(unittest.TestCase):
         self.assertIn("def calculate_invoice_tax(amount, rate=0.21):", joined_windows)
         self.assertLess(len(joined_windows), len(big_file) // 3)
 
-        # Without WorkSpec, >16KB escalates OpenAI execute to flagship (Astra); WITH WorkSpec it stays on lightweight worker (gpt-5-mini)!
+        # Speculative Cascade: 1st attempt ALWAYS gpt-6-luna; 1st retry -> gpt-6.2-sol; 2nd retry -> gpt-6.2-astra
         r_without = router.select_route(provider="openai", phase="execute", profile="backend", source_len=len(big_file), has_work_spec=False)
         r_with = router.select_route(provider="openai", phase="execute", profile="backend", source_len=len(big_file), has_work_spec=True)
-        r_retry = router.select_route(provider="openai", phase="execute", profile="backend", source_len=len(big_file), rejections=1, has_work_spec=True)
+        r_retry1 = router.select_route(provider="openai", phase="execute", profile="backend", source_len=len(big_file), rejections=1, has_work_spec=True)
+        r_retry2 = router.select_route(provider="openai", phase="execute", profile="backend", source_len=len(big_file), rejections=2, has_work_spec=True)
         self.assertEqual(r_without["tier"], "flagship")
-        self.assertEqual(r_with["tier"], "worker")
-        self.assertEqual(r_with["primary_model"], "gpt-5-mini")
-        self.assertEqual(r_retry["tier"], "mini")
-        self.assertEqual(r_retry["primary_model"], "gpt-6.2-sol")
+        self.assertEqual(r_with["primary_model"], "gpt-6-luna")
+        self.assertEqual(r_retry1["primary_model"], "gpt-6.2-sol")
+        self.assertEqual(r_retry2["primary_model"], "gpt-6.2-astra")
+
+        # QA Risk Semaphore: normal -> gpt-6-luna; high -> gpt-6.2-sol (and Astra on security/large high-risk)
+        qa_norm = router.select_route(provider="openai", phase="verify", profile="review", paperclip_worker=True, work_spec_risk="normal")
+        qa_high = router.select_route(provider="openai", phase="verify", profile="review", paperclip_worker=True, work_spec_risk="high")
+        qa_crit = router.select_route(provider="openai", phase="verify", profile="security", paperclip_worker=True, work_spec_risk="high")
+        self.assertEqual(qa_norm["primary_model"], "gpt-6-luna")
+        self.assertEqual(qa_high["primary_model"], "gpt-6.2-sol")
+        self.assertEqual(qa_crit["primary_model"], "gpt-6.2-astra")
 
 
 class StudioConversationAndLiveDuelTests(unittest.TestCase):
@@ -319,12 +327,12 @@ class StudioConversationAndLiveDuelTests(unittest.TestCase):
         self.assertFalse(any("La evidencia disponible no basta" in t for t in visible_texts))
         self.assertTrue(any("Feedback inmediato" in t or "Accion final" in t for t in visible_texts))
 
-    def test_paused_managed_team_never_crashes_delegation_and_workers_use_gpt5_mini(self):
-        # Verify synced teammates default to gpt-5-mini instead of expensive gpt-6.2-sol
+    def test_paused_managed_team_never_crashes_delegation_and_luna_cascade_with_qa_risk(self):
+        # 1. Synced teammates default to gpt-6-luna across the studio
         for prof in self.room.d["paperclip"]["agent_map"].values():
-            self.assertEqual(prof["model"], "gpt-5-mini")
+            self.assertEqual(prof["model"], "gpt-6-luna")
 
-        # Reproduce RTS_Oleadas_Coop scenario: managed_team=True + room paused mid-debate (blocked=True)
+        # 2. Reproduce RTS_Oleadas_Coop scenario: managed_team=True + room paused mid-debate (blocked=True)
         self.room.d["managed_team"] = True
         self.room.d["blocked"] = True
         self.room.d["paperclip"]["auto_chain"] = {"paused": True, "active": False}
@@ -348,23 +356,83 @@ class StudioConversationAndLiveDuelTests(unittest.TestCase):
 
         self.hermes_srv.next_response = debate_while_paused
         msg = self.room.human("Busca mejoras")
-        # Must NOT raise 'El equipo se configura entre tareas, con la sala en reposo.'!
         res = engine.handle_chat_message(self.room, text="Busca mejoras", author="MASTER", message_id=msg, team_discussion=True)
         self.assertEqual(len(res["replies"]), 2)
-        self.assertTrue(all(m == "gpt-5-mini" for m in seen_models), f"Expected gpt-5-mini for workers, got {seen_models}")
-        # Because room was paused, proposal is saved cleanly without crashing or auto-mutating while paused
+        self.assertTrue(all(m == "gpt-6-luna" for m in seen_models), f"Expected gpt-6-luna in debate, got {seen_models}")
         prop = self.room.d["paperclip"]["last_proposal"]
         self.assertIsNotNone(prop)
-        self.assertEqual(prop["path"], "app.py")
+        self.assertEqual(prop["work_spec"]["risk"], "normal")
         self.assertIsNone(self.room.d["paperclip"]["active_task"])
 
-        # Now unpause & start the saved proposal -> delegates and launches cleanly!
+        # 3. Unpause & launch -> Execute Attempt 1 runs on gpt-6-luna; if local patch fails, Attempt 2 escalates to gpt-6.2-sol;
+        # then normal-risk QA reviews in gpt-6-luna!
         self.room.d["blocked"] = False
         self.room.d["paperclip"]["auto_chain"]["paused"] = False
         self.room.save()
-        started = engine.start_chat_proposal(self.room, prop["revision"], prop["based_on"])
-        self.assertFalse(started["duplicate"])
-        self.assertEqual(self.room.d["paperclip"]["active_task"]["path"], "app.py")
+        engine.start_chat_proposal(self.room, prop["revision"], prop["based_on"])
+
+        turn_models = []
+        step_n = {"n": 0}
+
+        def cascade_turns(body):
+            turn_models.append(body.get("model"))
+            step_n["n"] += 1
+            if step_n["n"] == 1:
+                # Simulate Luna missing the exact patch block on 1st try -> triggers free local rejection & retry
+                return {"state": "completed", "model": body.get("model"), "text": json.dumps({
+                    "text": "Intento 1 en Luna", "path": "app.py", "base_sha": self.base_sha,
+                    "edits": [{"search": "NO_COINCIDE_BLOQUE", "replace": "x"}],
+                })}
+            if step_n["n"] == 2:
+                # Attempt 2 automatically escalated to gpt-6.2-sol!
+                return {"state": "completed", "model": body.get("model"), "text": json.dumps({
+                    "text": "Resuelto limpio en Sol", "path": "app.py", "base_sha": self.base_sha,
+                    "edits": [{"search": "return 'hola ' + name", "replace": "return 'hola ' + name + '!'"}],
+                })}
+            # Step 3 is QA verify (risk='normal') -> runs in gpt-6-luna!
+            head_sha = self.room.d["paperclip"]["active_task"]["head_sha"]
+            return {"state": "completed", "model": body.get("model"), "text": json.dumps({
+                "decision": "approve", "sha": head_sha, "criterion": "Ok", "text": "Revisado y aprobado.",
+            })}
+
+        self.hermes_srv.next_response = cascade_turns
+        r1 = engine.run_next_turn(self.room)
+        self.assertFalse(r1["accepted"])
+        self.assertEqual(r1["reason"], "patch_retry_pending")
+        r2 = engine.run_next_turn(self.room)
+        self.assertTrue(r2["accepted"])
+        r3 = engine.run_next_turn(self.room)
+        self.assertEqual(r3["decision"], "approve")
+        self.assertEqual(turn_models, ["gpt-6-luna", "gpt-6.2-sol", "gpt-6-luna"])
+        engine.orchestrator_auto_close(self.room)
+
+        # 4. High-risk task (auth/token) -> Execute STILL tries gpt-6-luna first, while QA escalates to gpt-6.2-sol!
+        cur_sha = git(self.repo, "rev-parse", "HEAD")
+        sub_hi = engine.submit_request(
+            self.room,
+            title="Validar token de autenticación y permisos en app.py",
+            criteria=["Rechazar token vacío"],
+            path="app.py",
+        )
+        self.assertEqual(sub_hi["task"]["work_spec"]["risk"], "high")
+        hi_models = []
+
+        def high_risk_turns(body):
+            hi_models.append(body.get("model"))
+            if len(hi_models) == 1:
+                return {"state": "completed", "model": body.get("model"), "text": json.dumps({
+                    "text": "Validación lista", "path": "app.py", "base_sha": cur_sha,
+                    "edits": [{"search": "return 'hola ' + name + '!'", "replace": "return 'hola ' + name.strip() + '!'"}],
+                })}
+            head_sha = self.room.d["paperclip"]["active_task"]["head_sha"]
+            return {"state": "completed", "model": body.get("model"), "text": json.dumps({
+                "decision": "approve", "sha": head_sha, "criterion": "Token", "text": "Auditoría de riesgo alto superada.",
+            })}
+
+        self.hermes_srv.next_response = high_risk_turns
+        self.assertTrue(engine.run_next_turn(self.room)["accepted"])
+        self.assertEqual(engine.run_next_turn(self.room)["decision"], "approve")
+        self.assertEqual(hi_models, ["gpt-6-luna", "gpt-6.2-sol"])
 
     @unittest.skipUnless(shutil.which("node"), "Node requerido para test UI")
     def test_ui_renders_pipeline_rail_duel_offer_and_version_capsule(self):

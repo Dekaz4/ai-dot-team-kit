@@ -125,8 +125,8 @@ MODEL_PRICING_PER_1M = {
 PROVIDER_TIER_MODELS = {
     "openai": {
         "nano": ["gpt-6-luna", "gpt-5-nano", "gpt-5-mini"],
-        "worker": ["gpt-5-mini", "gpt-6.2-sol"],
-        "mini": ["gpt-6.2-sol", "gpt-5-mini"],
+        "worker": ["gpt-6-luna", "gpt-5-mini", "gpt-6.2-sol"],
+        "mini": ["gpt-6.2-sol", "gpt-6-luna", "gpt-5-mini"],
         "reasoning": ["gpt-6.2-astra", "gpt-5"],
         "flagship": ["gpt-6.2-astra", "gpt-5"],
     },
@@ -255,6 +255,7 @@ def select_route(
     limit_output=1800,
     has_work_spec=False,
     paperclip_worker=False,
+    work_spec_risk="normal",
 ):
     """Decide model tier, candidate models, history window, completion cap and reasoning effort."""
     pol = role_policy(profile)
@@ -288,23 +289,42 @@ def select_route(
                 tier, effort, reason = "mini", "low", "Auto · comparación de mejoras"
         cap = consultation_output_cap(provider, consult_step, candidate_count)
     elif phase == "execute":
-        if has_work_spec and rejections == 0 and not bool(_HIGH_IMPACT.intersection((*task_needs, profile))):
-            tier, cap, effort, hist, reason = ("worker" if is_openai else "mini"), 3200, "low", 4, "Auto · ejecución ligera con WorkSpec"
+        # Speculative Cascade: always try gpt-6-luna first when guided by WorkSpec / Paperclip;
+        # escalate to gpt-6.2-sol ONLY after a local check failure or QA rejection (and flagship on 2+ failures).
+        if (has_work_spec or paperclip_worker) and is_openai:
+            if rejections == 0:
+                tier, cap, effort, hist, reason = "worker", 3200, "low", 4, "Cascada · gpt-6-luna (1er intento guiado)"
+            elif rejections == 1:
+                tier, cap, effort, hist, reason = "mini", 4096, "medium", 8, "Cascada · escalado a Sol tras fallo previo"
+            else:
+                tier, cap, effort, hist, reason = "flagship", 4096, "medium", 12, "Cascada · rescate Astra tras 2 fallos"
         else:
             complex_edit = advanced if is_openai else rejections > 0 or source_len > 16000
             if complex_edit:
-                tier, cap, effort, hist, reason = ("mini" if (has_work_spec and rejections <= 1 and is_openai and not bool(_HIGH_IMPACT.intersection((*task_needs, profile)))) else "flagship"), 4096, "medium", 14, "Auto · entrega compleja"
+                tier, cap, effort, hist, reason = "flagship", 4096, "medium", 14, "Auto · entrega compleja"
             else:
-                tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_openai) else "mini"), 3000, "low", 10, "Auto · edición código"
+                tier, cap, effort, hist, reason = "mini", 3000, "low", 10, "Auto · edición código"
     elif phase == "verify":
-        complex_review = advanced if (is_openai and not paperclip_worker) else (diff_len > 2800 or rejections > 0 or profile in ("security", "architecture"))
-        if complex_review:
-            tier, cap, effort, hist, reason = ("mini" if (paperclip_worker and is_openai and rejections == 0 and profile not in ("security", "architecture")) else "reasoning"), 2200, "medium", 10, "Auto · auditoría QA"
+        # QA Risk Semaphore: MASTER IA marks risk='normal'|'high'.
+        # normal -> gpt-6-luna; high (or post-rejection) -> gpt-6.2-sol (or Astra on critical security/large high-risk diff).
+        is_high_risk = str(work_spec_risk or "normal").lower() == "high"
+        if paperclip_worker and is_openai:
+            if is_high_risk or rejections > 0 or diff_len > 4500 or profile in ("security", "architecture"):
+                if (is_high_risk and (profile in ("security", "architecture") or diff_len > 6500)) or rejections > 1:
+                    tier, cap, effort, hist, reason = "reasoning", 2400, "medium", 10, "Semáforo QA · riesgo crítico (Astra)"
+                else:
+                    tier, cap, effort, hist, reason = "mini", 2000, "medium", 10, "Semáforo QA · riesgo alto (Sol)"
+            else:
+                tier, cap, effort, hist, reason = "worker", 1500, "low", 6, "Semáforo QA · riesgo normal (Luna)"
         else:
-            tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_openai) else "mini"), 1500, "low", 8, "Auto · revisión diff"
+            complex_review = advanced if is_openai else diff_len > 2800 or rejections > 0 or profile in ("security", "architecture")
+            if complex_review:
+                tier, cap, effort, hist, reason = "reasoning", 2200, "medium", 10, "Auto · auditoría QA"
+            else:
+                tier, cap, effort, hist, reason = "mini", 1500, "low", 8, "Auto · revisión diff"
     elif phase == "advice" and is_openai:
         if paperclip_worker:
-            tier, cap, effort, hist, reason = "worker", 1200, "low", 0, "Auto · compañero ligero"
+            tier, cap, effort, hist, reason = "worker", 1200, "low", 0, "Auto · conversación/consulta en Luna"
         elif advanced:
             tier, cap, effort, hist, reason = "reasoning", 2400, "medium", 0, "Auto · diagnóstico especializado"
         else:
