@@ -301,7 +301,7 @@ def build_project_index(repo_root, revision, repo_files, *, max_chars=2400):
 
 
 def load_evidence_snippets(repo_root, revision, requests, *, existing_snippets=None, words=None,
-                           max_snippets=6, window=55):
+                           max_snippets=10, window=95):
     """Load line-numbered read-only snippets strictly from the verified Git revision."""
     snippets = list(existing_snippets or [])
     if not revision:
@@ -331,12 +331,20 @@ def load_evidence_snippets(repo_root, revision, requests, *, existing_snippets=N
         if req_start is not None:
             first = max(0, int(req_start) - 4)
             span = max(window, (int(req_end) - first + 5) if req_end else window)
-            span = min(span, 90)
+            span = min(span, 120)
         else:
-            match = next((i for i, ln in enumerate(lines) if words_set and any(w in ln.casefold() for w in words_set)), 0)
-            first = max(0, match - 5)
-            span = window
+            prev_max_end = max((b for (p, _a, b) in loaded_ranges if p == path), default=0)
+            if 0 < prev_max_end < len(lines):
+                # Advance to the next unread chunk of this file instead of re-selecting lines 1..window!
+                first = prev_max_end
+                span = min(120, len(lines) - first)
+            else:
+                match = next((i for i, ln in enumerate(lines) if words_set and any(w in ln.casefold() for w in words_set)), 0)
+                first = max(0, match - 5)
+                span = window
         end_idx = min(len(lines), first + span)
+        if first >= end_idx:
+            continue
         range_key = (path, first + 1, end_idx)
         # Skip if already fully covered by an existing snippet
         if any(p == path and a <= range_key[1] and b >= range_key[2] for (p, a, b) in loaded_ranges):
@@ -346,7 +354,7 @@ def load_evidence_snippets(repo_root, revision, requests, *, existing_snippets=N
             "path": path,
             "line": first + 1,
             "end_line": end_idx,
-            "content": sample[:2600],
+            "content": sample[:3600],
         })
         loaded_ranges.add(range_key)
 
@@ -358,8 +366,8 @@ def load_evidence_snippets(repo_root, revision, requests, *, existing_snippets=N
     return snippets, inspected_paths
 
 
-def pick_opening_agent(profiles, text, mentioned_files=None):
-    """Choose the best execute-capable agent for the topic/files instead of defaulting blindly to profiles[0]."""
+def pick_opening_agent(profiles, text, mentioned_files=None, repo_files=None):
+    """Choose the best execute-capable agent for the topic/files instead of defaulting blindly to docs/profiles[0]."""
     if not profiles:
         return None
     execs = [p for p in profiles if p.get("role_kind") == "execute"]
@@ -370,21 +378,26 @@ def pick_opening_agent(profiles, text, mentioned_files=None):
     low = (text or "").casefold()
     files_low = " ".join(f.casefold() for f in (mentioned_files or ()))
     context = low + " " + files_low
+    repo_list = [str(f).casefold() for f in (repo_files or ())]
+    has_non_doc_files = any(not f.endswith((".md", ".rst", ".txt")) for f in repo_list)
+    has_web_files = any(f.endswith((".html", ".htm", ".css", ".scss", ".jsx", ".tsx", ".vue", ".svelte")) for f in repo_list)
+    has_code_files = any(f.endswith((".py", ".pyw", ".js", ".ts", ".go", ".rs", ".cs", ".java")) for f in repo_list)
 
     hints = {
-        "frontend": ("frontend", "ui", "ux", "css", "html", "dom", "modal", "tema", "web_assets", "boton", "interfaz"),
-        "ux": ("frontend", "ui", "ux", "css", "html", "interfaz", "diseno", "diseño", "tema", "web_assets"),
+        "frontend": ("frontend", "ui", "ux", "css", "html", "dom", "modal", "tema", "web_assets", "boton", "interfaz", "pantalla", "vista", "prototipo"),
+        "ux": ("frontend", "ui", "ux", "css", "html", "interfaz", "diseno", "diseño", "tema", "web_assets", "flujo", "usabilidad"),
         "backend": ("backend", "api", "http", "sse", "webapp", "server", "endpoint", "engine", "cola", "lock"),
         "data": ("sqlite", "sql", "db", "store", "memory", "tabla", "datos", "migracion", "wal"),
-        "docs": ("readme", "doc", "docs", "markdown", ".md", "guia", "manual"),
+        "docs": ("readme", "doc", "docs", "markdown", ".md", "guia", "manual", "documenta"),
         "security": ("auth", "seguridad", "permiso", "token", "clave", "dpapi", "secret"),
         "game": ("oleada", "wave", "hud", "combate", "spawner", "escena", "juego", ".cs", "godot", "unity"),
         "systems": ("sistema", "arquitectura", "rendimiento", "concurrencia", "proceso", "subproceso"),
         "software": ("codigo", "código", "refactor", "test", "bug", "funcion"),
     }
+    asks_docs = any(kw in context for kw in hints["docs"])
 
     best = pool[0]
-    best_score = -1
+    best_score = -999
     for prof in pool:
         pid = str(prof.get("role_profile_id") or prof.get("profile_id") or "").casefold()
         role_txt = " ".join([
@@ -394,6 +407,15 @@ def pick_opening_agent(profiles, text, mentioned_files=None):
             str(prof.get("instructions") or ""),
         ]).casefold()
         score = 0
+        is_docs_role = pid == "docs" or ("documentaci" in role_txt and "frontend" not in role_txt and "backend" not in role_txt)
+        if is_docs_role and has_non_doc_files and not asks_docs:
+            score -= 5
+        elif not is_docs_role:
+            score += 1
+            if has_web_files and any(k in pid or k in role_txt for k in ("frontend", "ux", "web", "prototip")):
+                score += 3
+            elif has_code_files and any(k in pid or k in role_txt for k in ("backend", "software", "systems", "ingenier")):
+                score += 2
         for kw_group, kws in hints.items():
             if kw_group in pid or kw_group in role_txt:
                 score += sum(3 for kw in kws if kw in context)

@@ -260,6 +260,62 @@ class StudioConversationAndLiveDuelTests(unittest.TestCase):
         prefs_notes = [n["text"] for n in memory.get_room_memory(self.db, self.room.id, limit=10) if n.get("kind") == "owner_preference"]
         self.assertTrue(any("Enfoque B" in t for t in prefs_notes))
 
+    def test_que_mejorarias_picks_frontend_over_docs_and_never_wipes_reply_on_need_file(self):
+        # Reproduce exact Dekaz4/pruebas setup: 135-line prototype.html + 67-line README.md, with 'docs' listed first in agent_map
+        long_proto = "\n".join(["<!doctype html><html><body>"] + [f"<p>Linea {i}</p>" for i in range(1, 133)] + ["<button>Accion final</button></body></html>"])
+        long_readme = "\n".join(["# Proyecto"] + [f"Detalle {i}" for i in range(1, 67)])
+        (self.repo / "prototype.html").write_text(long_proto, encoding="utf-8")
+        (self.repo / "README.md").write_text(long_readme, encoding="utf-8")
+        git(self.repo, "add", "prototype.html", "README.md")
+        git(self.repo, "commit", "-qm", "135-line prototype + 67-line readme")
+
+        pc = self.room.d["paperclip"]
+        old_map = dict(pc["agent_map"])
+        sample_exec = next(v for v in old_map.values() if v.get("role_kind") == "execute")
+        sample_rev = next(v for v in old_map.values() if v.get("role_kind") == "verify")
+        pc["agent_map"] = {
+            "docs": dict(sample_exec, profile_id="docs", role_profile_id="docs", name="Nico", role="Documentación", role_kind="execute"),
+            "frontend": dict(sample_exec, profile_id="frontend", role_profile_id="frontend", name="Sofía", role="Frontend", role_kind="execute"),
+            "review": dict(sample_rev, profile_id="review", role_profile_id="review", name="Brais", role="Revisión técnica", role_kind="verify"),
+        }
+        self.room.save()
+
+        calls = []
+
+        def responder(body):
+            sys_txt = body["messages"][0]["content"]
+            user_obj = json.loads(body["messages"][1]["content"])
+            calls.append((sys_txt.split(" (")[0], len(user_obj.get("repo_evidence") or [])))
+            if len(calls) == 1:
+                # Agent asks for the rest of prototype.html without start/end on first fetch_try
+                return {"state": "completed", "text": json.dumps({
+                    "text": "@Brais, reviso el final del prototipo antes de cerrar mi propuesta.",
+                    "need_files": [{"path": "prototype.html"}],
+                    "stance": "need_file",
+                })}
+            if len(calls) == 2:
+                # Verify lines 96..135 ('Accion final') were loaded into repo_evidence on fetch_try=1!
+                ev_text = "\n".join(s["content"] for s in user_obj["repo_evidence"] if s["path"] == "prototype.html")
+                assert "Accion final" in ev_text, "Second chunk of prototype.html was not loaded!"
+                return {"state": "completed", "text": json.dumps({
+                    "text": "@Brais Mejoraría el botón 'Accion final' en prototype.html para dar feedback inmediato.",
+                    "proposal": {"path": "prototype.html", "goal": "Feedback inmediato en botón final"},
+                })}
+            return {"state": "completed", "text": json.dumps({
+                "stance": "agree",
+                "text": "@Sofía Bien visto, cuidando que no dispare doble clic en prototype.html.",
+            })}
+
+        self.hermes_srv.next_response = responder
+        m = self.room.human("Que mejorarias")
+        res = engine.handle_chat_message(self.room, text="Que mejorarias", author="MASTER", message_id=m)
+        # 1. Sofía (Frontend) opened instead of Nico (Documentación)!
+        self.assertTrue(calls[0][0].startswith("Eres Sofía"), f"Expected Sofía to open, got {calls[0][0]}")
+        # 2. Zero 'La evidencia disponible no basta' wipeouts!
+        visible_texts = [e["text"] for e in self.room.events(10)]
+        self.assertFalse(any("La evidencia disponible no basta" in t for t in visible_texts))
+        self.assertTrue(any("Feedback inmediato" in t or "Accion final" in t for t in visible_texts))
+
     @unittest.skipUnless(shutil.which("node"), "Node requerido para test UI")
     def test_ui_renders_pipeline_rail_duel_offer_and_version_capsule(self):
         _, content = static_resource("/static/workspace.js")

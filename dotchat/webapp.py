@@ -286,6 +286,17 @@ class ChatBackend:
     def _drive_paperclip_chat_async(self, room, *, text, author, origin_channel, message_id, request_id,
                                     team_discussion=False, allow_auto_execute=None, max_hops=None, try_orchestrate=False):
         def _on_delta(_delta, total):
+            if '"need_file"' in total or '"need_files"' in total:
+                with self.lock:
+                    pc = room.d.get("paperclip") or {}
+                    run = pc.get("specialist_run") or pc.get("chat_run")
+                    if run and run.get("partial_text"):
+                        run["partial_text"] = ""
+                        live = self._live_state(room)
+                    else:
+                        return
+                self.broadcast("live_delta", {"room_id": room.id, "live": live})
+                return
             partial = chat_dialogue.visible_chat_partial(total)
             if not partial or partial.casefold().startswith("consultando archivo"):
                 return
