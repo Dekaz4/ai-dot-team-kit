@@ -26,7 +26,7 @@ from .hermes import (
 from .paperclip import MASTER_MODEL, PaperclipClient, PaperclipError, hermes_gateway_adapter_config
 from .router import estimate_cost_usd, select_route
 from .store import check, default_paperclip_state, safe, uid
-from . import chat_dialogue, ideation, memory, teams
+from . import chat_dialogue, ideation, memory, teams, workspec
 
 _LOCK_GUARD = threading.Lock()
 _REPO_LOCKS = {}
@@ -915,7 +915,8 @@ def _prototype_author(room, pc, pclient, hclient):
 
 
 def submit_request(room, *, title, criteria, path, request_id=None, message_id=None, source_channel="master",
-                   symbol="", extra_paths=None, expected_base=None, prototype=False, paperclip_client=None, hermes_client=None):
+                   symbol="", extra_paths=None, expected_base=None, prototype=False, work_spec=None,
+                   paperclip_client=None, hermes_client=None):
     """Atomically reserve the single improvement slot for a repo (across all rooms) with strict idempotency."""
     check(room.engine() == "paperclip", "Este proyecto usa el motor DotKit. Cámbialo a Paperclip entre tareas.")
     lock = _repo_lock(room.d["common"])
@@ -1036,6 +1037,16 @@ def submit_request(room, *, title, criteria, path, request_id=None, message_id=N
         issue_id = issue.get("id") or issue.get("issue_id")
         check(bool(issue_id), "Paperclip no devolvió un identificador de tarea válido.")
         branch_ref = f"refs/heads/paperclip/{issue_id}"
+        compiled_spec = work_spec if isinstance(work_spec, dict) else workspec.build_local_work_spec(
+            room.root,
+            base_sha,
+            allowed_paths,
+            title,
+            criteria,
+            repo_files=_repo_tracked_files(room),
+        )
+        if isinstance(compiled_spec.get("next_steps"), list) and compiled_spec["next_steps"]:
+            pc["milestone_queue"] = list(compiled_spec["next_steps"])
         task = {
             "issue_id": issue_id,
             "request_key": req_key,
@@ -1047,6 +1058,7 @@ def submit_request(room, *, title, criteria, path, request_id=None, message_id=N
             "path": norm_path,
             "allowed_paths": allowed_paths,
             "create_path": prototype,
+            "work_spec": compiled_spec,
             "symbol": symbol or "",
             "target": target,
             "base_sha": base_sha,
@@ -1173,6 +1185,8 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
     target_path = payload.get("path") or task["path"]
     policy = profile_policy(task["implementer"]["profile_id"], "execute", allowed_paths=task["allowed_paths"])
     try:
+        wspec = task.get("work_spec") or {}
+        focal_tests = wspec.get("focal_tests") if (wspec.get("mode") == "master_architect" or task.get("run_focal_tests")) else None
         applied = execute_patch_locally(
             room.root,
             task["base_sha"],
@@ -1185,6 +1199,7 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
             test_command=test_command,
             commit_message=f"paperclip {task['issue_id']} {run_id}",
             create=bool(task.get("create_path") and task["head_sha"] == task["base_sha"]),
+            focal_tests=focal_tests,
         )
     except (HermesError, ValueError) as exc:
         msg_low = str(exc).casefold()
@@ -1576,18 +1591,26 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
         task["last_error"] = ""
         room.save()
 
-        # Build bounded prompt for Hermes including strictly isolated room & private agent memory
+        # Build bounded, non-duplicated prompt for Hermes with WorkSpec context slicing & filtered memory
         creating = phase == "execute" and task.get("create_path") and task["head_sha"] == task["base_sha"]
         allowed_paths = [str(p).strip().replace('\\','/') for p in (task.get('allowed_paths') or [task['path']]) if str(p).strip()]
+        wspec = task.get("work_spec") if isinstance(task.get("work_spec"), dict) else None
         file_blocks = []
+        total_raw_len = 0
         for ap in allowed_paths[:5]:
             try:
-                content = "" if (creating and not git(room.root, "ls-tree", task["head_sha"], "--", ap)) else source(room.root, task["head_sha"], ap)
+                raw_content = "" if (creating and not git(room.root, "ls-tree", task["head_sha"], "--", ap)) else source(room.root, task["head_sha"], ap)
             except Exception:
-                content = "" if creating else ""
-            file_blocks.append({"path": ap, "content": content})
-        file_content = file_blocks[0]["content"] if file_blocks else ""
-        mem_bundle = memory.build_context_bundle(room.store, room.id, actor["name"])
+                raw_content = ""
+            total_raw_len += len(raw_content)
+            sliced_entry = workspec.slice_file_for_executor(
+                ap, raw_content, work_spec=wspec, query_text=task["title"],
+                max_full_chars=6500 if phase == "verify" else 9500,
+            )
+            file_blocks.append(sliced_entry)
+
+        mem_raw = memory.build_context_bundle(room.store, room.id, actor["name"])
+        mem_bundle = workspec.filter_relevant_memories(mem_raw, allowed_paths, task["title"], max_items=3)
         prompt_payload = {
             "issue_id": task["issue_id"],
             "phase": phase,
@@ -1596,13 +1619,23 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             "path": task["path"],
             "allowed_paths": allowed_paths,
             "base_sha": task["head_sha"],
-            "content": file_content,
-            "files": file_blocks,
             "agent_instructions": actor.get("instructions", ""),
             "compact_retry": bool(task.get("compact_retry")),
             "room_memory": mem_bundle["room_memory"],
             "private_memory": mem_bundle["private_agent_memory"],
         }
+        if wspec:
+            prompt_payload["work_spec"] = {
+                "exact_changes": wspec.get("exact_changes") or [],
+                "target_anchors": wspec.get("target_anchors") or [],
+                "do_not_touch": wspec.get("do_not_touch") or [],
+                "acceptance_checks": wspec.get("acceptance_checks") or [],
+            }
+        # Avoid sending both 'content' and 'files' with identical text (cuts input tokens by ~40%)
+        if len(file_blocks) == 1 and not file_blocks[0].get("sliced"):
+            prompt_payload["content"] = file_blocks[0].get("content", "")
+        else:
+            prompt_payload["files"] = file_blocks
         if task.get("last_feedback"):
             prompt_payload["last_feedback"] = task["last_feedback"]
         if phase == "verify" and task.get("deliveries"):
@@ -1611,9 +1644,9 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
         route = select_route(
             provider="openai", phase=phase, profile=actor.get("routing_profile") or actor["profile_id"],
             requested_model=actor.get("requested_model") or actor["model"],
-            user_text=task["title"], source_len=len(file_content),
+            user_text=task["title"], source_len=total_raw_len,
             diff_len=len(prompt_payload.get("diff") or ""), rejections=len(task.get("rejections") or []),
-            limit_output=4000, **_project_routing_context(room),
+            limit_output=4000, has_work_spec=bool(wspec), **_project_routing_context(room),
         )
         actor["model"] = route["primary_model"]
         task["active_run"]["route_model"] = route["primary_model"]
@@ -1623,11 +1656,12 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
                 "role": "system",
                 "content": (
                     f"Eres {actor['name']} en fase {phase} de Paperclip. "
-                    "MASTER IA coordina el encargo. Sigue tu ficha dentro del alcance y de los permisos de esta fase. "
+                    "MASTER IA ya analizó la arquitectura y te entrega work_spec masticado (exact_changes, target_anchors, do_not_touch): "
+                    "no rediseñes ni divagues; tira código hacia delante directamente sobre el bloque indicado. "
                     + ('Crea el prototipo como archivos autónomos y utilizables. Devuelve SOLO JSON con text, base_sha y changes:[{path,content}] (máx 5). Si es un solo archivo puedes usar path+content.' if creating else
-                       'Devuelve SOLO JSON válido. 1 archivo: {"text":"resumen","path":"<ruta>","base_sha":"<base_sha>","edits":[{"search":"bloque exacto existente","replace":"bloque nuevo"}]} (o content). Varios archivos (máx 5): {"text":"resumen","base_sha":"<base_sha>","changes":[{"path":"...","edits":[{"search":"...","replace":"..."}]}]} . Usa claves exactas search/replace y copia literal.'
+                       'Devuelve SOLO JSON válido. 1 archivo: {"text":"resumen natural a tu revisor","path":"<ruta>","base_sha":"<base_sha>","edits":[{"search":"bloque exacto existente","replace":"bloque nuevo"}]} (o content). Varios archivos (máx 5): {"text":"resumen","base_sha":"<base_sha>","changes":[{"path":"...","edits":[{"search":"...","replace":"..."}]}]} . Usa claves exactas search/replace y copia literal.'
                        if phase == "execute"
-                       else "Solo lectura. Devuelve solo JSON con decision (approve|reject), sha, criterion y text.")
+                       else "Solo lectura. Audita el diff frente a work_spec.acceptance_checks y tests. Devuelve solo JSON con decision (approve|reject), sha, criterion y text (natural, directo a tu compañero).")
                 ),
             },
             {"role": "user", "content": json.dumps(prompt_payload, ensure_ascii=False)},
@@ -2569,6 +2603,12 @@ def status_view(room, *, config=None, files=None):
             "awaiting_master_approval": task.get("state") == "awaiting_master_approval",
             "rejections": len(task.get("rejections") or []),
             "can_integrate": bool(task.get("approved_sha") and task["approved_sha"] == task["head_sha"] and task["state"] in ("approved", "awaiting_master_approval")),
+            "work_spec": {
+                "mode": (task.get("work_spec") or {}).get("mode", "local_ast"),
+                "files_scope": list((task.get("work_spec") or {}).get("files_scope") or task.get("allowed_paths") or [task["path"]]),
+                "exact_changes": list((task.get("work_spec") or {}).get("exact_changes") or [])[:4],
+                "director_summary": (task.get("work_spec") or {}).get("director_summary", ""),
+            },
         }
     accounted = pc.get("accounted_runs") or {}
     spend = {
@@ -2590,6 +2630,66 @@ def status_view(room, *, config=None, files=None):
             detail=blocker or "MASTER IA contrasta la idea con Ingeniería y encarga un prototipo local sin pedir otra elección.",
         )
     last_delivery = next((item for item in reversed(pc.get("history") or []) if item.get("integrated_sha")), None)
+    timeline = []
+    seen_shas = set()
+    for idx, hist_item in enumerate(pc.get("history") or [], 1):
+        h_sha = hist_item.get("integrated_sha") or hist_item.get("approved_sha") or hist_item.get("head_sha") or ""
+        if len(h_sha) >= 40 and h_sha not in seen_shas and hist_item.get("state") == "closed":
+            seen_shas.add(h_sha)
+            timeline.append({
+                "version": f"v{len(timeline) + 1}",
+                "sha": h_sha,
+                "title": (hist_item.get("title") or "Entrega integrada")[:120],
+                "path": hist_item.get("path") or "",
+                "author": (hist_item.get("implementer") or {}).get("name", ""),
+                "origin": "history",
+                "at": hist_item.get("closed_at") or hist_item.get("created_at") or 0,
+            })
+    if task and task.get("deliveries"):
+        cur_del = task["deliveries"][-1]
+        c_sha = cur_del.get("sha") or ""
+        if len(c_sha) >= 40 and c_sha not in seen_shas:
+            seen_shas.add(c_sha)
+            timeline.append({
+                "version": f"v{len(timeline) + 1} · borrador",
+                "sha": c_sha,
+                "title": (task.get("title") or "Entrega en revisión")[:120],
+                "path": cur_del.get("path") or task.get("path") or "",
+                "author": (task.get("implementer") or {}).get("name", ""),
+                "origin": "delivery",
+                "at": cur_del.get("at") or 0,
+            })
+    active_duel = pc.get("active_duel")
+    duel_view = None
+    if isinstance(active_duel, dict) and active_duel.get("state") in ("running", "ready", "integrated"):
+        duel_view = {
+            "duel_id": active_duel.get("duel_id"),
+            "title": active_duel.get("title"),
+            "state": active_duel.get("state"),
+            "base_sha": active_duel.get("base_sha"),
+            "winner": active_duel.get("winner"),
+            "contenders": [
+                {
+                    "slot": c.get("slot"),
+                    "label": c.get("label"),
+                    "agent": c.get("agent"),
+                    "avatar": c.get("avatar"),
+                    "color": c.get("color"),
+                    "approach": c.get("approach"),
+                    "pitch": c.get("pitch"),
+                    "sha": c.get("sha"),
+                    "path": c.get("path"),
+                    "paths": c.get("paths") or [],
+                    "added": c.get("added", 0),
+                    "removed": c.get("removed", 0),
+                    "smoke_ok": bool(c.get("smoke_ok")),
+                    "smoke_summary": c.get("smoke_summary", ""),
+                    "cost_usd": c.get("cost_usd", 0.0),
+                    "error": c.get("error", ""),
+                }
+                for c in (active_duel.get("contenders") or [])
+            ],
+        }
     return {
         "engine": room.engine(),
         "can_switch_engine": ok_switch,
@@ -2604,8 +2704,13 @@ def status_view(room, *, config=None, files=None):
         "specialist_profiles": learned_profiles,
         "next_step": step,
         "last_delivery": ({"title": last_delivery.get("title") or "Última entrega integrada",
-                           "path": last_delivery.get("path"), "event_id": last_delivery.get("last_delivery_event_id")}
+                           "path": last_delivery.get("path"), "event_id": last_delivery.get("last_delivery_event_id"),
+                           "sha": last_delivery.get("integrated_sha") or ""}
                           if last_delivery else None),
+        "version_timeline": timeline[-16:],
+        "duel": duel_view,
+        "duel_offer": pc.get("duel_offer"),
+        "milestone_queue": list(pc.get("milestone_queue") or [])[:4],
         "task_participants": participants,
         "active_execution": active_execution,
         "proposal": {k: pc["last_proposal"].get(k) for k in ("path", "title", "criteria", "revision", "based_on", "important", "detail")}
@@ -2624,7 +2729,11 @@ def status_view(room, *, config=None, files=None):
     }
 
 # --- Modular Re-exports (Preserves backward-compatible patching on paperclip_engine) ---
-from . import dialogue_runner, ideation_flow, master_orchestrator  # noqa: E402
+from . import dialogue_runner, duel, ideation_flow, master_orchestrator  # noqa: E402
+
+run_duel = duel.run_duel
+choose_duel_winner = duel.choose_duel_winner
+discard_duel = duel.discard_duel
 
 _PROCEED_RE = master_orchestrator._PROCEED_RE
 _AUTONOMOUS_ACTION_RE = master_orchestrator._AUTONOMOUS_ACTION_RE

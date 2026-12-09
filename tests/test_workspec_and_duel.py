@@ -1,0 +1,310 @@
+"""Tests for Fuzzy/AST Patcher, MASTER IA WorkSpec + Context Slicing, Role Disagreement & Live A/B Duel."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+from dotchat import duel, memory, paperclip_engine as engine, preview, router, workspec
+from dotchat.gitops import git
+from dotchat.store import StoreDB
+from dotchat.web_assets import static_resource
+from dotkit.validators import apply_structured_edits
+from tests.test_paperclip_hermes import MockHermesServer, MockPaperclipServer, _init_git_repo
+
+
+class FuzzyPatcherAndWorkSpecTests(unittest.TestCase):
+    def test_fuzzy_patcher_handles_crlf_trailing_spaces_reindent_and_ast_symbol(self):
+        base = (
+            "class CartService:\r\n"
+            "    def compute_total(self, items):   \r\n"
+            "        subtotal = sum(x['price'] for x in items)\r\n"
+            "        return subtotal\r\n"
+            "\r\n"
+            "    def clear(self):\r\n"
+            "        return []\r\n"
+        )
+        # 1. Model outputs LF + wrong indentation (0 spaces instead of 8) -> auto-matches & re-indents cleanly!
+        edits = [{
+            "search": "subtotal = sum(x['price'] for x in items)\nreturn subtotal",
+            "replace": "subtotal = sum(max(0, x['price']) for x in items)\nreturn round(subtotal, 2)",
+        }]
+        patched = apply_structured_edits(base, edits, is_python=True)
+        self.assertIn("        subtotal = sum(max(0, x['price']) for x in items)\r\n        return round(subtotal, 2)\r\n", patched)
+
+        # 2. Explicit Python AST symbol anchor replacement preserves class method indentation
+        sym_patched = apply_structured_edits(
+            patched,
+            [{"search": "", "symbol": "clear", "replace": "def clear(self):\n    self.cleared = True\n    return []"}],
+            is_python=True,
+        )
+        self.assertIn("    def clear(self):\r\n        self.cleared = True\r\n        return []", sym_patched)
+
+        # 3. Ambiguous duplicate block is still strictly rejected
+        dup_code = "def a():\n    value = compute_default_item()\n\ndef b():\n    value = compute_default_item()\n"
+        with self.assertRaises(ValueError):
+            apply_structured_edits(dup_code, [{"search": "value = compute_default_item()", "replace": "value = 0"}], is_python=True)
+
+    def test_context_slicing_and_mini_routing_with_workspec(self):
+        funcs = [
+            f"def helper_{i}(x):\n    # relleno de modulo {i}\n    return x + {i}\n"
+            for i in range(280)
+        ]
+        funcs.insert(140, "def calculate_invoice_tax(amount, rate=0.21):\n    tax = amount * rate\n    return round(amount + tax, 2)\n")
+        big_file = "\n".join(funcs)
+        self.assertGreater(len(big_file), 16500)
+
+        spec = {
+            "files_scope": ["billing.py"],
+            "target_anchors": [{"path": "billing.py", "symbols": ["calculate_invoice_tax"], "ranges": []}],
+            "exact_changes": ["Validar que amount >= 0 en calculate_invoice_tax"],
+        }
+        sliced = workspec.slice_file_for_executor("billing.py", big_file, work_spec=spec, query_text="calculate_invoice_tax")
+        self.assertTrue(sliced["sliced"])
+        self.assertIn("calculate_invoice_tax", sliced["focus_symbols"])
+        joined_windows = "\n".join(w["code"] for w in sliced["windows"])
+        self.assertIn("def calculate_invoice_tax(amount, rate=0.21):", joined_windows)
+        self.assertLess(len(joined_windows), len(big_file) // 3)
+
+        # Without WorkSpec, >16KB escalates OpenAI execute to flagship (Astra); WITH WorkSpec it stays on mini (Sol)!
+        r_without = router.select_route(provider="openai", phase="execute", profile="backend", source_len=len(big_file), has_work_spec=False)
+        r_with = router.select_route(provider="openai", phase="execute", profile="backend", source_len=len(big_file), has_work_spec=True)
+        self.assertEqual(r_without["tier"], "flagship")
+        self.assertEqual(r_with["tier"], "mini")
+        self.assertEqual(r_with["primary_model"], "gpt-6.2-sol")
+
+
+class StudioConversationAndLiveDuelTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.repo = self.base / "repo"
+        self.home = self.base / "home"
+        self.base_sha = _init_git_repo(self.repo)
+        (self.repo / "prototype.html").write_text(
+            "<!doctype html><html><body><h1>Demo</h1><main id='app'><button>Empezar</button></main></body></html>\n",
+            encoding="utf-8",
+        )
+        git(self.repo, "add", "prototype.html")
+        git(self.repo, "commit", "-qm", "initial prototype")
+        self.base_sha = git(self.repo, "rev-parse", "HEAD")
+
+        self.hermes_srv = MockHermesServer()
+        self.pc_srv = MockPaperclipServer()
+        self.db = StoreDB(self.home)
+        self.db.set_prefs(delegated=True, auto_work=True)
+        self.room = self.db.register_or_adopt(self.repo, project_name="duel-studio", attach_starter_team=True)
+        self.db.set_api_key("paperclip", "", custom_url=self.pc_srv.url)
+        self.db.set_api_key("hermes", self.hermes_srv.api_key, custom_url=self.hermes_srv.url)
+        self.room.set_engine("paperclip", {"base_url": self.pc_srv.url, "hermes_url": self.hermes_srv.url})
+        engine.sync_team(self.room)
+
+    def tearDown(self):
+        try:
+            self.db.close()
+        except Exception:
+            pass
+        self.hermes_srv.close()
+        self.pc_srv.close()
+        self.tmp.cleanup()
+
+    def test_run_next_turn_eliminates_duplicate_content_and_files_payload(self):
+        sub = engine.submit_request(
+            self.room,
+            title="Añadir subtítulo claro en prototype.html",
+            criteria=["Mostrar subtítulo breve"],
+            path="prototype.html",
+        )
+        self.assertIn("work_spec", sub["task"])
+        seen_payloads = []
+
+        def inspect_turn(body):
+            user_obj = json.loads(body["messages"][1]["content"])
+            seen_payloads.append(user_obj)
+            return {
+                "state": "completed",
+                "finish_reason": "stop",
+                "text": json.dumps({
+                    "text": "Subtítulo listo para revisión.",
+                    "path": "prototype.html",
+                    "base_sha": self.base_sha,
+                    "edits": [{"search": "<h1>Demo</h1>", "replace": "<h1>Demo</h1><p>Rápido</p>"}],
+                }),
+            }
+
+        self.hermes_srv.next_response = inspect_turn
+        res = engine.run_next_turn(self.room)
+        self.assertTrue(res["accepted"])
+        self.assertEqual(len(seen_payloads), 1)
+        # Single small file sends 'content' ONLY (not duplicated inside 'files') + compiled 'work_spec'
+        self.assertIn("content", seen_payloads[0])
+        self.assertNotIn("files", seen_payloads[0])
+        self.assertIn("work_spec", seen_payloads[0])
+
+    def test_master_workspec_milestone_queue_drives_fast_two_turn_handoff(self):
+        mock_hermes = Mock()
+        mock_hermes.chat_completion.return_value = {
+            "state": "completed",
+            "model": "gpt-6.2-astra",
+            "usage": {"prompt_tokens": 120, "completion_tokens": 90, "total_tokens": 210},
+            "text": json.dumps({
+                "director_summary": "Divido el trabajo en dos entregas limpias.",
+                "files_scope": ["app.py"],
+                "exact_changes": ["Normalizar espacios en greet(name) dentro de app.py"],
+                "do_not_touch": ["No romper el prefijo 'hola '"],
+                "acceptance_checks": ["greet(' Ana ') devuelve 'hola Ana'"],
+                "next_steps": [
+                    {"path": "prototype.html", "title": "Reflejar saludo limpio en cabecera", "criteria": ["Actualizar h1"]}
+                ],
+            }),
+        }
+        msg_id = self.room.human("@MASTER_IA Normaliza el nombre en #app.py y deja preparado el siguiente paso visual en la portada")
+        orch = engine.orchestrate_from_chat(self.room, text="@MASTER_IA Normaliza el nombre en #app.py y deja preparado el siguiente paso visual en la portada", message_id=msg_id, hermes_client=mock_hermes)
+        self.assertEqual(orch["action"], "submitted")
+        pc = self.room.d["paperclip"]
+        self.assertEqual(pc["active_task"]["work_spec"]["mode"], "master_architect")
+        self.assertEqual(len(pc["milestone_queue"]), 1)
+
+        # Simulate closing step 1 -> reserve_autonomous_followup pops milestone_queue with max_hops=1!
+        closed_task = dict(pc["active_task"], state="closed", integrated_sha="a" * 40)
+        pc["active_task"] = None
+        self.room.save()
+        followup = engine.reserve_autonomous_followup(self.room, closed_task)
+        self.assertIsNotNone(followup)
+        self.assertEqual(followup["max_hops"], 1)
+        self.assertIn("prototype.html", followup["prompt"])
+        self.assertEqual(pc["milestone_queue"], [])
+
+    def test_debate_disagreement_offers_duel_and_live_ab_duel_integrates_winner(self):
+        # 1. Two teammates genuinely disagree during conversation -> MASTER IA emits duel_offer!
+        turn = {"n": 0}
+
+        def spirited_debate(_body):
+            turn["n"] += 1
+            if turn["n"] == 1:
+                return {"state": "completed", "text": json.dumps({
+                    "text": "@Brais Propongo un modo minimalista de un solo botón grande en prototype.html.",
+                    "proposal": {"path": "prototype.html", "goal": "Pantalla minimalista de 1 clic sin distracciones"},
+                })}
+            return {"state": "completed", "text": json.dumps({
+                "stance": "disagree",
+                "text": "No lo veo, perdemos contexto. Prefiero añadir contador de progreso visible en prototype.html.",
+                "proposal": {"path": "prototype.html", "goal": "Vista guiada con barra de progreso y contador"},
+            })}
+
+        self.hermes_srv.next_response = spirited_debate
+        m1 = self.room.human("@equipo ¿Cómo mejoramos la pantalla principal de prototype.html?")
+        deb = engine.handle_chat_message(
+            self.room,
+            text="@equipo ¿Cómo mejoramos la pantalla principal de prototype.html?",
+            author="MASTER",
+            message_id=m1,
+            team_discussion=True,
+            max_hops=1,
+        )
+        self.assertIn("duel_offer", deb)
+        self.assertIsNotNone(self.room.d["paperclip"].get("duel_offer"))
+        self.assertTrue(any((e.get("evidence") or {}).get("kind") == "duel_offer" for e in self.room.events(10)))
+
+        # 2. Owner launches Live A/B Duel -> MASTER IA plans + 2 mini builders create isolated branches A & B!
+        duel_calls = {"n": 0}
+
+        def duel_responder(_body):
+            duel_calls["n"] += 1
+            if duel_calls["n"] == 1:
+                return {"state": "completed", "model": "gpt-6.2-astra", "text": json.dumps({
+                    "title": "Minimalismo 1-clic vs Progreso guiado",
+                    "option_a": {"label": "Enfoque A · 1-Clic", "approach": "Cero ruido visual", "exact_changes": ["Dejar botón directo grande"]},
+                    "option_b": {"label": "Enfoque B · Guiado", "approach": "Feedback de avance", "exact_changes": ["Añadir contador 1/3 junto al botón"]},
+                })}
+            if duel_calls["n"] == 2:
+                return {"state": "completed", "model": "gpt-6.2-sol", "text": json.dumps({
+                    "text": "Mi versión 1-Clic elimina toda fricción inicial.",
+                    "path": "prototype.html",
+                    "base_sha": self.base_sha,
+                    "edits": [{"search": "<button>Empezar</button>", "replace": "<button class='hero'> ¡Ya! </button>"}],
+                })}
+            return {"state": "completed", "model": "gpt-6.2-sol", "text": json.dumps({
+                "text": "Mi versión guiada orienta al usuario con progreso 1/3.",
+                "path": "prototype.html",
+                "base_sha": self.base_sha,
+                "edits": [{"search": "<button>Empezar</button>", "replace": "<span>Paso 1/3</span><button>Siguiente</button>"}],
+            })}
+
+        self.hermes_srv.next_response = duel_responder
+        d_res = duel.run_duel(self.room, message_id=self.room.human("Que cada uno construya su propuesta"))
+        self.assertEqual(d_res["action"], "duel_ready")
+        active_duel = d_res["duel"]
+        self.assertEqual(len(active_duel["contenders"]), 2)
+        sha_a = active_duel["contenders"][0]["sha"]
+        sha_b = active_duel["contenders"][1]["sha"]
+        self.assertNotEqual(sha_a, sha_b)
+        # Main branch untouched while owner compares A vs B in Split Sandbox!
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base_sha)
+
+        # Both A and B render cleanly via preview_data(pin_sha=...)!
+        prev_a = preview.preview_data(self.room, "main", path="prototype.html", pin_sha=sha_a)
+        prev_b = preview.preview_data(self.room, "main", path="prototype.html", pin_sha=sha_b)
+        self.assertIn("¡Ya!", prev_a["html"])
+        self.assertIn("Paso 1/3", prev_b["html"])
+
+        # 3. Owner picks Option B as winner -> cleanly integrated into main & recorded in timeline + memory!
+        win = duel.choose_duel_winner(self.room, slot="B", duel_id=active_duel["duel_id"])
+        self.assertTrue(win["integrated"])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), sha_b)
+        self.assertIn("Paso 1/3", (self.repo / "prototype.html").read_text(encoding="utf-8"))
+        sv = engine.status_view(self.room)
+        self.assertTrue(any(v["sha"] == sha_b for v in sv["version_timeline"]))
+        prefs_notes = [n["text"] for n in memory.get_room_memory(self.db, self.room.id, limit=10) if n.get("kind") == "owner_preference"]
+        self.assertTrue(any("Enfoque B" in t for t in prefs_notes))
+
+    @unittest.skipUnless(shutil.which("node"), "Node requerido para test UI")
+    def test_ui_renders_pipeline_rail_duel_offer_and_version_capsule(self):
+        _, content = static_resource("/static/workspace.js")
+        script = content.decode("utf-8")
+        sha = "b" * 40
+        js_test = f"""
+const assert = require("node:assert/strict");
+const nodes = new Map();
+const document = {{
+  addEventListener() {{}},
+  querySelector() {{ return {{content:"tok"}}; }},
+  getElementById(k) {{
+    if (!nodes.has(k)) nodes.set(k, {{
+      innerHTML:"", textContent:"", value:"", dataset:{{}}, hidden:false,
+      classList:{{add(){{}},remove(){{}}}}, querySelectorAll(){{return []}}, focus(){{}}, style:{{}}
+    }});
+    return nodes.get(k);
+  }},
+  querySelectorAll(){{return []}}
+}};
+{script}
+const r = S.room = {{
+  id:"r1", name:"StudioApp", engine:"paperclip", members:[], files:[{{path:"prototype.html"}}],
+  kit_status:{{target:"main"}}, automation:{{delegated:true}}, usage:{{count:2,tokens:300,reserved:0,cost_usd:0.0042}},
+  limits:{{calls:20,output:1800,total:30000}},
+  paperclip:{{
+    spend:{{usd:0.0042,tokens:300,runs:2}},
+    duel:{{duel_id:"duel-1", state:"ready", title:"A vs B", contenders:[{{slot:"A",sha:"{sha}",smoke_ok:true}}]}},
+    version_timeline:[{{version:"v1",sha:"{sha}",title:"Prototipo",path:"prototype.html",origin:"history"}}],
+  }},
+  events:[
+    {{id:1, author:"MASTER IA", at:1700000000, evidence:{{kind:"duel_offer", option_a:{{agent:"Vega",goal:"1 clic"}}, option_b:{{agent:"Sofía",goal:"Guiado"}}}}, text:"Dos posturas"}},
+    {{id:2, author:"Vega", member:"m1", at:1700000010, evidence:{{kind:"duel_pitch", duel_id:"duel-1", slot:"A", sha:"{sha}", file:"prototype.html", added:4, removed:1}}, text:"Mi opción A"}}
+  ]
+}};
+renderRoom(false);
+assert.match(document.getElementById("pipelineRail").innerHTML, /WorkSpec[\\s\\S]*Código Mini[\\s\\S]*Split A\\/B listo/);
+const feedHtml = document.getElementById("feedInner").innerHTML;
+assert.match(feedHtml, /Que cada uno construya su propuesta/);
+assert.match(feedHtml, /Elegir Opción A/);
+assert.match(feedHtml, /Probar en vivo/);
+"""
+        proc = subprocess.run(["node", "-"], input=js_test.encode("utf-8"), capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+
+
+if __name__ == "__main__":
+    unittest.main()

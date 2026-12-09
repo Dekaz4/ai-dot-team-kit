@@ -211,6 +211,7 @@ function renderRoom(scrollBottom = false) {
   if (!r) {
     hdr.style.display = "none";
     document.getElementById("pinnedMilestone").hidden = true;
+    document.getElementById("pipelineRail").hidden = true;
     chips.style.display = "none";
     comp.style.display = "none";
     drawer.hidden = true;
@@ -408,6 +409,39 @@ function renderEventHtml(e, grouped = false) {
   const evidence = evParts.length || support || files || diff ? `<details class="message-evidence"><summary>${ev?.kind === 'fix' ? 'Ver cambios' : 'Ver evidencia'}</summary>
     ${evParts.length ? `<p>${esc(evParts.join(" · "))}</p>` : ""}${files}${support}${diff}</details>` : "";
 
+  let capsuleHtml = "";
+  if (!isMine && ev) {
+    if (ev.kind === "duel_offer" && ev.option_a && ev.option_b) {
+      capsuleHtml = `
+        <div class="duel-offer-box">
+          <div class="duel-offer-grid">
+            <div class="duel-offer-col"><strong>Opción A · @${esc(ev.option_a.agent)}</strong><div>${esc(ev.option_a.goal)}</div></div>
+            <div class="duel-offer-col"><strong>Opción B · @${esc(ev.option_b.agent)}</strong><div>${esc(ev.option_b.goal)}</div></div>
+          </div>
+          <button type="button" class="capsule-btn primary" onclick="launchDuelNow()">⚔️ Que cada uno construya su propuesta (Duelo A/B)</button>
+        </div>`;
+    } else if (ev.kind === "duel_ready") {
+      capsuleHtml = `
+        <div class="version-capsule">
+          <span>⚔️ <strong>Split Sandbox A vs B listo</strong></span>
+          <button type="button" class="capsule-btn primary" onclick="openDuelSandbox()">👁 Comparar A vs B en vivo</button>
+        </div>`;
+    } else {
+      const verSha = (ev.verified_sha || ev.sha || "").trim();
+      if (/^[a-f0-9]{40,64}$/i.test(verSha) && ["fix", "approval", "duel_pitch", "duel_winner", "release_ready"].includes(ev.kind)) {
+        const activeDuel = S.room?.paperclip?.duel;
+        const canPickSlot = ev.kind === "duel_pitch" && ev.slot && activeDuel && activeDuel.state === "ready" && activeDuel.duel_id === ev.duel_id;
+        const deltaTag = (ev.added != null || ev.removed != null) ? `<span>+${Number(ev.added || 0)}/-${Number(ev.removed || 0)}</span>` : "";
+        capsuleHtml = `
+          <div class="version-capsule">
+            <span>📦 Versión <code>${esc(verSha.slice(0, 8))}</code></span>${deltaTag}
+            <button type="button" class="capsule-btn" data-sha="${esc(verSha)}" data-file="${esc(ev.file || '')}" onclick="openVersionPreview(this.dataset.sha, this.dataset.file)">👁 Probar en vivo</button>
+            ${canPickSlot ? `<button type="button" class="capsule-btn primary" data-slot="${esc(ev.slot)}" data-duel="${esc(ev.duel_id || '')}" onclick="chooseDuelWinner(this.dataset.slot, this.dataset.duel)">🏆 Elegir Opción ${esc(ev.slot)}</button>` : ""}
+          </div>`;
+      }
+    }
+  }
+
   let checkHtml = "";
   if (isMaster) {
     checkHtml = `<span data-receipt-for="${Number(e.id)}">${receiptBadgeHtml(e.receipt, e.read_by)}</span>`;
@@ -425,6 +459,7 @@ function renderEventHtml(e, grouped = false) {
           ${grouped ? "" : headerHtml}
           ${quoteHtml}
           <div class="bubble-text">${isMine ? renderMarkdown(e.text) : shortMessage(e.text)}</div>
+          ${capsuleHtml}
           ${evidence}
           <div class="bubble-foot">${time}${checkHtml}</div>
           <div class="message-actions">
@@ -469,8 +504,73 @@ function updatePinnedMilestone(r) {
     (visibleEvent ? `<button class="icon-pill" onclick="scrollToEvent(${Number(eventId)})">Ir al mensaje</button>` : "");
 }
 
+function showActiveWorkSpec() {
+  const pc = S.room?.paperclip || {};
+  const ws = pc.active_execution?.work_spec || null;
+  const prop = pc.proposal;
+  const mq = pc.milestone_queue || [];
+  const lines = [];
+  if (ws) {
+    lines.push(`Compilador: MASTER IA (${ws.mode === "master_architect" ? "Arquitecto Astra" : "AST + anclas locales"})`);
+    if (ws.director_summary) lines.push(`Resumen: ${ws.director_summary}`);
+    if (ws.files_scope?.length) lines.push(`Alcance (${ws.files_scope.length}): ${ws.files_scope.join(", ")}`);
+    if (ws.exact_changes?.length) lines.push("\nInstrucciones masticadas:\n- " + ws.exact_changes.join("\n- "));
+  } else if (prop) {
+    lines.push(`Propuesta acordada en ${prop.path}: ${prop.title}`);
+    if (prop.criteria?.length) lines.push("\nCriterios:\n- " + prop.criteria.join("\n- "));
+  } else {
+    lines.push("Sin WorkSpec activo en este instante. Cuando el equipo acuerda un cambio o MASTER IA recibe un encargo, aquí verás las instrucciones exactas que recibe el ejecutor mini.");
+  }
+  if (mq.length) {
+    lines.push("\nCola MilestonePlan preparada por MASTER IA:\n" + mq.map((m, i) => `${i + 1}. [${m.path}] ${m.title}`).join("\n"));
+  }
+  document.getElementById("viewerTitle").textContent = "🧠 WorkSpec · Orden compilada por MASTER IA";
+  document.getElementById("viewerContent").textContent = lines.join("\n");
+  openModal("modalViewer");
+}
+
+function updatePipelineRail(r) {
+  const rail = document.getElementById("pipelineRail");
+  if (!rail) return;
+  if (!r || r.engine !== "paperclip") {
+    rail.hidden = true;
+    return;
+  }
+  rail.hidden = false;
+  const pc = r.paperclip || {};
+  const live = r.live || {};
+  const exec = pc.active_execution;
+  const duel = pc.duel;
+  const hasDebateDone = Boolean((r.events || []).some(e => e.member || e.specialist));
+  const debateActive = Boolean(live.active && ["chat", "advice"].includes(live.phase));
+  const specDone = Boolean(exec?.work_spec || pc.proposal || duel || (pc.milestone_queue || []).length);
+  const codeActive = Boolean((exec && exec.phase === "execute" && (live.active || exec.state === "running")) || (duel && duel.state === "running"));
+  const codeDone = Boolean((exec && (exec.phase === "verify" || exec.phase === "close" || exec.delivery_files?.length)) || (duel && duel.state === "ready") || pc.last_delivery);
+  const qaActive = Boolean(exec && exec.phase === "verify" && (live.active || exec.state === "running"));
+  const qaDone = Boolean((exec && (exec.phase === "close" || exec.approved_sha)) || (duel && duel.state === "ready") || pc.last_delivery);
+  const previewReady = Boolean((duel && duel.state === "ready") || exec?.delivery_files?.length || pc.last_delivery || (pc.version_timeline || []).length);
+  const usd = Number(pc.spend?.usd || r.usage?.cost_usd || 0);
+  const costTxt = usd > 0 ? `$${usd.toFixed(usd < 0.01 ? 4 : 3)}` : "$0.00";
+  const stCls = (active, done) => active ? "active" : done ? "done" : "";
+  const previewLabel = duel && duel.state === "ready" ? `⚔️ Split A/B listo · ${costTxt}` : `👁 Preview · ${costTxt}`;
+  const key = JSON.stringify([debateActive, hasDebateDone, specDone, codeActive, codeDone, qaActive, qaDone, previewReady, previewLabel]);
+  if (rail.dataset.key === key) return;
+  rail.dataset.key = key;
+  rail.innerHTML =
+    `<span class="rail-step ${stCls(debateActive, hasDebateDone)}" title="Conversación ligera del equipo con posturas reales">💬 Debate</span>` +
+    `<span class="rail-arrow">──▶</span>` +
+    `<button type="button" class="rail-step ${stCls(false, specDone)}" onclick="showActiveWorkSpec()" title="Ver WorkSpec masticado por MASTER IA">🧠 WorkSpec</button>` +
+    `<span class="rail-arrow">──▶</span>` +
+    `<span class="rail-step ${stCls(codeActive, codeDone)}" title="Ejecutores rápidos tiran código directo con contexto recortado">⚡ Código Mini</span>` +
+    `<span class="rail-arrow">──▶</span>` +
+    `<span class="rail-step ${stCls(qaActive, qaDone)}" title="Smoke checks deterministas + revisión QA independiente">🛡️ Smoke + QA</span>` +
+    `<span class="rail-arrow">──▶</span>` +
+    `<button type="button" class="rail-step ${stCls(duel?.state === 'ready', previewReady)}" onclick="${duel?.state === 'ready' ? 'openDuelSandbox()' : 'openPreviewTab()'}" title="Abrir vista previa aislada y línea temporal">${esc(previewLabel)}</button>`;
+}
+
 function updateRoomHeader(r) {
   updatePinnedMilestone(r);
+  updatePipelineRail(r);
   const title = document.getElementById("headerTitle");
   title.title = title.textContent = r.name;
   document.getElementById("headerRepo").innerHTML = repoIdentity(r);
@@ -505,6 +605,15 @@ function updateRoomHeader(r) {
   const decision = r.paperclip?.active_execution?.awaiting_master_approval || (!r.paperclip?.active_execution && r.paperclip?.proposal?.important) || a.can_integrate;
   document.getElementById("btnToggleDrawer").className = `hdr-btn${decision ? ' needs-decision' : ''}`;
   document.getElementById("detailsButtonLabel").textContent = decision ? "Tu decisión" : "Detalles";
+  const btnDuel = document.getElementById("btnDuelTop");
+  if (btnDuel) {
+    const duelReady = r.paperclip?.duel?.state === "ready";
+    const duelRunning = r.paperclip?.duel?.state === "running";
+    btnDuel.style.display = r.engine === "paperclip" ? "inline-flex" : "none";
+    btnDuel.disabled = S.workBusy || duelRunning || Boolean(r.paperclip?.active_execution);
+    btnDuel.innerHTML = duelRunning ? "⚔️ <span>Duelo…</span>" : duelReady ? "⚔️ <span>Ver A vs B</span>" : "⚔️ <span>Duelo A/B</span>";
+    btnDuel.onclick = () => duelReady ? openDuelSandbox() : launchDuelFromInput();
+  }
   const btnStop = document.getElementById("btnStopResume");
   const pcChain = r.paperclip?.auto_chain;
   const pcStopVisible = r.engine === "paperclip" && (r.paperclip?.active_execution || pcChain?.active || pcChain?.paused || r.live?.active || r.blocked);
@@ -945,6 +1054,203 @@ function clearPreviewContent() {
   source.textContent = "";
 }
 
+function openPreviewTab() {
+  document.getElementById("infoDrawer").classList.remove("collapsed");
+  document.getElementById("btnToggleDrawer").ariaExpanded = "true";
+  setDetailView("preview");
+  refreshPreview();
+}
+
+function openVersionPreview(sha, preferredPath = "") {
+  if (!sha || !S.room) return;
+  document.getElementById("infoDrawer").classList.remove("collapsed");
+  document.getElementById("btnToggleDrawer").ariaExpanded = "true";
+  setDetailView("preview");
+  refreshPreview({force: true, path: preferredPath || null, pinSha: sha});
+}
+
+function openDuelSandbox() {
+  document.getElementById("infoDrawer").classList.remove("collapsed");
+  document.getElementById("infoDrawer").classList.add("preview-wide");
+  document.getElementById("btnToggleDrawer").ariaExpanded = "true";
+  const expand = document.getElementById("btnExpandPreview");
+  expand.ariaPressed = "true";
+  expand.textContent = "Reducir";
+  setDetailView("preview");
+  renderDuelSandbox(S.room);
+}
+
+async function launchDuelNow(customPrompt = "") {
+  if (!S.room || S.workBusy) return;
+  S.workBusy = true;
+  updateRoomHeader(S.room);
+  try {
+    const res = await api("/api/paperclip/duel/start", {
+      room_id: S.room.id,
+      prompt: customPrompt || "",
+    });
+    if (res.room) S.room = res.room;
+    renderRoom(true);
+    toast("⚔️ Duelo A/B lanzado: dos agentes están construyendo sus propuestas");
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    S.workBusy = false;
+    if (S.room) updateRoomHeader(S.room);
+  }
+}
+
+function launchDuelFromInput() {
+  const inp = document.getElementById("msgInput");
+  const txt = (inp?.value || "").trim();
+  if (txt && inp) {
+    inp.value = "";
+    autoGrow(inp);
+  }
+  launchDuelNow(txt);
+}
+
+async function chooseDuelWinner(slot, duelId = "") {
+  if (!S.room || S.workBusy) return;
+  S.workBusy = true;
+  try {
+    const res = await api("/api/paperclip/duel/choose", {
+      room_id: S.room.id,
+      slot,
+      duel_id: duelId,
+    });
+    if (res.room) S.room = res.room;
+    if (S.preview) S.preview.pinSha = "";
+    renderRoom(true);
+    refreshPreview({force: true, pinSha: ""});
+    toast(`🏆 Opción ${slot} integrada en la rama principal`);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    S.workBusy = false;
+  }
+}
+
+async function discardActiveDuel(duelId = "") {
+  if (!S.room || S.workBusy) return;
+  S.workBusy = true;
+  try {
+    const res = await api("/api/paperclip/duel/discard", {
+      room_id: S.room.id,
+      duel_id: duelId,
+    });
+    if (res.room) S.room = res.room;
+    renderRoom(false);
+    toast("Duelo A/B archivado");
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    S.workBusy = false;
+  }
+}
+
+async function renderDuelSandbox(r) {
+  const box = document.getElementById("duelSandboxBox");
+  if (!box) return;
+  const duel = r?.paperclip?.duel;
+  if (!duel || !["running", "ready"].includes(duel.state)) {
+    box.hidden = true;
+    box.innerHTML = "";
+    box.dataset.key = "";
+    return;
+  }
+  box.hidden = false;
+  const sig = JSON.stringify([duel.duel_id, duel.state, (duel.contenders || []).map(c => [c.slot, c.sha, c.error])]);
+  if (box.dataset.key === sig) return;
+  box.dataset.key = sig;
+
+  const colsHtml = (duel.contenders || []).map(c => {
+    const ready = Boolean(c.sha && c.smoke_ok);
+    const cost = Number(c.cost_usd || 0) > 0 ? `$${Number(c.cost_usd).toFixed(4)}` : "$0";
+    return `
+      <div class="duel-col">
+        <div class="duel-col-head">
+          <span>${esc(c.label || ("Opción " + c.slot))}</span>
+          <code>${esc((c.sha || "").slice(0, 8) || (duel.state === "running" ? "..." : "fallo"))}</code>
+        </div>
+        <div class="work-note">${esc(c.pitch || c.approach || "")}</div>
+        <div class="duel-metrics">
+          <span>👤 @${esc(c.agent || "")}</span>
+          ${ready ? `<span>+${Number(c.added || 0)}/-${Number(c.removed || 0)}</span><span>✅ Smoke OK</span>` : ""}
+          <span>${cost}</span>
+        </div>
+        <div id="duelSlotBody-${esc(c.slot)}">
+          ${c.error ? `<p class="work-note">${esc(c.error)}</p>` : `<p class="work-note">Preparando vista previa…</p>`}
+        </div>
+        ${ready && duel.state === "ready" ? `
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto">
+            <button type="button" class="capsule-btn primary" data-slot="${esc(c.slot)}" data-duel="${esc(duel.duel_id)}" onclick="chooseDuelWinner(this.dataset.slot, this.dataset.duel)">🏆 Elegir Opción ${esc(c.slot)}</button>
+            <button type="button" class="capsule-btn" data-sha="${esc(c.sha)}" data-file="${esc(c.path || '')}" onclick="openVersionPreview(this.dataset.sha, this.dataset.file)">Ver pantalla completa</button>
+          </div>` : ""}
+      </div>`;
+  }).join("");
+
+  box.innerHTML = `
+    <div class="duel-sandbox-head">
+      <strong>⚔️ Split Sandbox · ${esc(duel.title || "Duelo A/B en vivo")}</strong>
+      <button type="button" class="icon-pill" data-duel="${esc(duel.duel_id)}" onclick="discardActiveDuel(this.dataset.duel)">Archivar</button>
+    </div>
+    <div class="duel-grid">${colsHtml || `<p class="work-note">Construyendo variantes A y B en ramas aisladas…</p>`}</div>`;
+
+  for (const c of (duel.contenders || [])) {
+    if (!c.sha || c.error) continue;
+    try {
+      const cat = await api(`/api/preview?${new URLSearchParams({room_id: r.id, pin_sha: c.sha})}`);
+      const targetPath = cat.entry || c.path || cat.files?.[0]?.path;
+      const slotEl = document.getElementById(`duelSlotBody-${c.slot}`);
+      if (!slotEl || !targetPath) continue;
+      const page = await api(`/api/preview?${new URLSearchParams({room_id: r.id, pin_sha: c.sha, path: targetPath})}`);
+      if (page.html !== undefined) {
+        slotEl.innerHTML = `<iframe class="duel-frame" title="Duelo ${esc(c.slot)}" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>`;
+        const iframe = slotEl.querySelector("iframe");
+        if (iframe) iframe.srcdoc = page.html;
+      } else {
+        slotEl.innerHTML = `<pre class="diff-box duel-code">${esc((page.text || "").slice(0, 2600))}</pre>`;
+      }
+    } catch (err) {
+      const slotEl = document.getElementById(`duelSlotBody-${c.slot}`);
+      if (slotEl) slotEl.innerHTML = `<p class="work-note">${esc(err.message)}</p>`;
+    }
+  }
+}
+
+function selectTimelineIndex(idxStr) {
+  const tl = S.room?.paperclip?.version_timeline || [];
+  const idx = Number(idxStr);
+  const item = tl[idx];
+  if (!item) return;
+  const isLatest = idx === tl.length - 1 && item.origin !== "history";
+  refreshPreview({force: true, path: item.path || null, pinSha: isLatest ? "" : item.sha});
+}
+
+function renderPreviewTimeline(r) {
+  const bar = document.getElementById("previewTimelineBar");
+  if (!bar) return;
+  const tl = r?.paperclip?.version_timeline || [];
+  if (tl.length < 1) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  bar.hidden = false;
+  const activeSha = S.preview?.pinSha || S.preview?.sha || tl[tl.length - 1]?.sha || "";
+  let curIdx = tl.findIndex(item => item.sha === activeSha);
+  if (curIdx < 0) curIdx = tl.length - 1;
+  const cur = tl[curIdx];
+  const pinned = Boolean(S.preview?.pinSha);
+  bar.innerHTML = `
+    <div class="preview-timeline-top">
+      <span>⏱️ <strong>${esc(cur.version)}</strong> · ${esc(cur.title.slice(0, 44))} <code>${esc(cur.sha.slice(0, 8))}</code></span>
+      ${pinned ? `<button type="button" class="capsule-btn" onclick="refreshPreview({force:true,pinSha:''})">Volver a actual</button>` : `<span style="color:var(--muted)">${tl.length} versión${tl.length === 1 ? "" : "es"}</span>`}
+    </div>
+    ${tl.length > 1 ? `<input type="range" min="0" max="${tl.length - 1}" value="${curIdx}" aria-label="Viajar por versiones entregadas" oninput="selectTimelineIndex(this.value)">` : ""}`;
+}
+
 function openPreviewFile(path) {
   document.getElementById("infoDrawer").classList.remove("collapsed");
   document.getElementById("btnToggleDrawer").ariaExpanded = "true";
@@ -952,28 +1258,33 @@ function openPreviewFile(path) {
   refreshPreview({path});
 }
 
-async function refreshPreview({force = false, path = null} = {}) {
+async function refreshPreview({force = false, path = null, pinSha = undefined} = {}) {
   const room = S.room?.id;
-  if (!room || S.detailView !== "preview" || document.getElementById("infoDrawer").classList.contains("collapsed")) return;
+  if (!room || S.detailView !== "preview") return;
+  const drawerEl = document.getElementById("infoDrawer");
+  if (drawerEl.classList?.contains && drawerEl.classList.contains("collapsed")) return;
+  renderDuelSandbox(S.room);
   const status = document.getElementById("previewStatus");
   if (S.preview?.room !== room) {
-    S.preview = {room, sha:"", origin:"", files:[], path:null, request:0};
+    S.preview = {room, sha:"", origin:"", pinSha:"", files:[], path:null, request:0};
     clearPreviewContent();
     document.getElementById("previewSearch").value = "";
     document.getElementById("previewVersion").textContent = "Archivos versionados";
     renderPreviewFiles();
   }
   const p = S.preview;
-  if (p.busy && !force && !path) return;
+  if (pinSha !== undefined) p.pinSha = pinSha || "";
+  if (p.busy && !force && !path && pinSha === undefined) return;
   const request = ++p.request;
   const current = () => S.preview === p && S.room?.id === room && p.request === request;
-  const query = (params = {}) => `/api/preview?${new URLSearchParams({room_id:room, ...params})}`;
+  const query = (params = {}) => `/api/preview?${new URLSearchParams({room_id:room, ...(p.pinSha ? {pin_sha:p.pinSha} : {}), ...params})}`;
   p.busy = true;
   if (!p.sha || path || force) status.textContent = "Cargando…";
   try {
     const catalog = await api(query({revision:force ? "" : p.sha, origin:p.origin}));
     if (!current()) return;
     if (catalog.unchanged && !path && !force) {
+      renderPreviewTimeline(S.room);
       if (p.error) status.textContent = p.error;
       return;
     }
@@ -982,10 +1293,12 @@ async function refreshPreview({force = false, path = null} = {}) {
       p.sha = catalog.sha;
       p.origin = catalog.origin;
       p.path = p.selected && p.files.some(f => f.path === p.path) ? p.path : (catalog.entry || p.files[0]?.path || null);
-      document.getElementById("previewVersion").textContent = `${p.origin === 'delivery' ? 'Entrega en revisión' : 'Rama de destino'} · ${p.sha.slice(0,10)}`;
+      const originLbl = p.origin === "pinned" ? "Versión histórica/duelo" : p.origin === "delivery" ? "Entrega en revisión" : "Rama de destino";
+      document.getElementById("previewVersion").textContent = `${originLbl} · ${p.sha.slice(0,10)}`;
     }
     if (path && p.files.some(f => f.path === path)) { p.path = path; p.selected = true; }
     renderPreviewFiles();
+    renderPreviewTimeline(S.room);
     clearPreviewContent();
     p.error = "";
     if (!p.path) { status.textContent = "La revisión no contiene archivos de texto admitidos."; return; }
@@ -1024,6 +1337,7 @@ function renderDrawer(r) {
     document.getElementById("btnToggleDrawer").ariaExpanded = "true";
   }
   S.decisionPanelKey = decisionKey;
+  if (S.detailView === "preview") renderDuelSandbox(r);
   setDetailView(S.detailView);
   document.getElementById("recentActivity").innerHTML = (r.events || []).slice(-6).reverse().map(e =>
     `<li><time>${fmtTime(e.at)}</time><strong>${esc(e.author)}</strong><p>${esc(e.text.split("\n")[0].slice(0,110))}</p></li>`
@@ -2217,7 +2531,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     item.onclick = async () => {
       closeMenus();
       const act = item.dataset.act;
-      if (act === "attach-file") {
+      if (act === "duel-ab") {
+        launchDuelFromInput();
+      } else if (act === "fire-test" && S.room) {
+        inp.value = "¿Es útil esta app de verdad? Comparadla con la alternativa más sencilla o no usarla. Si no aporta valor, decidlo.";
+        sendMessage();
+      } else if (act === "attach-file") {
         inp.value += (inp.value && !inp.value.endsWith(" ") ? " #" : "#");
         inp.focus(); updateAutocomplete();
       } else if (act === "team-round") {

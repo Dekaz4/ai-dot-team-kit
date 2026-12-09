@@ -17,7 +17,7 @@ python -B demo.py
 python -B -m dotchat
 ```
 
-La demo utiliza un repositorio temporal. Para trabajar con un repositorio propio, consulta la sección de incorporación y vincúlalo desde el chat. El motor portátil incluido es la versión 1.1.1.
+La demo utiliza un repositorio temporal. Para trabajar con un repositorio propio, consulta la sección de incorporación y vincúlalo desde el chat. El motor portátil incluido es la versión 1.2.0.
 
 ## Chat de escritorio
 

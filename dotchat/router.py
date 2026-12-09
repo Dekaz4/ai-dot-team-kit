@@ -252,6 +252,7 @@ def select_route(
     task_needs=(),
     finding_rule=None,
     limit_output=1800,
+    has_work_spec=False,
 ):
     """Decide model tier, candidate models, history window, completion cap and reasoning effort."""
     pol = role_policy(profile)
@@ -285,11 +286,14 @@ def select_route(
                 tier, effort, reason = "mini", "low", "Auto · comparación de mejoras"
         cap = consultation_output_cap(provider, consult_step, candidate_count)
     elif phase == "execute":
-        complex_edit = advanced if is_openai else rejections > 0 or source_len > 16000
-        if complex_edit:
-            tier, cap, effort, hist, reason = "flagship", 4096, "medium", 14, "Auto · entrega compleja"
+        if has_work_spec and rejections == 0 and not bool(_HIGH_IMPACT.intersection((*task_needs, profile))):
+            tier, cap, effort, hist, reason = "mini", 3200, "low", 4, "Auto · ejecución guiada por WorkSpec"
         else:
-            tier, cap, effort, hist, reason = "mini", 3000, "low", 10, "Auto · edición código"
+            complex_edit = advanced if is_openai else rejections > 0 or source_len > 16000
+            if complex_edit:
+                tier, cap, effort, hist, reason = "flagship", 4096, "medium", 14, "Auto · entrega compleja"
+            else:
+                tier, cap, effort, hist, reason = "mini", 3000, "low", 10, "Auto · edición código"
     elif phase == "verify":
         complex_review = advanced if is_openai else diff_len > 2800 or rejections > 0 or profile in ("security", "architecture")
         if complex_review:

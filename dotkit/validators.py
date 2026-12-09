@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 
 from .config import check
@@ -88,19 +89,127 @@ def read_blob(repo, sha, path):
     return run_git(repo, "cat-file", "blob", sha + ":" + path, raw=True).decode("utf-8")
 
 
-def apply_structured_edits(base_code, edits):
+def _ast_symbol_span(code, symbol):
+    """Locate a unique function or class line span (0-based start, end) in Python source."""
+    if not symbol or not isinstance(symbol, str):
+        return None
+    target = symbol.strip().split(".")[-1]
+    if not target:
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    matches = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == target:
+            start = int(getattr(node, "lineno", 0) or 0)
+            end = int(getattr(node, "end_lineno", 0) or 0)
+            if start and node.decorator_list:
+                dec_lines = [int(getattr(d, "lineno", start) or start) for d in node.decorator_list]
+                if dec_lines:
+                    start = min([start, *dec_lines])
+            if start and end and end >= start:
+                matches.append((start - 1, end))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _reindent_block(repl_text, target_indent, newline):
+    dedented = textwrap.dedent(repl_text.replace("\r\n", "\n").replace("\r", "\n"))
+    out = []
+    for ln in dedented.split("\n"):
+        out.append((target_indent + ln) if ln.strip() else "")
+    return newline.join(out)
+
+
+def _fuzzy_replace_once(updated, needle, repl, *, symbol="", is_python=False):
+    """Deterministic 4-stage patch matcher: exact -> line/CRLF-normalized -> re-indented unique block -> AST symbol."""
+    if needle and needle in updated:
+        check(updated.count(needle) == 1, "El bloque search aparece más de una vez; indica contexto único")
+        return updated.replace(needle, repl, 1)
+
+    nl = "\r\n" if "\r\n" in updated else "\n"
+    has_trailing_nl = updated.endswith(("\n", "\r\n"))
+    src_lines = updated.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if has_trailing_nl and src_lines and src_lines[-1] == "":
+        src_lines = src_lines[:-1]
+
+    if needle:
+        needle_norm = needle.replace("\r\n", "\n").replace("\r", "\n")
+        if needle_norm.endswith("\n"):
+            needle_norm = needle_norm[:-1]
+        n_lines = needle_norm.split("\n")
+        k = len(n_lines)
+
+        # Stage 2: CRLF + trailing horizontal whitespace tolerant unique match
+        if k > 0 and k <= len(src_lines):
+            n_rstripped = [ln.rstrip(" \t") for ln in n_lines]
+            if any(n_rstripped):
+                hits = [
+                    i for i in range(len(src_lines) - k + 1)
+                    if [src_lines[i + j].rstrip(" \t") for j in range(k)] == n_rstripped
+                ]
+                check(len(hits) <= 1, "El bloque search aparece más de una vez; indica contexto único")
+                if len(hits) == 1:
+                    idx = hits[0]
+                    rep_norm = repl.replace("\r\n", "\n").replace("\r", "\n")
+                    if rep_norm.endswith("\n") and not needle.endswith(("\n", "\r\n")):
+                        rep_norm = rep_norm[:-1]
+                    rep_lines = rep_norm.split("\n")
+                    merged = src_lines[:idx] + rep_lines + src_lines[idx + k:]
+                    return nl.join(merged) + (nl if has_trailing_nl else "")
+
+        # Stage 3: Indentation-tolerant unique block match with automatic re-indentation
+        non_empty = [ln for ln in n_lines if ln.strip()]
+        if k > 0 and k <= len(src_lines) and (len(non_empty) >= 2 or (len(non_empty) == 1 and len(non_empty[0].strip()) >= 12)):
+            n_dedent = [ln.rstrip(" \t") for ln in textwrap.dedent("\n".join(n_lines)).split("\n")]
+            ind_hits = []
+            for i in range(len(src_lines) - k + 1):
+                window = src_lines[i:i + k]
+                w_dedent = [ln.rstrip(" \t") for ln in textwrap.dedent("\n".join(window)).split("\n")]
+                if w_dedent == n_dedent:
+                    ind_hits.append(i)
+            check(len(ind_hits) <= 1, "El bloque search aparece más de una vez; indica contexto único")
+            if len(ind_hits) == 1:
+                idx = ind_hits[0]
+                window = src_lines[idx:idx + k]
+                first_real = next((ln for ln in window if ln.strip()), "")
+                base_indent = first_real[:len(first_real) - len(first_real.lstrip(" \t"))]
+                rep_clean = repl.replace("\r\n", "\n").replace("\r", "\n")
+                if rep_clean.endswith("\n"):
+                    rep_clean = rep_clean[:-1]
+                reindented = _reindent_block(rep_clean, base_indent, "\n").split("\n")
+                merged = src_lines[:idx] + reindented + src_lines[idx + k:]
+                return nl.join(merged) + (nl if has_trailing_nl else "")
+
+    # Stage 4: Explicit Python AST symbol anchor when symbol is explicitly provided and unique
+    if is_python and symbol:
+        span = _ast_symbol_span(updated, symbol)
+        if span is not None:
+            s_idx, e_idx = span
+            window = src_lines[s_idx:e_idx]
+            first_real = next((ln for ln in window if ln.strip()), "")
+            base_indent = first_real[:len(first_real) - len(first_real.lstrip(" \t"))]
+            rep_clean = repl.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+            reindented = _reindent_block(rep_clean, base_indent, "\n").split("\n")
+            merged = src_lines[:s_idx] + reindented + src_lines[e_idx:]
+            return nl.join(merged) + (nl if has_trailing_nl else "")
+
+    raise ValueError("Un bloque search no coincide exactamente con la versión base del archivo")
+
+
+def apply_structured_edits(base_code, edits, *, is_python=False):
     check(isinstance(edits, list) and bool(edits), "Lista de bloques de edición vacía")
     updated = base_code
     for item in edits:
-        check(isinstance(item, dict) and "search" in item and "replace" in item,
+        check(isinstance(item, dict) and ("replace" in item) and ("search" in item or (is_python and item.get("symbol"))),
               "Cada edición requiere campos search y replace")
-        needle = str(item["search"])
+        needle = str(item.get("search") or "")
         repl = str(item["replace"])
-        check(bool(needle) and needle in updated,
+        sym = str(item.get("symbol") or "").strip()
+        check(bool(needle) or bool(sym),
               "Un bloque search no coincide exactamente con la versión base del archivo")
-        check(updated.count(needle) == 1,
-              "El bloque search aparece más de una vez; indica contexto único")
-        updated = updated.replace(needle, repl, 1)
+        updated = _fuzzy_replace_once(updated, needle, repl, symbol=sym, is_python=is_python)
     return updated
 
 
@@ -150,7 +259,7 @@ def _normalize_change(repo, parent_sha, base_sha, item, scope, *, default_path=N
     else:
         base_code = read_blob(repo, parent_sha, path)
     if edits is not None and content is None:
-        new_code = apply_structured_edits(base_code, edits)
+        new_code = apply_structured_edits(base_code, edits, is_python=path.endswith((".py", ".pyw")))
     elif isinstance(content, str):
         new_code = content
     else:
@@ -216,7 +325,7 @@ def apply_isolated_patch(
     return result
 
 
-def run_smoke_checks(repo, sha, paths, *, timeout=20):
+def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None):
     check(isinstance(sha, str) and bool(SHA.fullmatch(sha)), "SHA invalido para smoke checks")
     paths = [str(p).strip().replace("\\", "/") for p in (paths or []) if str(p).strip()]
     if not paths:
@@ -264,6 +373,20 @@ def run_smoke_checks(repo, sha, paths, *, timeout=20):
                 else:
                     full.read_text(encoding="utf-8")
                     results.append(f"utf8:{path}")
+            for tpath in [str(tp).strip().replace("\\", "/") for tp in (focal_tests or []) if str(tp).strip()][:2]:
+                if valid_scope_path(tpath) and (wt / tpath).is_file():
+                    env = {
+                        k: v for k, v in os.environ.items()
+                        if k.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "LANG", "TEMP", "TMP", "HOME", "USERPROFILE", "PATHEXT"}
+                    }
+                    env["PYTHONDONTWRITEBYTECODE"] = "1"
+                    proc = subprocess.run([sys.executable, "-m", "unittest", tpath], cwd=str(wt), env=env,
+                                          stdin=subprocess.DEVNULL, capture_output=True, timeout=min(timeout, 12),
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    if proc.returncode != 0:
+                        out = ((proc.stdout or b"") + b"\n" + (proc.stderr or b"")).decode("utf-8", "replace").strip()[-1200:]
+                        return dict(ok=False, tested=True, summary=f"Test unitario focal falló ({tpath}): corrígelo antes de revisión.", stdout=out)
+                    results.append(f"unittest:{tpath}")
         except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
             return dict(ok=False, tested=True, summary=f"No se pudo completar el smoke check: {str(exc)[:240]}")
         finally:

@@ -227,6 +227,24 @@ class ChatBackend:
                     "text": "",
                     "run_id": active_run.get("run_id", ""),
                 }
+            duel_live = pc.get("active_duel")
+            if isinstance(duel_live, dict) and duel_live.get("state") == "running":
+                return {
+                    "active": True,
+                    "agent": "MASTER IA",
+                    "name": "Duelo A/B",
+                    "member": "master-ia",
+                    "profile": "Duelo en vivo",
+                    "phase": "duel",
+                    "stage": "construyendo variantes A y B…",
+                    "avatar": "⚔️",
+                    "color": "#f59e0b",
+                    "reply": None,
+                    "provider": "hermes",
+                    "model": "auto",
+                    "text": "",
+                    "run_id": duel_live.get("duel_id", ""),
+                }
             return {"active": False}
         return self.sv.live_state(room)
 
@@ -372,6 +390,7 @@ class ChatBackend:
                                     request_id=f"auto-chain-{followup['event_id']}",
                                     team_discussion=True,
                                     allow_auto_execute=True,
+                                    max_hops=followup.get("max_hops"),
                                 )
                 elif mode == "sync":
                     if room.engine() == "paperclip" and room.engine_idle_check()[0]:
@@ -1222,7 +1241,8 @@ def make_handler(backend, html_renderer):
                     return self._json(preview.preview_data(room, target,
                                                           revision=qs.get("revision", [""])[0],
                                                           origin=qs.get("origin", [""])[0],
-                                                          path=qs.get("path", [""])[0]))
+                                                          path=qs.get("path", [""])[0],
+                                                          pin_sha=qs.get("pin_sha", [""])[0]))
                 self._json({"error": "Ruta no encontrada"}, HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._json({"error": str(exc)[:300]}, HTTPStatus.BAD_REQUEST)
@@ -1737,6 +1757,56 @@ def make_handler(backend, html_renderer):
                         res = paperclip_engine.cleanup_orphan_agents(backend.db)
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"cleanup": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/duel/start":
+                        if room.engine() != "paperclip":
+                            room.set_engine("paperclip", explicit=True)
+                            backend._maybe_autostart_services()
+                        prompt_txt = (body.get("prompt") or "").strip()
+                        req_path = (body.get("path") or "").strip()
+                        extra_p = body.get("extra_paths") if isinstance(body.get("extra_paths"), list) else []
+                        if body.get("sync") is True:
+                            res = paperclip_engine.run_duel(
+                                room,
+                                prompt=prompt_txt,
+                                path=req_path,
+                                extra_paths=extra_p,
+                                on_progress=lambda: backend.broadcast("room_update", {"room_id": room.id}),
+                            )
+                            backend.broadcast("room_update", {"room_id": room.id})
+                            return self._json({"result": res, "room": backend.serialize_room(room)})
+                        msg_id = room.human(prompt_txt or "⚔️ Lanza un Duelo A/B con dos enfoques del equipo")
+                        def _duel_job(r=room, pt=prompt_txt, rp=req_path, ep=extra_p, mid=msg_id):
+                            try:
+                                paperclip_engine.run_duel(
+                                    r,
+                                    prompt=pt,
+                                    path=rp,
+                                    extra_paths=ep,
+                                    message_id=mid,
+                                    on_progress=lambda: backend.broadcast("room_update", {"room_id": r.id}),
+                                )
+                            except Exception as exc:
+                                r.event("Sistema", f"No se pudo completar el Duelo A/B: {str(exc)[:220]}", technical=True, engine="paperclip")
+                            finally:
+                                backend.broadcast("room_update", {"room_id": r.id})
+                        backend._enqueue_room_job(room.id, _duel_job)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"started": True, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/duel/choose":
+                        res = paperclip_engine.choose_duel_winner(
+                            room,
+                            slot=body["slot"],
+                            duel_id=body.get("duel_id", ""),
+                            origin_channel="master",
+                        )
+                        if room.d.get("github_deliveries"):
+                            backend._flush_github_deliveries_sync(room)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
+                    elif p == "/api/paperclip/duel/discard":
+                        res = paperclip_engine.discard_duel(room, duel_id=body.get("duel_id", ""))
+                        backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/pairing":
                         res = paperclip_engine.configure_external_pairing(
                             room,

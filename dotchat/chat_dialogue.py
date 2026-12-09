@@ -470,14 +470,77 @@ def parse_dialogue_response(raw_text, repo_files=None):
     if isinstance(parsed.get("proposal"), dict):
         prop = dict(parsed["proposal"])
         p_path = str(prop.get("path") or "").strip().lstrip("./")
-        if repo_files and p_path:
-            matched = detect_mentioned_file(p_path, repo_files)
-            prop["path"] = matched or p_path
+        raw_paths = prop.get("paths") if isinstance(prop.get("paths"), list) else []
+        norm_paths = []
+        for candidate in ([p_path] if p_path else []) + [str(x or "").strip().lstrip("./") for x in (raw_paths or [])]:
+            if not candidate:
+                continue
+            matched = detect_mentioned_file(candidate, repo_files) if repo_files else None
+            final_p = matched or candidate
+            if final_p and final_p not in norm_paths:
+                norm_paths.append(final_p)
+        if norm_paths:
+            prop["path"] = norm_paths[0]
+            prop["paths"] = norm_paths[:5]
+        elif p_path:
+            prop["path"] = p_path
         result["proposal"] = prop
     stance = str(parsed.get("stance") or "").strip().lower()
-    if stance in ("agree", "refine", "need_file", "reject"):
+    if stance in ("agree", "refine", "need_file", "reject", "disagree", "alternative"):
         result["stance"] = stance
     return result
+
+
+def extract_duel_candidates(replies, inspected_paths, repo_files):
+    """Detect when two teammates defend distinct concrete approaches worthy of a live A/B Duel."""
+    if not replies or len(replies) < 2:
+        return None
+    valid_pool = set(p for p in (repo_files or inspected_paths or []) if valid_scope_path(p))
+    candidates = []
+    seen_agents = set()
+    for r in replies:
+        if r.get("stance") == "need_file" or r.get("specialist"):
+            continue
+        agent = str(r.get("agent") or "").strip()
+        if not agent or agent.casefold() in seen_agents:
+            continue
+        prop = r.get("proposal") if isinstance(r.get("proposal"), dict) else {}
+        path = prop.get("path") if prop.get("path") in valid_pool else detect_mentioned_file(r.get("text") or "", list(valid_pool))
+        goal = str(prop.get("goal") or "").strip()
+        stance = (r.get("stance") or "").lower()
+        is_counter = stance in ("disagree", "alternative", "reject", "refine")
+        if path and (goal or (is_counter and len((r.get("text") or "").strip()) >= 20)):
+            summary = goal or (r.get("text") or "").strip().splitlines()[0][:180]
+            paths = [p for p in (prop.get("paths") or [path]) if p in valid_pool][:5] or [path]
+            candidates.append({
+                "agent": agent,
+                "path": path,
+                "paths": paths,
+                "goal": summary[:200],
+                "stance": stance,
+                "event_id": r.get("event_id"),
+            })
+            seen_agents.add(agent.casefold())
+    if len(candidates) < 2:
+        return None
+    a, b = candidates[0], candidates[1]
+    has_real_split = (
+        b["stance"] in ("disagree", "alternative", "reject")
+        or (a["goal"].casefold() != b["goal"].casefold() and b["stance"] != "agree")
+    )
+    if not has_real_split:
+        return None
+    shared_paths = []
+    for p in [*a["paths"], *b["paths"]]:
+        if p not in shared_paths:
+            shared_paths.append(p)
+    return {
+        "title": f"Duelo A/B en {a['path']}: {a['agent']} vs {b['agent']}",
+        "path": a["path"],
+        "paths": shared_paths[:5],
+        "option_a": a,
+        "option_b": b,
+    }
 
 
 def extract_consensus(replies, inspected_paths, repo_files):
@@ -497,7 +560,7 @@ def extract_consensus(replies, inspected_paths, repo_files):
     last_rev = rev_replies[-1]
     rev_stance = (last_rev.get("stance") or "").lower()
     rev_text = (last_rev.get("text") or "").strip()
-    rev_blocks = rev_stance in ("reject", "need_file") or rev_text.lstrip().upper().startswith("[REVISAR]")
+    rev_blocks = rev_stance in ("reject", "need_file", "disagree", "alternative") or rev_text.lstrip().upper().startswith("[REVISAR]")
 
     if not non_rev_replies:
         return {"agreed": False, "needs_refine": False, "path": "", "title": "", "criteria": []}
@@ -542,10 +605,16 @@ def extract_consensus(replies, inspected_paths, repo_files):
                 f"Aplicar los cambios prioritarios acordados sobre {prop_path}",
                 "Mantener intacto el contenido ajeno al encargo y pasar validación independiente",
             ]
+        valid_repo = set(p for p in (repo_files or inspected) if valid_scope_path(p))
+        extra_paths = [
+            p for p in ((prop_obj.get("paths") if isinstance(prop_obj, dict) else None) or [])
+            if p != prop_path and p in valid_repo
+        ][:4]
         return {
             "agreed": True,
             "needs_refine": False,
             "path": prop_path,
+            "extra_paths": extra_paths,
             "title": prop_title,
             "criteria": criteria,
             "based_on": last_rev.get("event_id"),

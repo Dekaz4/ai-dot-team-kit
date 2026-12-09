@@ -4,7 +4,7 @@ import re
 import time
 
 from dotkit.validators import valid_scope_path
-from . import chat_dialogue, ideation, ideation_flow, memory, teams
+from . import chat_dialogue, ideation, ideation_flow, memory, teams, workspec
 from .store import check
 
 ORCHESTRATOR_NAME = "MASTER IA"
@@ -27,7 +27,8 @@ _PROCEED_RE = re.compile(
 _AUTONOMOUS_ACTION_RE = re.compile(
     r"(?i)\b(?:busca mejoras|mejora(?:r|lo|s)?|arregla(?:r|lo)?|corrige|corregir|"
     r"actualiza(?:r|lo)?|optimiza(?:r|lo)?|a[ñn]ade|a[ñn]adir|implementa(?:r|lo)?|"
-    r"aplica(?:r|lo)?|limpia(?:r|lo)?|refactoriza(?:r)?)\b"
+    r"aplica(?:r|lo)?|limpia(?:r|lo)?|refactoriza(?:r)?|normaliza(?:r|lo)?|"
+    r"cambia(?:r|lo)?|modifica(?:r|lo)?|ajusta(?:r|lo)?|crea(?:r|lo)?)\b"
 )
 _PURE_QUESTION_RE = re.compile(
     r"(?i)^\s*¿?(?:c[oó]mo|d[oó]nde|por qu[eé]|cu[aá]l(?:es)?|qu[eé] hace|qu[eé] pasa|expl[ií]came)\b"
@@ -41,6 +42,11 @@ _UTILITY_RE = re.compile(
     r"aporta (?:algun )?valor)\b"
 )
 _BARE_IMPROVEMENT_RE = re.compile(r"(?:@(?:equipo|master_ia|master-ia)[,: ]+)?busca(?:d)? mejoras[.!? ]*")
+_DUEL_CMD_RE = re.compile(
+    r"(?i)\b(?:duelo(?:\s+a/?b)?|compara(?:d|r)?\s+(?:2|dos)\s+(?:enfoques|propuestas|opciones)|"
+    r"que\s+cada\s+uno\s+(?:construya|haga|implemente)\s+su\s+(?:propuesta|enfoque|versi[oó]n)|"
+    r"lanza(?:r)?\s+(?:el\s+)?duelo)\b"
+)
 
 
 def _utility_question(text, project):
@@ -139,6 +145,10 @@ def review_product_utility(room, text, *, message_id, on_progress=None, on_delta
     return {"orchestrated": True, "action": "product_review", "event_id": event, "result": conclusion}
 
 
+def m_hash_in_text(text):
+    return [m for m in re.findall(r"#([^\s#,;:()\[\]`\"']+)", text or "") if valid_scope_path(m.rstrip("."))]
+
+
 def is_proceed_command(text):
     return bool(_PROCEED_RE.match((text or "").strip()))
 
@@ -173,7 +183,7 @@ def use_master_reply(room, text, message_id):
     if re.search(r"(?i)(?<![\w@])@(?:equipo|team|todos)\b", text or ""):
         return False
     # Actionable continuation or improvement requests must trigger execution/team discussion, not a prose essay.
-    if is_proceed_command(clean):
+    if is_proceed_command(clean) or _DUEL_CMD_RE.search(clean):
         return False
     if _AUTONOMOUS_ACTION_RE.search(clean) and not _PURE_QUESTION_RE.search(clean) and not clean.lstrip().startswith("¿"):
         return False
@@ -376,6 +386,19 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
 
     pc = engine._pc(room)
     clean = (text or "").strip()
+    if _DUEL_CMD_RE.search(clean):
+        from . import duel
+        goal_txt = re.sub(r"(?i)^@?master[\s_-]*ia[,:\s]*", "", clean).strip()
+        offer = pc.get("duel_offer") if not m_hash_in_text(clean) else None
+        return duel.run_duel(
+            room,
+            prompt=goal_txt,
+            duel_offer=offer,
+            message_id=message_id,
+            on_progress=on_progress,
+            paperclip_client=paperclip_client,
+            hermes_client=hermes_client,
+        )
     utility = _utility_request(room, clean, message_id) if origin_channel == "master" else None
     if utility:
         return review_product_utility(room, utility, message_id=message_id, on_progress=on_progress, on_delta=on_delta,
@@ -523,25 +546,31 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
                 hermes_client=hermes_client,
             )
 
-    # 5. Target file + objective from #file, last_proposal, or recent thread
+    # 5. Target file(s) + objective + MASTER IA WorkSpec from #file, last_proposal, or recent thread
     repo_files = engine._repo_tracked_files(room)
     proposal = pc.get("last_proposal") or {}
     target_path = ""
+    extra_paths = []
     title = ""
     criteria = []
     expected_base = None
+    compiled_spec = None
+    hash_paths = m_hash_in_text(clean)
 
-    if m_hash and valid_scope_path(m_hash.group(1)):
-        target_path = m_hash.group(1)
+    if hash_paths:
+        target_path = hash_paths[0]
+        extra_paths = [p for p in hash_paths[1:5] if p != target_path]
         goal = re.sub(r"#[^\s#]+", "", clean).strip()
         goal = re.sub(r"(?i)^@?master[\s_-]*ia[,:\s]*", "", goal).strip()
         title = goal[:240] or f"Mejora acotada en {target_path}"
         criteria = [title]
     elif is_proceed and proposal.get("path") and valid_scope_path(proposal["path"]):
         target_path = proposal["path"]
+        extra_paths = [p for p in (proposal.get("extra_paths") or []) if valid_scope_path(p) and p != target_path][:4]
         expected_base = proposal.get("revision")
         title = proposal.get("title") or f"Aplicar mejora acordada en {target_path}"
         criteria = list(proposal.get("criteria") or [title])
+        compiled_spec = proposal.get("work_spec")
     else:
         target_path = engine._detect_mentioned_file(clean, repo_files)
         goal = re.sub(r"(?i)^@?master[\s_-]*ia[,:\s]*", "", clean).strip()
@@ -565,11 +594,29 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
         )
         return {"orchestrated": True, "action": "needs_file"}
 
+    all_scope = [target_path, *extra_paths]
+    if compiled_spec is None and mentions_orch and not is_proceed and (len(all_scope) > 1 or len(clean) > 65):
+        compiled_spec = workspec.compile_work_spec_with_master(
+            room,
+            paths=all_scope,
+            title=title,
+            criteria=criteria,
+            user_text=clean,
+            allow_milestones=True,
+            hermes_client=hermes_client,
+        )
+        if compiled_spec.get("files_scope"):
+            target_path = compiled_spec["files_scope"][0]
+            extra_paths = [p for p in compiled_spec["files_scope"][1:5] if p != target_path]
+            all_scope = [target_path, *extra_paths]
+
     sub = engine.submit_request(
         room,
         title=title,
         criteria=criteria,
         path=target_path,
+        extra_paths=extra_paths,
+        work_spec=compiled_spec,
         request_id=request_id,
         message_id=message_id,
         source_channel=origin_channel,
@@ -580,14 +627,18 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
     engine._notify(on_progress)
     if not sub.get("duplicate") and not sub.get("queued"):
         task = sub["task"]
+        wspec = task.get("work_spec") or {}
         pc["last_proposal"] = None
+        pc["duel_offer"] = None
         room.save()
+        scope_label = ", ".join(f"`{p}`" for p in all_scope)
+        director_note = f" {wspec['director_summary']}" if wspec.get("mode") == "master_architect" and wspec.get("director_summary") else ""
         engine.orchestrator_announce(
             room,
-            f"Encargo en marcha sobre `{target_path}` (`{task['issue_id'][:8]}`). "
-            f"Coordino el flujo: **@{task['implementer']['name']}** prepara el cambio y **@{task['reviewer']['name']}** hace la revisión independiente del SHA exacto.",
+            f"Encargo masticado sobre {scope_label} (`{task['issue_id'][:8]}`).{director_note} "
+            f"**@{task['implementer']['name']}** tira el código directo con el `WorkSpec` y **@{task['reviewer']['name']}** revisa el SHA exacto.",
             reply=message_id,
-            evidence={"kind": "orchestration", "issue_id": task["issue_id"], "file": target_path, "revision": task["base_sha"]},
+            evidence={"kind": "orchestration", "issue_id": task["issue_id"], "file": target_path, "files": all_scope, "revision": task["base_sha"]},
             key=f"pc-orch-start-{task['issue_id']}",
         )
         engine._notify(on_progress)
@@ -687,6 +738,27 @@ def reserve_autonomous_followup(room, closed_task=None):
             if h.get("integrated_sha") or h.get("state") == "closed"
         ]
         learned_bits = " | ".join(notes)[:360] if notes else " | ".join(recent_titles)[:240]
+
+        milestone_q = pc.get("milestone_queue") if isinstance(pc.get("milestone_queue"), list) else []
+        if milestone_q:
+            next_step = milestone_q.pop(0)
+            pc["milestone_queue"] = milestone_q
+            room.save()
+            step_path = next_step.get("path") or path
+            step_title = next_step.get("title") or "Siguiente paso del plan"
+            ev_id = engine.orchestrator_announce(
+                room,
+                f"Integrado `{path}`" + (f" (`{sha[:10]}`)" if sha else "")
+                + f". Paso {budget_label} del plan ya trazado: **{step_title}** en `{step_path}` (relevo rápido sin reabrir debate largo).",
+                evidence={"kind": "auto_chain_milestone", "cycle": next_idx, "limit": limit, "file": step_path},
+                key=f"pc-autochain-ms-{sha or next_idx}",
+            )
+            prompt = (
+                f"@equipo Siguiente paso del MilestonePlan de MASTER IA sobre `#{step_path}`: {step_title}. "
+                + (f"Aprendizaje reciente: {learned_bits}. " if learned_bits else "")
+                + "Confirmad en 2 mensajes rápidos el alcance exacto y lanzamos."
+            )
+            return {"event_id": ev_id, "prompt": prompt, "cycle": next_idx, "limit": limit, "max_hops": 1}
 
         room.save()
         ev_id = engine.orchestrator_announce(

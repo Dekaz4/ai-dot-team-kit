@@ -499,7 +499,15 @@ def _normalize_patch_edits(raw_edits, base_text=None):
         if search is not None:
             replace = next((item[k] for k in replace_keys if k in item), None)
             if replace is not None:
-                normalized.append({"search": search, "replace": replace})
+                entry = {"search": search, "replace": replace}
+                if isinstance(item.get("symbol"), str) and item["symbol"].strip():
+                    entry["symbol"] = item["symbol"].strip()
+                normalized.append(entry)
+                continue
+        if isinstance(item.get("symbol"), str) and item["symbol"].strip():
+            replace = next((item[k] for k in replace_keys if k in item), None)
+            if replace is not None:
+                normalized.append({"search": "", "replace": replace, "symbol": item["symbol"].strip()})
                 continue
         start_val = item.get("start_line") if "start_line" in item else item.get("start")
         end_val = item.get("end_line") if "end_line" in item else item.get("end", start_val)
@@ -541,7 +549,8 @@ def _normalize_patch_changes(changes, *, base_text_by_path=None):
 
 
 def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, policy, *,
-                          branch_ref=None, expected_head=None, test_command=None, commit_message="hermes isolated patch", create=False):
+                          branch_ref=None, expected_head=None, test_command=None, commit_message="hermes isolated patch",
+                          create=False, focal_tests=None):
     """Validate profile policy, apply patch via DotKit validators without host writes, and optionally run isolated tests."""
     norm_path = _normalize_scope_path(path)
     allowed_norm = [_normalize_scope_path(p) for p in (allowed_paths or [norm_path])]
@@ -587,10 +596,11 @@ def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, po
     changes = _normalize_patch_changes(raw_changes, base_text_by_path=base_text_by_path)
 
     def validate(applied):
-        smoke = run_smoke_checks(repo, applied["sha"], applied["paths"])
+        smoke = run_smoke_checks(repo, applied["sha"], applied["paths"], focal_tests=None if test_command else focal_tests)
         applied["smoke"] = smoke
         if not smoke["ok"]:
-            raise ValueError(smoke["summary"])
+            detail = f" ({smoke['stdout'][-280:]})" if smoke.get("stdout") else ""
+            raise ValueError(smoke["summary"] + detail)
         if test_command:
             tests = run_isolated_tests(repo, applied["sha"], test_command)
             if not tests["ok"]:

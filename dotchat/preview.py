@@ -135,12 +135,54 @@ class _Bundle(HTMLParser):
         self.handle_data(f"&#{name};")
 
 
-def preview_data(room, target, *, revision="", origin="", path=""):
-    current = snapshot(room, target)
-    sha = current["sha"]
-    matches = revision == sha and origin == current["origin"]
+def _authorized_pinned_sha(room, target, pin_sha):
+    """Verify pin_sha belongs to this room's target ancestry, active delivery, history, or active A/B duel."""
+    if not _SHA.fullmatch(pin_sha or ""):
+        raise ValueError("SHA de versión no válido para vista previa.")
+    pc = (room.d.get("paperclip") or {}) if room.engine() == "paperclip" else {}
+    known = set()
+    active = pc.get("active_task") or {}
+    if active.get("head_sha"):
+        known.add(active["head_sha"])
+    for d in (active.get("deliveries") or ()):
+        if isinstance(d, dict) and d.get("sha"):
+            known.add(d["sha"])
+    for h in (pc.get("history") or ()):
+        if isinstance(h, dict):
+            for k in ("integrated_sha", "approved_sha", "head_sha"):
+                if h.get(k):
+                    known.add(h[k])
+    for duel_item in [pc.get("active_duel"), *(pc.get("duel_history") or ())]:
+        if isinstance(duel_item, dict):
+            if duel_item.get("base_sha"):
+                known.add(duel_item["base_sha"])
+            if duel_item.get("integrated_sha"):
+                known.add(duel_item["integrated_sha"])
+            for c in (duel_item.get("contenders") or ()):
+                if isinstance(c, dict) and c.get("sha"):
+                    known.add(c["sha"])
+    if pin_sha in known:
+        git(room.root, "cat-file", "-e", pin_sha + "^{commit}")
+        return pin_sha
+    # Also permit any ancestor commit of the target branch
+    target_sha = git(room.root, "rev-parse", "--verify", "refs/heads/" + target)
+    if pin_sha == target_sha:
+        return pin_sha
+    git(room.root, "merge-base", "--is-ancestor", pin_sha, target_sha)
+    return pin_sha
+
+
+def preview_data(room, target, *, revision="", origin="", path="", pin_sha=""):
+    if pin_sha:
+        sha = _authorized_pinned_sha(room, target, pin_sha.strip())
+        current = {"sha": sha, "origin": "pinned", "preferred": None}
+        matches = True
+    else:
+        current = snapshot(room, target)
+        sha = current["sha"]
+        matches = revision == sha and origin == current["origin"]
     if not path:
-        if matches:
+        if not pin_sha and matches:
             return {**current, "unchanged": True}
         files = list_tracked_files(room.root, sha, limit=250)
         preferred = current["preferred"]

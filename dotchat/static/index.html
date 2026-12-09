@@ -73,12 +73,16 @@
       </div>
       <div class="header-actions">
         <button class="hdr-btn" id="btnConsultCode" title="Comparar oportunidades de mejora"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg><span id="consultLabel">Buscar mejoras</span></button>
+        <button class="hdr-btn duel-hdr-btn" id="btnDuelTop" style="display:none" title="Dos agentes construyen dos enfoques distintos en paralelo para compararlos en vivo">⚔️ <span>Duelo A/B</span></button>
         <button class="hdr-btn icon-only" id="btnRetryTop" style="display:none" aria-label="Reintentar último mensaje" title="Reintentar último mensaje"><svg class="ui-icon" aria-hidden="true"><use href="#i-retry"/></svg></button>
         <button class="hdr-btn danger" id="btnStopResume" style="display:none">⏹ Detener</button>
         <button class="hdr-btn ok" id="btnFinishRelease" style="display:none" title="Termina el trabajo pendiente, revisa y saca una versión utilizable sin abrir más rondas">✅ Finalizar versión</button>
         <button class="hdr-btn" id="btnToggleDrawer" aria-label="Detalles del proyecto" aria-controls="infoDrawer" title="Detalles del proyecto"><svg class="ui-icon" aria-hidden="true"><use href="#i-panel"/></svg><span id="detailsButtonLabel">Detalles</span></button>
       </div>
     </header>
+
+    <!-- Signature Studio Pipeline Rail -->
+    <div class="pipeline-rail" id="pipelineRail" aria-label="Cadena de trabajo del estudio" hidden></div>
 
     <!-- Quick Agent Mention & API Chips -->
     <div class="agent-chips-bar" id="agentChipsBar" style="display:none"></div>
@@ -98,6 +102,8 @@
 
         <!-- Plus Action Menu -->
         <div class="quick-menu" id="plusMenu">
+          <div class="quick-menu-item" data-act="duel-ab">⚔️ Duelo A/B · Comparar 2 enfoques en vivo</div>
+          <div class="quick-menu-item" data-act="fire-test">🎯 Prueba de fuego · Cuestionar utilidad real</div>
           <div class="quick-menu-item" data-act="attach-file">📎 Adjuntar #archivo del repo</div>
           <div class="quick-menu-item" data-act="team-round">🤝 Pedir debate a @equipo</div>
           <div class="quick-menu-item" data-act="search-code">🔍 Buscar mejoras</div>
@@ -173,6 +179,8 @@
 
     <section class="drawer-section" id="detailsPreview" aria-label="Vista previa del repositorio" hidden>
       <div class="drawer-label"><span id="previewVersion">Archivos versionados</span><button id="btnExpandPreview" class="icon-pill" aria-pressed="false">Ampliar</button></div>
+      <div id="duelSandboxBox" class="duel-sandbox" hidden></div>
+      <div id="previewTimelineBar" class="preview-timeline" hidden></div>
       <div class="preview-controls">
         <input id="previewSearch" type="search" aria-label="Filtrar archivos" placeholder="Filtrar archivos…">
         <button id="btnRefreshPreview" class="icon-pill" aria-label="Actualizar vista previa" title="Actualizar">↻</button>
