@@ -87,12 +87,20 @@
         </div>
       </div>
       <div class="header-actions">
-        <button class="hdr-btn primary-ghost" id="btnConsultCode" title="Comparar oportunidades de mejora"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg><span id="consultLabel">Buscar mejoras</span></button>
         <button class="hdr-btn duel-hdr-btn" id="btnDuelTop" style="display:none" title="Dos agentes construyen dos enfoques distintos en paralelo para compararlos en vivo"><svg class="ui-icon" aria-hidden="true"><use href="#i-duel"/></svg><span>Duelo A/B</span></button>
         <button class="hdr-btn icon-only" id="btnRetryTop" style="display:none" aria-label="Reintentar último mensaje" title="Reintentar último mensaje"><svg class="ui-icon" aria-hidden="true"><use href="#i-retry"/></svg></button>
         <button class="hdr-btn danger" id="btnStopResume" style="display:none">Detener</button>
         <button class="hdr-btn ok" id="btnFinishRelease" style="display:none" title="Termina el trabajo pendiente, revisa y saca una versión utilizable sin abrir más rondas"><svg class="ui-icon" aria-hidden="true"><use href="#i-check"/></svg><span>Finalizar versión</span></button>
         <button class="hdr-btn" id="btnToggleDrawer" aria-label="Detalles del proyecto" aria-controls="infoDrawer" title="Detalles del proyecto"><svg class="ui-icon" aria-hidden="true"><use href="#i-panel"/></svg><span id="detailsButtonLabel">Detalles</span></button>
+      </div>
+      <div class="review-bar">
+        <button class="hdr-btn primary-ghost" id="btnConsultCode" aria-describedby="reviewTarget reviewStatus" title="Comparar oportunidades de mejora"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg><span id="consultLabel">Buscar mejoras</span></button>
+        <div class="review-context">
+          <div id="reviewTarget"></div>
+          <div id="reviewApplication" hidden></div>
+          <div id="reviewStatus" role="status" hidden></div>
+        </div>
+        <button class="hdr-btn" id="btnOpenApplicationRoom" hidden>Abrir sala de Dot Chat</button>
       </div>
     </header>
 
@@ -122,7 +130,7 @@
           <div class="quick-menu-item" data-act="fire-test"><svg class="ui-icon" aria-hidden="true"><use href="#i-flame"/></svg> Prueba de fuego · Cuestionar utilidad real</div>
           <div class="quick-menu-item" data-act="attach-file"><svg class="ui-icon" aria-hidden="true"><use href="#i-clip"/></svg> Adjuntar #archivo del repo</div>
           <div class="quick-menu-item" data-act="team-round"><svg class="ui-icon" aria-hidden="true"><use href="#i-team"/></svg> Pedir debate a @equipo</div>
-          <div class="quick-menu-item" data-act="search-code"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg> Buscar mejoras</div>
+          <div class="quick-menu-item" data-act="search-code"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg> <span id="quickSearchLabel">Buscar mejoras</span></div>
           <div class="quick-menu-item" data-act="inspect-code"><svg class="ui-icon" aria-hidden="true"><use href="#i-eye"/></svg> Revisar sin hacer cambios</div>
           <div class="quick-menu-item" data-act="new-work"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Iniciar nueva mejora guiada</div>
           <div class="quick-menu-item" data-act="new-debate"><svg class="ui-icon" aria-hidden="true"><use href="#i-retry"/></svg> Reiniciar contador de debate</div>

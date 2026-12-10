@@ -3167,7 +3167,8 @@ def status_view(room, *, config=None, files=None):
         "active_execution": active_execution,
         "proposal": {k: pc["last_proposal"].get(k) for k in ("path", "title", "criteria", "revision", "based_on", "important", "detail")}
         if pc.get("last_proposal") and pc["last_proposal"].get("revision") else None,
-        "chat_run": {k: v for k, v in chat_run.items() if k not in ("compact_prompt", "route")}
+        "chat_run": {k: v for k, v in chat_run.items()
+                     if k not in ("compact_prompt", "route", "receipts", "diagnostic", "quota_retries")}
         if (chat_run and chat_run.get("state") == "running") else None,
         "chat_recovering": bool(chat_run and chat_run.get("state") == "pending_recovery"),
         "team_history": list(pc.get("team_history") or [])[-20:],

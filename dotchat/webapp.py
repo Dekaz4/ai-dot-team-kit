@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -24,6 +25,12 @@ from . import automation, backup, chat_dialogue, dialogue_runner, dot_link, gith
 from .hermes import HermesClient, HermesError, OpenRouterFreeClient
 from .paperclip import PaperclipClient, PaperclipError
 from .web_assets import static_resource
+
+
+_REVIEW_CONTINUE = re.compile(
+    r"(?:@?master[\s_-]*ia[, :]+)?(?:sigue|contin[uú]a|retoma|reintenta|avanza)"
+    r"(?: (?:con )?(?:la revisión|esa revisión|eso|ello))?[.! ]*", re.IGNORECASE
+)
 
 
 def _event_excerpt(event, limit):
@@ -133,12 +140,20 @@ class ChatBackend:
         self._status_cache = {}
         self._state_cache = {}
         self._files_cache = {}
+        self._review_target_cache = {}
+        app_path = Path(__file__).resolve().parents[1]
+        try:
+            root = Path(git(app_path, "rev-parse", "--show-toplevel")).resolve()
+            self._application_checkout = (str(root), git(root, "rev-parse", "HEAD")) if root == app_path else ("", "")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self._application_checkout = ("", "")
         self._pc_workers = set()
         self._pc_retries = {}
         self._pc_worker_lock = threading.Lock()
         self._service_observers = set()
         self._room_queues = {}
         self._room_workers = set()
+        self._queued_review_sources = {}
         self._room_queue_lock = threading.Lock()
         self._checked_pending_ideas = set()
         self._service_readiness = local_services.ServiceReadiness()
@@ -408,8 +423,53 @@ class ChatBackend:
 
         threading.Thread(target=_runner, daemon=True).start()
 
+    def _resume_paperclip_review_async(self, room, review):
+        self._drive_paperclip_chat_async(
+            room, text=review["text"], author="MASTER IA", origin_channel="master",
+            message_id=review["message_id"], request_id=None, review_id=review["review_id"],
+        )
+
+    def _check_pending_review(self, room):
+        pc = room.d.get("paperclip") or {}
+        if room.d.get("blocked") or pc.get("active_task") or not dialogue_runner.review_due(room):
+            return False
+        with self._room_queue_lock:
+            if room.id in self._room_workers:
+                return False
+        review = dialogue_runner.pending_review(room)
+        if review is None:
+            return False
+        self._resume_paperclip_review_async(room, review)
+        return True
+
     def _drive_paperclip_chat_async(self, room, *, text, author, origin_channel, message_id, request_id,
-                                    team_discussion=False, allow_auto_execute=None, max_hops=None, try_orchestrate=False):
+                                    team_discussion=False, allow_auto_execute=None, max_hops=None, try_orchestrate=False,
+                                    review_id=None):
+        follows_review = try_orchestrate and bool(_REVIEW_CONTINUE.fullmatch(text.strip()))
+        starts_review = review_id is None and message_id is not None and dialogue_runner.is_discovery_request(text)
+
+        def pending_followup():
+            if not follows_review:
+                return None
+            if (room.d.get("paperclip") or {}).get("active_task"):
+                return None
+            review = dialogue_runner.pending_review(room)
+            return review["review_id"] if review else None
+
+        # Bind queued continuations to this review even if a preceding worker finishes it.
+        with self.lock:
+            queued_review_id = review_id or pending_followup()
+            queued_review_source = (self._queued_review_sources.get(room.id)
+                                    if follows_review and not (room.d.get("paperclip") or {}).get("active_task") else None)
+            duplicate_search = False
+            if starts_review:
+                previous = dialogue_runner.pending_review(room)
+                if previous and previous["state"] not in ("stale", "incomplete"):
+                    queued_review_id = previous["review_id"]
+                    duplicate_search = previous.get("dedup_key") == dialogue_runner.chat_request_key(room, message_id, request_id)
+                else:
+                    self._queued_review_sources[room.id] = message_id
+
         def _on_delta(_delta, total):
             partial = chat_dialogue.visible_chat_partial(total)
             if partial.casefold().startswith("consultando archivo"):
@@ -426,7 +486,32 @@ class ChatBackend:
             self.broadcast("live_delta", {"room_id": room.id, "live": live})
 
         def _worker():
+            progress = lambda: self.broadcast("room_update", {"room_id": room.id})
             try:
+                if duplicate_search:
+                    return
+                selected_review_id = queued_review_id
+                if selected_review_id is None and queued_review_source is not None:
+                    review = (room.d.get("paperclip") or {}).get("pending_review") or {}
+                    if review.get("message_id") != queued_review_source:
+                        return
+                    selected_review_id = review["review_id"]
+                selected_review_id = selected_review_id or pending_followup()
+                if selected_review_id:
+                    def current():
+                        review = dialogue_runner.pending_review(room)
+                        return (review and review["review_id"] == selected_review_id
+                                and not room.d.get("blocked")
+                                and not (room.d.get("paperclip") or {}).get("active_task")
+                                and dialogue_runner.review_due(room))
+
+                    if current() and self._services_ready(room, f"review:{selected_review_id}", wait=True, current=current):
+                        dialogue_runner.resume_review(
+                            room, review_id=selected_review_id, message_id=message_id, request_id=request_id,
+                            on_progress=progress, on_delta=_on_delta,
+                        )
+                    return
+
                 request = dict(text=text, author=author, origin_channel=origin_channel, message_id=message_id,
                                request_id=request_id, team_discussion=team_discussion,
                                allow_auto_execute=allow_auto_execute, max_hops=max_hops, try_orchestrate=try_orchestrate)
@@ -483,6 +568,10 @@ class ChatBackend:
                 except Exception:
                     pass
             finally:
+                if starts_review:
+                    with self.lock:
+                        if self._queued_review_sources.get(room.id) == message_id:
+                            self._queued_review_sources.pop(room.id)
                 self.broadcast("room_update", {"room_id": room.id})
 
         self._enqueue_room_job(room.id, _worker)
@@ -965,6 +1054,27 @@ class ChatBackend:
             enriched.append(item)
         return enriched
 
+    def _review_target(self, room, branch, pending_review):
+        app_path, app_revision = self._application_checkout
+        revision = (pending_review or {}).get("revision", "")
+        if not revision or (pending_review or {}).get("state") in ("stale", "incomplete"):
+            now = time.monotonic()
+            key = (room.id, branch)
+            cached = self._review_target_cache.get(key)
+            if cached and now - cached[0] < 2.5:
+                revision = cached[1]
+            else:
+                try:
+                    revision = git(room.root, "rev-parse", "refs/heads/" + branch if branch else "HEAD")
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    revision = ""
+                self._review_target_cache[key] = (now, revision)
+        return {
+            "path": room.root, "branch": branch, "revision": revision,
+            "application_path": app_path, "application_revision": app_revision,
+            "matches_application": bool(app_path and os.path.normcase(app_path) == os.path.normcase(room.root)),
+        }
+
     def _room_runtime_meta(self, room, *, include_files=True):
         d = room.d
         kit_status, conf, state_full = None, None, None
@@ -1051,13 +1161,23 @@ class ChatBackend:
                 tracked_files = []
 
         info, team = automation.presentation(room, kit_status, state_full)
+        pc_status = paperclip_engine.status_view(
+            room, config=conf,
+            files=[f["path"] for f in (tracked_files if tracked_files is not None
+                                     else (self._files_cache.get(room.id) or (None, None, []))[2])],
+        )
+        review = dialogue_runner.pending_review(room) if room.engine() == "paperclip" else None
+        if pc_status is not None and review:
+            pc_status["pending_review"] = {
+                "id": review["review_id"], "state": review["state"], "revision": review["revision"],
+                "retry_at": review.get("retry_after_until"), "agent": review.get("agent"),
+            }
         return {
             "automation": info,
             "engine": room.engine(),
             "service_status": dict(self._service_status.get(room.id) or {}),
-            "paperclip": paperclip_engine.status_view(room, config=conf,
-                                                      files=[f["path"] for f in (tracked_files if tracked_files is not None
-                                                                                else (self._files_cache.get(room.id) or (None, None, []))[2])]),
+            "paperclip": pc_status,
+            "review_target": self._review_target(room, kit_status.get("target", ""), review),
             "personal_dot_enabled": room.id in self.dot_channels,
             "team": team,
             "agent_setup": d.get("agent_setup"),
@@ -1176,6 +1296,8 @@ class ChatBackend:
                                                                      try_orchestrate=True)
                         with self._room_queue_lock:
                             room_idle = room.id not in self._room_workers
+                        if room_idle and self._check_pending_review(room):
+                            room_idle = False
                         if room_idle and paperclip_engine.retry_blocked_prototype_due(room):
                             self._enqueue_room_job(
                                 room.id,
@@ -1736,6 +1858,16 @@ def make_handler(backend, html_renderer):
                             else "Revisa el código"
                         )
                         if room.engine() == "paperclip":
+                            review = dialogue_runner.pending_review(room) if mode == "search" else None
+                            expected_review = body.get("pending_review_id")
+                            if mode == "search" and (expected_review or (review and review["state"] not in ("stale", "incomplete"))):
+                                if review and (not expected_review or expected_review == review["review_id"]):
+                                    backend._resume_paperclip_review_async(room, review)
+                                return self._json({
+                                    "room": backend.serialize_room(room),
+                                    "rooms": [backend.room_summary(r) for r in backend.db.rooms.values()],
+                                    "budget": backend.db.get_budget_summary(),
+                                })
                             pc_d = room.d.setdefault("paperclip", {})
                             chain = pc_d.setdefault("auto_chain", {})
                             chain["completed"] = 0
@@ -1789,7 +1921,10 @@ def make_handler(backend, html_renderer):
                                 chain["paused"] = False
                                 chain["consecutive_inconclusive"] = 0
                                 room.save()
-                                if not task and automation.delegated(room):
+                                review = dialogue_runner.pending_review(room) if not task else None
+                                if review:
+                                    backend._resume_paperclip_review_async(room, review)
+                                elif not task and automation.delegated(room):
                                     prop = pc_d.get("last_proposal") or {}
                                     started_prop = False
                                     if prop.get("path") and prop.get("revision") and prop.get("based_on") and not prop.get("important"):

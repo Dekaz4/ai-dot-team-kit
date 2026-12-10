@@ -169,8 +169,15 @@ class FreeDiscoveryTransportTests(unittest.TestCase):
         root = Path(temp.name)
         repo = root / "repo"
         _init_git_repo(repo)
+        (repo / "dotkit").mkdir()
+        git(repo, "mv", "app.py", "dotkit/cli.py")
+        cli = repo / "dotkit" / "cli.py"
+        cli.write_text(cli.read_text(encoding="utf-8") + "\ndef main(name='equipo'):\n    return greet(name)\n", encoding="utf-8")
+        test = repo / "test_app.py"
+        test.write_text(test.read_text(encoding="utf-8").replace("from app import", "from dotkit.cli import"), encoding="utf-8")
+        (repo / "dot.py").write_text("from dotkit.cli import main\n\nif __name__ == '__main__':\n    main()\n", encoding="utf-8")
         (repo / "prototype.html").write_text("<html><body>Studio</body></html>", encoding="utf-8")
-        git(repo, "add", "prototype.html")
+        git(repo, "add", ".")
         git(repo, "commit", "-qm", "prototype")
         sha = git(repo, "rev-parse", "HEAD")
         room_db = StoreDB(root / "state")
@@ -183,7 +190,7 @@ class FreeDiscoveryTransportTests(unittest.TestCase):
         room.set_engine("paperclip", {"base_url": paperclip.url})
         room.d["paperclip"]["llm_provider"] = "openrouter"
         engine.sync_team(room, hermes_client=self.client)
-        note = "Propongo normalizar el nombre antes de componer el saludo."
+        note = "En dotkit/cli.py:5 propongo quitar espacios a name. Probaría que ' Ana ' devuelve 'hola Ana'."
         responses = [
             ("length", '{"text":"respuesta parcial', 5026),
             ("stop", note, 80),
@@ -198,6 +205,8 @@ class FreeDiscoveryTransportTests(unittest.TestCase):
         result = engine.handle_chat_message(room, **args)
         self.assertEqual(len(result["replies"]), 1)
         self.assertEqual(result["replies"][0]["text"], note)
+        self.assertEqual(result["replies"][0]["proposal"]["line"], 5)
+        self.assertEqual(result["replies"][0]["proposal"]["criteria"], ["Probaría que ' Ana ' devuelve 'hola Ana'."])
         self.assertEqual([body["model"] for body in self.bodies], ["text:free", "fast-reasoning:free"])
         self.assertEqual([body["max_tokens"] for body in self.bodies], [1600, 1600])
         self.assertEqual(self.bodies[0]["response_format"], {"type": "json_object"})
@@ -205,6 +214,10 @@ class FreeDiscoveryTransportTests(unittest.TestCase):
         first, retry = [json.dumps(body["messages"], ensure_ascii=False) for body in self.bodies]
         self.assertLess(len(retry), len(first))
         self.assertIn(sha, retry)
+        evidence = json.loads(self.bodies[1]["messages"][1]["content"])["evidence"]
+        self.assertEqual((evidence["path"], evidence["line"], evidence["via"]), ("dotkit/cli.py", 4, "dot.py"))
+        notices = [e["evidence"] for e in room.events() if (e.get("evidence") or {}).get("kind") == "compact_chat_retry"]
+        self.assertEqual([(e["file"], e["revision"]) for e in notices], [("dotkit/cli.py", sha)])
         self.assertNotIn("respuesta parcial", retry)
         self.assertEqual(sum(r["tokens"] for r in room.d["paperclip"]["accounted_runs"].values()), 5106)
         self.assertTrue(engine.handle_chat_message(room, **args)["duplicate"])

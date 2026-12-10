@@ -2,6 +2,7 @@
 import json
 import math
 import re
+import threading
 import time
 
 from . import chat_dialogue, ideation, ideation_flow, memory, teams, workspec
@@ -9,6 +10,105 @@ from .gitops import git
 from .hermes import HermesError, OpenRouterFreeClient, profile_policy
 from .router import select_route
 from .store import check, safe, uid
+
+_review_lock = threading.RLock()
+_active_reviews = set()
+
+
+def is_discovery_request(text):
+    return bool(re.search(r"\bbusca(?:d)?\s+(?:(?:nuevas|posibles)\s+)?mejoras\b", text or "", re.I))
+
+
+def pending_review(room):
+    review = (room.d.get("paperclip") or {}).get("pending_review")
+    return review if review and review["state"] not in ("completed", "cancelled") else None
+
+
+def review_due(room):
+    review = pending_review(room)
+    if not review or (room.d["paperclip"].get("chat_run") or room.d.get("blocked")):
+        return False
+    with _review_lock:
+        if review["review_id"] in _active_reviews:
+            return False
+    return review["state"] == "ready" or (
+        review["state"] == "rate_limited" and review.get("retry_after_until", 0) <= time.time())
+
+
+def _review_result(review, **extra):
+    return {"review_id": review["review_id"], "status": review["state"], "replies": list(review.get("replies") or []),
+            "retry_after_until": review.get("retry_after_until", 0), **extra}
+
+
+def _review_connection(room, paperclip, worker):
+    from . import paperclip_engine as engine
+    result = {"provider": engine.room_llm_provider(room)}
+    for key, client in (("paperclip_url", paperclip), ("worker_url", worker)):
+        url = getattr(client, "base_url", None)
+        if isinstance(url, str):
+            result[key] = url
+    if isinstance(worker, OpenRouterFreeClient):
+        result["free_identity"] = worker.rate_limit_identity
+    return result
+
+
+def _changed_review_connection(room, review, paperclip, worker):
+    from . import paperclip_engine as engine
+    if not review.get("connection") or review["connection"] == _review_connection(room, paperclip, worker):
+        return False
+    review.update(state="stale", stale_reason="connection")
+    room.save()
+    engine.orchestrator_announce(
+        room, "Cambió la conexión de esta revisión. Pulsa «Buscar mejoras» para empezar con la conexión actual.",
+        reply=review["message_id"], evidence={"kind": "review_stale", "review_id": review["review_id"],
+             "revision": review["revision"], "reason": "connection"}, key=f"pc-stale-{review['review_id']}",
+    )
+    return True
+
+
+def resume_review(room, *, message_id=None, request_id=None, review_id=None, on_progress=None, on_delta=None,
+                  paperclip_client=None, hermes_client=None):
+    from . import paperclip_engine as engine
+    pc = engine._pc(room)
+    with _review_lock:
+        review = pc.get("pending_review")
+        if not review or (review_id and review["review_id"] != review_id):
+            return None if not review_id else {"status": "superseded", "review_id": review_id, "replies": []}
+        key = chat_request_key(room, message_id, request_id)
+        if (key and key in review.get("resume_keys", [])) or review["review_id"] in _active_reviews:
+            return _review_result(review, duplicate=True)
+        if review["state"] in ("completed", "incomplete", "uncertain", "stale", "cancelled") or pc.get("chat_run"):
+            return _review_result(review, duplicate=True)
+        if review.get("retry_after_until", 0) > time.time():
+            return _review_result(review, duplicate=True)
+        review.pop("retry_after_until", None)
+        try:
+            target_head = git(room.root, "rev-parse", "refs/heads/" + review["target"]) if review["revision"] else ""
+        except (ValueError, RuntimeError, OSError):
+            target_head = ""
+        if review["revision"] and target_head != review["revision"]:
+            review.update(state="stale", stale_reason="revision")
+            room.save()
+            engine.orchestrator_announce(
+                room, f"La rama cambió desde `{review['revision'][:10]}`. Para revisar la versión actual, pulsa «Buscar mejoras».",
+                reply=review["message_id"], evidence={"kind": "review_stale", "review_id": review["review_id"],
+                                                      "revision": review["revision"]}, key=f"pc-stale-{review['review_id']}",
+            )
+            return _review_result(review)
+        if key:
+            review.setdefault("resume_keys", []).append(key)
+        _active_reviews.add(review["review_id"])
+    try:
+        return _run_round(room, review, paperclip_client=paperclip_client, hermes_client=hermes_client,
+                          on_progress=on_progress, on_delta=on_delta)
+    except Exception:
+        if review["state"] not in ("rate_limited", "uncertain", "stale", "incomplete"):
+            review["state"] = "incomplete"
+            room.save()
+        raise
+    finally:
+        with _review_lock:
+            _active_reviews.discard(review["review_id"])
 
 
 def _role_tension_cue(agent):
@@ -41,7 +141,9 @@ def _record_and_emit_chat_reply(room, agent_info, *, run_id, reply_to_id, origin
 
     if usage is not None:
         engine.record_run_cost(room, run_id, usage, model=model)
-    parsed = chat_dialogue.parse_dialogue_response(raw_text, repo_files=repo_files)
+    diagnostic = (turn or {}).get("diagnostic") if (turn or {}).get("compact_retry") and agent_info.get("role_kind") != "verify" else None
+    parsed = chat_dialogue.parse_dialogue_response(raw_text, repo_files=repo_files,
+                                                  **({"diagnostic": diagnostic} if diagnostic else {}))
     reply_text = parsed["text"]
     if parsed.get("memory_note"):
         try:
@@ -132,7 +234,7 @@ def chat_request_key(room, message_id, request_id):
     return None
 
 
-def report_free_rate_limit(room, exc, *, reply_to=None, dedup_key=None, run=None, replies=(), on_progress=None):
+def report_free_rate_limit(room, exc, *, reply_to=None, dedup_key=None, run=None, replies=(), review=None, on_progress=None):
     """Keep one visible notice per cooldown, and settle each request ID that encountered it."""
     from . import paperclip_engine as engine
 
@@ -145,7 +247,9 @@ def report_free_rate_limit(room, exc, *, reply_to=None, dedup_key=None, run=None
     until = exc.retry_after_until
     retry_after = max(1, until - now)
     notice = pc.get("free_chat_notice") or {}
-    if (notice.get("identity"), notice.get("scope"), notice.get("model")) == (identity, scope, model) and notice["until"] > now:
+    review_id = review["review_id"] if review else None
+    same = (notice.get("identity"), notice.get("scope"), notice.get("model"), notice.get("review_id"))
+    if same == (identity, scope, model, review_id) and notice["until"] > now:
         event = notice["event"]
         until = max(until, notice["until"])
     else:
@@ -160,14 +264,17 @@ def report_free_rate_limit(room, exc, *, reply_to=None, dedup_key=None, run=None
             "account": "OpenRouter Free alcanzó el límite de la cuenta (HTTP 429).",
         }.get(scope, "OpenRouter Free limitó las solicitudes (HTTP 429).")
         event = engine.orchestrator_announce(
-            room, f"{reason} Puedes volver a intentarlo en unos {wait}.",
+            room, f"{reason} " + (f"Retomaré esta revisión en unos {wait}."
+                                  if review else f"Puedes volver a intentarlo en unos {wait}."),
             reply=reply_to,
             evidence={"kind": "chat_rate_limited", "provider": "openrouter", "http_status": 429,
                       "rate_limit_scope": scope, "retry_after_until": until, "model": exc.model,
-                      "agent": run.get("agent"), "revision": run.get("revision"), "run_id": exc.run_id},
+                      "agent": run.get("agent"), "revision": run.get("revision"), "run_id": exc.run_id,
+                      **({"review_id": review_id} if review_id else {})},
             key=f"pc-chat-rate-{dedup_key or reply_to or exc.run_id or int(now)}",
         )
-    pc["free_chat_notice"] = {"identity": identity, "scope": scope, "model": model, "until": until, "event": event}
+    pc["free_chat_notice"] = {"identity": identity, "scope": scope, "model": model, "until": until, "event": event,
+                              "review_id": review_id}
     if dedup_key:
         pc.setdefault("chat_ledger", {})[dedup_key] = {
             "at": int(now), "status": "rate_limited", "retry_after_until": until, "replies": [event],
@@ -179,24 +286,47 @@ def report_free_rate_limit(room, exc, *, reply_to=None, dedup_key=None, run=None
 
 def _chat_completion(room, run, client, call_id, messages, *, candidates=None, on_delta=None):
     """Pin each wire attempt before sending. A transport failure may have consumed the request."""
-    run.update(dispatch_id=call_id, remote_run_id=call_id)
+    review = pending_review(room)
+    tracked = bool(review and (review.get("current") or {}).get("run_id") == run["run_id"])
+    receipts = run.setdefault("receipts", {}) if tracked else {}
+    if call_id in receipts:
+        cached = receipts[call_id]
+        run.update(dispatch_id=cached["dispatch_id"], remote_run_id=cached["dispatch_id"])
+        return cached["response"]
+    generation = (run.get("quota_retries") or {}).get(call_id, 0)
+    wire_id = f"{call_id}-q{generation}" if generation else call_id
+    run.update(dispatch_id=wire_id, remote_run_id=wire_id, logical_call=call_id, started_at=int(time.time()))
+    if tracked:
+        review["state"] = "running"
     room.save()
     try:
-        return client.chat_completion(
-            call_id, run["route_model"], messages, max_tokens=run["max_tokens"],
-            reasoning_effort=run["reasoning_effort"], idempotency_key=call_id, toolsets=[], on_delta=on_delta,
+        response = client.chat_completion(
+            wire_id, run["route_model"], messages, max_tokens=run["max_tokens"],
+            reasoning_effort=run["reasoning_effort"], idempotency_key=wire_id, toolsets=[], on_delta=on_delta,
             **({"discovery_candidates": candidates, "discovery_json": not run.get("compact_retry")} if candidates else {}),
         )
     except HermesError as exc:
+        if tracked and is_free_rate_limit(exc):
+            run.setdefault("quota_retries", {})[call_id] = generation + 1
+            review.update(state="rate_limited", suspended=True, retry_after_until=exc.retry_after_until)
+            room.save()
         if is_free_rate_limit(exc) and exc.partial_usage:
             from . import paperclip_engine as engine
-            engine.record_run_cost(room, call_id, exc.partial_usage, model=exc.model)
+            engine.record_run_cost(room, wire_id, exc.partial_usage, model=exc.model)
         if exc.kind not in ("timeout", "connection", "uncertain", "truncated", "interrupted") or 400 <= exc.status < 500:
             raise
-        return {"state": "running", "uncertain": True, "run_id": exc.run_id or call_id,
-                "error_kind": exc.kind, "usage": exc.partial_usage}
+        response = {"state": "running", "uncertain": True, "run_id": exc.run_id or wire_id,
+                    "error_kind": exc.kind, "usage": exc.partial_usage}
     finally:
         _remember_free_limits(room, client)
+    if tracked:
+        if str(response.get("state") or "completed").lower() in ("queued", "running", "started"):
+            review.update(state="uncertain", suspended=True)
+        else:
+            receipts[call_id] = {"dispatch_id": wire_id, "response": response}
+            review["state"] = "ready"
+        room.save()
+    return response
 
 
 def _retry_diagnostic(room, run, response, paperclip, client, agent, *, on_progress=None):
@@ -204,7 +334,7 @@ def _retry_diagnostic(room, run, response, paperclip, client, agent, *, on_progr
     from . import paperclip_engine as engine
     if (str(response.get("state") or "completed").lower() not in ("completed", "done", "succeeded")
             or str(response.get("finish_reason") or "").lower() not in ("length", "max_tokens")
-            or not run.get("compact_prompt") or run.get("compact_retry")):
+            or not run.get("compact_prompt") or (run.get("compact_retry") and not run.get("receipts"))):
         return response
     first_id = run["dispatch_id"]
     first_model = engine._hermes_model(response, run["route_model"])
@@ -219,13 +349,15 @@ def _retry_diagnostic(room, run, response, paperclip, client, agent, *, on_progr
         run["route_model"] = candidates[0]
         engine.bind_turn_profile(room, paperclip, client, agent, candidates[0])
     room.save()
-    path = (run.get("evidence_paths") or ["el contexto disponible"])[0]
+    diagnostic = run.get("diagnostic") or {}
+    path = diagnostic.get("path") or (run.get("evidence_paths") or ["el contexto disponible"])[0]
     engine.orchestrator_announce(
         room, f"@{run['agent']} alcanzó el límite de salida. Reintento una vez con un diagnóstico breve sobre "
               f"`{path}`" + (f" en `{run['revision'][:10]}`." if run.get("revision") else "."),
         reply=run.get("reply"), evidence={"kind": "compact_chat_retry", "run_id": retry_id, "previous_run_id": first_id,
                                           "agent": run["agent"], "model": first_model, "file": path,
-                                          "finish_reason": response.get("finish_reason"), "revision": run.get("revision")},
+                                          "finish_reason": response.get("finish_reason"), "revision": run.get("revision"),
+                                          **{key: diagnostic[key] for key in ("line", "end_line", "symbol", "via") if key in diagnostic}},
         key=f"pc-chat-strategy-{first_id}",
     )
     engine._notify(on_progress)
@@ -276,7 +408,21 @@ def reconcile_chat_run(room, *, hermes_client=None):
     run_id = chat_run.get("run_id") or ""
     remote_rid = chat_run.get("remote_run_id") or chat_run.get("dispatch_id") or run_id
     started_at = float(chat_run.get("started_at") or 0)
+    review = pending_review(room)
+    current = (review or {}).get("current") or {}
+    continuing = bool(current and current.get("run_id") == run_id and chat_run.get("logical_call"))
+    if continuing and review["state"] == "rate_limited" and current.get("quota_retries", {}).get(chat_run["logical_call"]):
+        pc["chat_run"] = None
+        room.save()
+        return _review_result(review)
+    if continuing and (current.get("receipts") or {}).get(chat_run["logical_call"]):
+        review["state"] = "ready"
+        pc["chat_run"] = None
+        room.save()
+        return {"status": "recovered", "review_id": review["review_id"], "run_id": run_id}
     def finish_uncertain():
+        if continuing:
+            review["state"] = "uncertain"
         event = engine.orchestrator_announce(
             room, f"El proveedor no ha confirmado el resultado de @{chat_run.get('agent') or 'agente'}. "
                   f"El turno `{remote_rid}` queda pendiente de verificación.",
@@ -305,6 +451,15 @@ def reconcile_chat_run(room, *, hermes_client=None):
     rstate = (remote.get("state") or "").lower()
     if rstate in ("running", "queued", "started"):
         return {"status": "running", "run_id": run_id}
+
+    if continuing:
+        current.setdefault("receipts", {})[chat_run["logical_call"]] = {
+            "dispatch_id": chat_run.get("dispatch_id") or remote_rid, "response": remote,
+        }
+        review["state"] = "ready"
+        pc["chat_run"] = None
+        room.save()
+        return {"status": "recovered", "review_id": review["review_id"], "run_id": run_id}
 
     try:
         remote = _retry_diagnostic(room, chat_run, remote, pclient, hclient, chat_run)
@@ -380,6 +535,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
     pc = engine._pc(room)
     chat_ledger = pc.setdefault("chat_ledger", {})
     dedup_key = chat_request_key(room, message_id, request_id)
+    low_txt = (text or "").casefold()
+    discovery = is_discovery_request(text)
     if dedup_key and dedup_key in chat_ledger:
         entry = chat_ledger[dedup_key]
         return {"duplicate": True, "status": entry.get("status", "completed"), "replies": entry.get("replies", []),
@@ -387,6 +544,11 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
     if pc.get("chat_run") and (pc["chat_run"].get("state") == "pending_recovery"
                                or (dedup_key and pc["chat_run"].get("dedup_key") == dedup_key)):
         return {"duplicate": True, "pending_recovery": True, "replies": []}
+    existing = pending_review(room) if discovery else None
+    if existing and existing["state"] not in ("stale", "incomplete"):
+        return resume_review(room, review_id=existing["review_id"], message_id=message_id, request_id=request_id,
+                             on_progress=on_progress, on_delta=on_delta,
+                             paperclip_client=paperclip_client, hermes_client=hermes_client)
 
     tracked_files = engine._repo_tracked_files(room)
     board = pc.get("idea_board") or {}
@@ -453,8 +615,6 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             )
         return {"duplicate": False, "replies": [], "ideas": ideas}
 
-    low_txt = (text or "").casefold()
-    discovery = bool(re.search(r"\bbusca(?:d)?\s+(?:(?:nuevas|posibles)\s+)?mejoras\b", low_txt))
     is_proceed = master_orchestrator.is_proceed_command(text)
     is_team_ask = bool(
         team_discussion
@@ -471,7 +631,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
 
     pclient, hclient = engine.make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
     try:
-        _restore_free_limits(room, hclient)
+        if not discovery:
+            _restore_free_limits(room, hclient)
     except HermesError as exc:
         if not is_free_rate_limit(exc):
             raise
@@ -557,17 +718,67 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
         if sp and sp not in inspected_paths:
             inspected_paths.append(sp)
 
-    replies = []
-    compact_retry_used = False
-    visit_counts = {}
+    def profile_snapshot(profile):
+        return {key: value for key, value in profile.items() if key in (
+            "agent_id", "profile_id", "member_id", "name", "role", "role_kind", "role_profile_id", "requested_model",
+            "model", "instructions", "skills", "responsibility", "activation", "avatar", "color")}
+
+    round_state = {
+        "state": "ready", "review_id": "review-" + uid(), "target": room.status()["target"] if discovery else "",
+        "message_id": message_id, "request_id": request_id, "text": text, "origin_channel": origin_channel,
+        "connection": _review_connection(room, pclient, hclient) if discovery else None,
+        "author": author, "dedup_key": dedup_key, "revision": revision, "repo_files": repo_files,
+        "objective": objective, "snippets": snippets, "inspected_paths": inspected_paths, "recent": recent,
+        "recent_closed": recent_closed, "project_index": project_index, "routing_context": routing_context,
+        "allow_create": allow_create, "initial_readme": initial_readme, "docs_round": docs_round, "is_proceed": is_proceed,
+        "is_team_ask": is_team_ask, "discovery": discovery, "effective_max_hops": effective_max_hops,
+        "allow_auto_execute": allow_auto_execute, "addressed_specific": addressed_specific,
+        "all_profiles": [profile_snapshot(p) for p in all_profiles],
+        "targets": [profile_snapshot(p) for p in targets], "replies": [], "visit_counts": {},
+        "queue": [(profile_snapshot(t), message_id, text, author, 0) for t in targets], "support": [], "support_memory": {},
+        "current": None, "agent": targets[0]["name"],
+    }
+    if discovery:
+        with _review_lock:
+            previous_review = pending_review(room)
+            if previous_review and previous_review["state"] not in ("stale", "incomplete"):
+                return _review_result(previous_review, duplicate=True)
+            pc["pending_review"] = round_state
+            room.save()
+        return resume_review(room, review_id=round_state["review_id"], on_progress=on_progress, on_delta=on_delta,
+                             paperclip_client=paperclip_client, hermes_client=hermes_client)
+    return _run_round(room, round_state, paperclip_client=paperclip_client, hermes_client=hermes_client,
+                      on_progress=on_progress, on_delta=on_delta)
+
+
+def _run_round(room, review, *, paperclip_client, hermes_client, on_progress, on_delta):
+    from . import master_orchestrator, paperclip_engine as engine
+    from .automation import delegated
+    pc = engine._pc(room)
+    chat_ledger = pc.setdefault("chat_ledger", {})
+    pclient, hclient = engine.make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+    if _changed_review_connection(room, review, pclient, hclient):
+        return _review_result(review)
+    message_id, text, origin_channel = review["message_id"], review["text"], review["origin_channel"]
+    dedup_key, revision, objective = review["dedup_key"], review["revision"], review["objective"]
+    repo_files, snippets, inspected_paths = review["repo_files"], review["snippets"], review["inspected_paths"]
+    recent, recent_closed = review["recent"], review["recent_closed"]
+    project_index, routing_context = review["project_index"], review["routing_context"]
+    allow_create, initial_readme, docs_round = review["allow_create"], review["initial_readme"], review["docs_round"]
+    is_proceed, is_team_ask, discovery = review["is_proceed"], review["is_team_ask"], review["discovery"]
+    effective_max_hops, allow_auto_execute = review["effective_max_hops"], review["allow_auto_execute"]
+    all_profiles, targets, addressed_specific = review["all_profiles"], review["targets"], review["addressed_specific"]
+    replies, visit_counts = list(review["replies"]), dict(review["visit_counts"])
+    compact_retry_used = review.get("compact_retry_used", False)
     per_agent_cap = 2 if (is_team_ask and effective_max_hops >= 2) else 1
     max_turns = max(1, min(6, effective_max_hops + 1)) if is_team_ask else max(1, len(targets) + effective_max_hops)
     first_agent = targets[0]
-    queue = [(t, message_id, text, author, 0) for t in targets]
-    support, consulted = [], set()
-    support_memory = {}
-    missing_files = set()
-    unavailable_cue = ""
+    queue = list(review["queue"])
+    support, consulted = review["support"], set(review.get("consulted") or [])
+    support_memory = review["support_memory"]
+    missing_files = set(review.get("missing_files", []))
+    unavailable_cue = review.get("unavailable_cue", "")
+    internal_debate = False
     allow_support = effective_max_hops > 0 and not engine._active_repo_task(room)[1]
 
     def delegate(need, parent, requester=None, evidence=""):
@@ -582,6 +793,9 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
         if need.get("initial") and (pc.get("specialist_profiles") or {}).get(key, {}).get("last_revision") == revision:
             return False
         consulted.add(key)
+        review["consulted"] = sorted(consulted)
+        if discovery:
+            room.save()
         existing = engine.consultation_companion(room, key, existing)
         name = existing["name"]
         assignment = engine.orchestrator_announce(
@@ -639,18 +853,37 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             + (f" (`{revision[:8]}`)" if revision else "")
             + " y di qué mejorarías primero con impacto real; contrastadlo entre vosotros sin rodeos.",
             reply=message_id,
-            evidence={"kind": "review_started", "revision": revision, "files": inspected_paths},
+            evidence={"kind": "review_started", "revision": revision, "files": inspected_paths,
+                      "review_id": review["review_id"]},
+            key=f"pc-review-start-{review['review_id']}",
         )
 
     free_discovery = discovery and isinstance(hclient, OpenRouterFreeClient)
-    review_open_event = announce_review() if is_team_ask and not free_discovery else None
-    if allow_support and not addressed_specific:
+    if free_discovery:
+        try:
+            _restore_free_limits(room, hclient)
+        except HermesError as exc:
+            if not is_free_rate_limit(exc):
+                raise
+            review.update(state="rate_limited", suspended=True, retry_after_until=exc.retry_after_until)
+            report_free_rate_limit(room, exc, reply_to=message_id, dedup_key=dedup_key, replies=replies,
+                                   run=review, review=review, on_progress=on_progress)
+            return _review_result(review)
+    review_open_event = review.get("review_event_id")
+    if not review_open_event and is_team_ask and not free_discovery:
+        review_open_event = review["review_event_id"] = announce_review()
+    if allow_support and not addressed_specific and not review.get("support_started"):
+        review["support_started"] = True
         for need in chat_dialogue.specialist_plan(text, objective, repo_files, discovery=is_team_ask and bool(revision)):
             if not chat_dialogue.covering_specialist(targets, need["key"]):
                 delegate(need, message_id)
 
     try:
         while queue and len(replies) < max_turns:
+            if discovery and room.d.get("blocked"):
+                review.update(state="ready", suspended=True)
+                room.save()
+                return _review_result(review, paused=True)
             agent, reply_to_id, prompt_text, prompt_author, hop = queue.pop(0)
             akey = agent["name"].casefold()
             if visit_counts.get(akey, 0) >= per_agent_cap:
@@ -664,9 +897,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 if peers else ""
             )
 
-            run_id = f"chat-{room.id[:8]}-{uid()[:8]}"
-            run = {
-                "run_id": run_id,
+            run = review.get("current") or {
+                "run_id": f"chat-{room.id[:8]}-{uid()[:8]}",
                 "agent_id": agent.get("agent_id", ""),
                 "agent": agent["name"],
                 "role": agent.get("role") or agent.get("profile_id", "agente"),
@@ -680,6 +912,9 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 "started_at": int(time.time()),
                 "internal_coordination": internal_debate,
             }
+            run_id = run["run_id"]
+            run["state"] = "running"
+            review.update(current=run, agent=agent["name"])
             pc["chat_run"] = run
             room.save()
             engine._notify(on_progress)
@@ -689,6 +924,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 pclient, hclient = engine.make_clients(
                     room, paperclip_client=paperclip_client, hermes_client=hermes_client
                 )
+                if _changed_review_connection(room, review, pclient, hclient):
+                    return _review_result(review)
                 for field, client in (("paperclip_url", pclient), ("worker_url", hclient)):
                     url = getattr(client, "base_url", None)
                     if isinstance(url, str):
@@ -711,7 +948,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 if discovery and isinstance(hclient, OpenRouterFreeClient):
                     candidates = hclient.discovery_candidates(route)
                 if is_team_ask and review_open_event is None:
-                    review_open_event = announce_review()
+                    review_open_event = review["review_event_id"] = announce_review()
                 selected = candidates[0] if candidates else route["primary_model"]
                 run.update(route_model=selected, route=route,
                            max_tokens=route["max_tokens"] if discovery else min(route["max_tokens"], 700),
@@ -737,9 +974,11 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 raw_text = ""
                 resp = {}
                 parsed = {}
-                unavailable = set(missing_files)
-                already_loaded_cue = ""
-                for fetch_try in range(3):
+                unavailable = set(run.get("unavailable", missing_files))
+                already_loaded_cue = run.get("fetch_cue", "")
+                for fetch_try in range(run.get("fetch_try", 0), 3):
+                    run.update(fetch_try=fetch_try, fetch_cue=already_loaded_cue, unavailable=sorted(unavailable))
+                    review.update(snippets=snippets, inspected_paths=inspected_paths, missing_files=sorted(missing_files))
                     sub_run_id = run_id if fetch_try == 0 else f"{run_id}-f{fetch_try}"
                     policy = profile_policy(agent["profile_id"], "verify", inspected_paths)
                     compact_snippets = [
@@ -804,12 +1043,18 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                         },
                     ]
                     run["evidence_paths"] = [s["path"] for s in compact_snippets if s.get("path")]
-                    if discovery and not compact_retry_used:
+                    if discovery and not compact_retry_used and not run.get("compact_prompt"):
+                        diagnostic = chat_dialogue.diagnostic_evidence(room.root, revision, compact_snippets, repo_files)
+                        run["diagnostic"] = diagnostic
                         run["compact_prompt"] = chat_dialogue.compact_diagnostic(
-                            agent["name"], prompt_text, revision, compact_snippets)
+                            agent["name"], prompt_text, revision, [diagnostic] if diagnostic else [])
                     resp = _chat_completion(room, run, hclient, sub_run_id, messages, candidates=candidates,
                                             on_delta=None if discovery else on_delta)
                     resp = _retry_diagnostic(room, run, resp, pclient, hclient, agent, on_progress=on_progress)
+                    diagnostic = run.get("diagnostic") or {}
+                    if run.get("compact_retry") and diagnostic.get("path") not in inspected_paths and diagnostic.get("path"):
+                        snippets.append(diagnostic)
+                        inspected_paths.append(diagnostic["path"])
                     compact_retry_used = compact_retry_used or bool(run.get("compact_retry"))
                     sub_run_id = run["dispatch_id"]
                     remote_rid = resp.get("run_id") or sub_run_id
@@ -830,6 +1075,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                         return {"duplicate": False, "pending_recovery": True, "run_id": run_id, "replies": replies}
 
                     if _incomplete_reply(room, sub_run_id, resp, run["route_model"], reply_to_id, dedup_key, turn=run):
+                        review["state"] = "incomplete"
+                        room.save()
                         return {"duplicate": False, "status": "incomplete", "run_id": run_id, "replies": replies}
                     raw_text = (resp.get("text") or "").strip()
                     parsed = chat_dialogue.parse_dialogue_response(raw_text, repo_files=repo_files)
@@ -918,7 +1165,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                             f"Reformula en {initial_readme} sin depender de ellos. "
                         )
                 replies.append(reply_obj)
-                recent.append({"id": ev_id, "author": agent["name"], "text": reply_text[:900], "reply": reply_to_id})
+                if not any(note["id"] == ev_id for note in recent):
+                    recent.append({"id": ev_id, "author": agent["name"], "text": reply_text[:900], "reply": reply_to_id})
                 if reply_obj.get("reviewer") and reply_obj.get("stance") in ("agree", "refine", "reject"):
                     for entry in parsed["support_feedback"]:
                         skill, _ = chat_dialogue.specialist_identity(entry["skill"][:80])
@@ -1005,6 +1253,10 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                                 key=f"handoff-{run_id}",
                             )
                         queue.append((next_peer, ev_id, reply_text, agent["name"], hop + 1))
+                review.update(state="ready", current=None, replies=list(replies), queue=list(queue),
+                              visit_counts=dict(visit_counts), snippets=snippets, inspected_paths=inspected_paths,
+                              missing_files=sorted(missing_files), unavailable_cue=unavailable_cue,
+                              compact_retry_used=compact_retry_used, agent=queue[0][0]["name"] if queue else "")
             finally:
                 if (pc.get("chat_run") or {}).get("state") != "pending_recovery":
                     pc["chat_run"] = None
@@ -1012,8 +1264,13 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
     except Exception as exc:
         if is_free_rate_limit(exc):
             _remember_free_limits(room, hclient)
-            return report_free_rate_limit(room, exc, reply_to=message_id, dedup_key=dedup_key,
-                                          run=run, replies=replies, on_progress=on_progress)
+            review.update(state="rate_limited", suspended=True, retry_after_until=exc.retry_after_until, snippets=snippets,
+                          inspected_paths=inspected_paths, missing_files=sorted(missing_files))
+            report_free_rate_limit(room, exc, reply_to=message_id, dedup_key=dedup_key,
+                                   run=run, replies=replies, review=review if discovery else None, on_progress=on_progress)
+            return _review_result(review)
+        review["state"] = "incomplete"
+        room.save()
         # Close an announced review with a visible reason.
         if review_open_event is not None:
             engine.orchestrator_announce(
@@ -1029,6 +1286,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
         chat_ledger[dedup_key] = {"at": int(time.time()), "replies": [r["event_id"] for r in replies]}
         room.save()
 
+    if discovery and review.get("suspended") and not delegated(room):
+        allow_auto_execute = False
     wants_auto_exec = allow_auto_execute is not False and bool(
         (is_proceed or engine._AUTONOMOUS_ACTION_RE.search(text or ""))
         and not engine._PURE_QUESTION_RE.search(text or "")
@@ -1090,6 +1349,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     create_path=create_new,
                     work_spec=compiled_spec,
                     message_id=message_id,
+                    request_id=review.get("request_id") or (review["review_id"] if discovery and message_id is None else None),
                     source_channel=origin_channel,
                     paperclip_client=paperclip_client,
                     hermes_client=hclient,
@@ -1158,6 +1418,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 + f"El siguiente paso es aclarar objetivo, alcance y primer hito en `#{initial_readme}`.",
                 reply=replies[-1]["event_id"],
                 evidence={"kind": "readme_next_step", "revision": revision, "file": initial_readme},
+                key=f"pc-review-readme-step-{review['review_id']}",
             )
             pc["last_proposal"] = dict(
                 kind="readme_start",
@@ -1175,6 +1436,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     "La propuesta está en **Detalles → Mejora de código**.",
                     reply=event,
                     evidence={"kind": "proposal_ready", "file": initial_readme},
+                    key=f"pc-review-readme-proposal-{review['review_id']}",
                 )
             engine._notify(on_progress)
         elif (pc.get("auto_chain") or {}).get("finishing"):
@@ -1202,12 +1464,16 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                         "option_a": opt_a,
                         "option_b": opt_b,
                     },
+                    key=f"pc-review-duel-{review['review_id']}",
                 )
                 engine._notify(on_progress)
-                return {"duplicate": False, "replies": replies, "duel_offer": duel_offer}
+                review.update(state="completed", current=None)
+                room.save()
+                return _review_result(review, duplicate=False, duel_offer=duel_offer)
 
             chain = pc.setdefault("auto_chain", {})
-            misses = int(chain.get("consecutive_inconclusive") or 0) + 1
+            misses = review.get("inconclusive_count") or int(chain.get("consecutive_inconclusive") or 0) + 1
+            review["inconclusive_count"] = misses
             chain["consecutive_inconclusive"] = misses
             paused_loop = misses >= 2
             if paused_loop:
@@ -1226,5 +1492,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 + (" Pauso el encadenamiento automático tras 2 rondas sin acuerdo concreto; escribe una indicación o «Sigue» para retomarlo." if paused_loop else ""),
                 reply=replies[-1]["event_id"],
                 evidence={"kind": "review_inconclusive", "revision": revision, "paused": paused_loop},
+                key=f"pc-review-inconclusive-{review['review_id']}",
             )
-    return {"duplicate": False, "replies": replies}
+    review.update(state="completed", current=None)
+    room.save()
+    return _review_result(review, duplicate=False)

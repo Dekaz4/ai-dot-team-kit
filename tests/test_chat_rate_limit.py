@@ -86,6 +86,7 @@ class DiscoveryRateLimitTests(unittest.TestCase):
         # and the boot probe are replaced; provider, repository and storage are real fixtures.
         backend = Mock(spec=ChatBackend)
         backend.lock = threading.RLock()
+        backend._queued_review_sources = {}
         backend._services_ready.return_value = True
         backend._enqueue_room_job.side_effect = lambda room_id, fn: fn()
         msg_id = self.room.human("Busca mejoras")

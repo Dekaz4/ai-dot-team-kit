@@ -629,6 +629,72 @@ function updatePipelineRail(r) {
     `<button type="button" class="rail-step ${stCls(isDuelReady, previewReady)}" onclick="${isDuelReady ? 'openDuelSandbox()' : 'openPreviewTab()'}" title="Abrir vista previa aislada y línea temporal">${icon(isDuelReady ? "duel" : "eye")}<span>${esc(previewLabel)}</span></button>`;
 }
 
+function reviewAction(r, now = Date.now() / 1000) {
+  const pending = r.paperclip?.pending_review;
+  const fresh = {label:"Buscar mejoras", detail:"", id:null, disabled:searchUnavailable(r)};
+  if (!pending) return fresh;
+  const previous = pending.revision ? ` (${pending.revision.slice(0, 10)})` : "";
+  if (pending.state === "stale") {
+    return {...fresh, detail:`El proyecto cambió desde la última revisión${previous}. Puedes iniciar otra sobre el commit actual.`};
+  }
+  if (pending.state === "incomplete") {
+    return {...fresh, detail:`La revisión${previous} quedó incompleta y agotó su reintento. Buscar mejoras inicia una revisión nueva.`};
+  }
+  const agent = pending.agent ? ` · ${pending.agent}` : "";
+  const remaining = Math.max(0, Math.ceil(Number(pending.retry_at || 0) - now));
+  const messages = {
+    ready:"Revisión pendiente",
+    running:"Revisión en curso",
+    uncertain:"Resultado sin confirmar. Comprueba el historial del proveedor.",
+    rate_limited:remaining ? `El proveedor permite retomar la revisión a las ${new Date(Number(pending.retry_at) * 1000).toLocaleTimeString("es-ES")}.` : "La espera del proveedor ha terminado.",
+  };
+  const canResume = pending.state === "ready" || (pending.state === "rate_limited" && !remaining);
+  return {label:"Retomar revisión", id:pending.id, disabled:!canResume || searchUnavailable(r),
+          detail:(messages[pending.state] || "Estado de la revisión pendiente de confirmar.") + agent};
+}
+
+function renderReviewControls(r) {
+  const target = r.review_target || {};
+  const pending = r.paperclip?.pending_review;
+  const revision = pending && !["stale", "incomplete"].includes(pending.state) ? pending.revision || target.revision : target.revision;
+  const commit = value => value ? `<code title="${esc(value)}">${esc(value.slice(0, 10))}</code>` : "commit sin confirmar";
+  const source = document.getElementById("reviewTarget");
+  source.innerHTML = target.path ? `El equipo revisa <bdi>${esc(target.path)}</bdi> · ${esc(target.branch || "sin rama")} · ${commit(revision)}` : "";
+  const application = document.getElementById("reviewApplication");
+  const otherCheckout = target.matches_application === false && !!target.application_path;
+  const otherRevision = !!(target.application_revision && revision && revision !== target.application_revision);
+  application.hidden = !(target.application_path && (otherCheckout || otherRevision));
+  application.innerHTML = application.hidden ? "" : `Dot Chat abierto desde <bdi>${esc(target.application_path)}</bdi> · ${commit(target.application_revision)}`;
+  document.getElementById("btnOpenApplicationRoom").hidden = !otherCheckout;
+  const action = reviewAction(r);
+  document.getElementById("quickSearchLabel").textContent = action.label;
+  const status = document.getElementById("reviewStatus");
+  if (status.textContent !== action.detail) status.textContent = action.detail;
+  status.hidden = !action.detail;
+  const search = document.getElementById("btnConsultCode");
+  search.disabled = S.consultBusy || S.workBusy || action.disabled;
+  search.title = action.detail || (action.disabled ? "Disponible al terminar el turno o la tarea" : "Comparar oportunidades de mejora");
+  document.getElementById("consultLabel").textContent = S.consultBusy && !pending ? "Consultando…" : action.label;
+}
+
+async function openApplicationRoom() {
+  const previous = S.room;
+  const target = previous?.review_target;
+  if (!target?.application_path || target.matches_application !== false) return;
+  const button = document.getElementById("btnOpenApplicationRoom");
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const data = await api("/api/projects/link", {path:target.application_path, project_name:"Dot Chat"});
+    if (S.room?.id !== previous.id) return;
+    if (data.active_room?.review_target?.matches_application !== true) {
+      throw new Error("La sala devuelta corresponde a otra carpeta. Comprueba la carpeta de la aplicación.");
+    }
+    await switchRoom(data.active_room.id);
+  } catch (e) { toast(e.message, true); }
+  finally { button.disabled = false; }
+}
+
 function updateRoomHeader(r) {
   updatePinnedMilestone(r);
   updatePipelineRail(r);
@@ -670,10 +736,7 @@ function updateRoomHeader(r) {
     `${name}: ${serviceStates[info.state] || info.state}`);
   sub.title = [sub.textContent, ...services].join("\n");
 
-  const search = document.getElementById("btnConsultCode");
-  search.disabled = S.consultBusy || S.workBusy || searchUnavailable(r);
-  search.title = searchUnavailable(r) ? "Disponible al terminar el turno o la tarea" : "Comparar oportunidades de mejora";
-  document.getElementById("consultLabel").textContent = S.consultBusy ? "Consultando…" : "Buscar mejoras";
+  renderReviewControls(r);
   const decision = r.paperclip?.active_execution?.awaiting_master_approval || (!r.paperclip?.active_execution && r.paperclip?.proposal?.important) || a.can_integrate;
   document.getElementById("btnToggleDrawer").className = `hdr-btn${decision ? ' needs-decision' : ''}`;
   document.getElementById("detailsButtonLabel").textContent = decision ? "Tu decisión" : "Detalles";
@@ -722,7 +785,7 @@ function applyRoomDelta(delta, scrollBottom = false) {
   // Merge updated metadata cleanly into active room
   for (const k of ["automation", "engine", "paperclip", "team", "team_assessment", "agent_setup", "blocked", "pending",
                    "limits", "usage", "members", "default_recipient", "kit_status", "work", "draft",
-                   "job_card", "retry", "live", "service_status"]) {
+                   "job_card", "retry", "live", "service_status", "review_target"]) {
     if (k in delta) S.room[k] = delta[k];
   }
   if (delta.budget) S.budget = delta.budget;
@@ -961,9 +1024,10 @@ function workPanel(r, inline) {
     title = S.prefs.auto_work === false ? "Conversación manual" : "A la espera de un encargo";
     detail = a.delegated ? "Dekaz puede iniciar la mejora que elija el equipo." :
       S.prefs.auto_work === false ? "Puedes revisar una idea antes de empezar." : "El equipo comparará opciones cuando pidas una mejora.";
+    const review = reviewAction(r);
     return `<section class="work-status work-idle"><span class="metric-icon">${icon('code')}</span>
       <div><strong>${esc(title)}</strong><p>${esc(detail)}</p></div></section>` +
-      (live ? "" : `<div class="work-shortcuts">${button('inspect', 'Buscar mejoras', false, S.consultBusy || searchUnavailable(r))}${button('manual', 'Definir manualmente')}</div>`);
+      (live ? "" : `<div class="work-shortcuts">${button('inspect', review.label, false, S.consultBusy || review.disabled)}${button('manual', 'Definir manualmente')}</div>`);
   }
   const flow = a.flow || {};
   if (flow.responsable) extra += `<div class="work-note">Responsable: ${esc(flow.responsable)}</div>`;
@@ -1708,13 +1772,15 @@ function searchUnavailable(r) {
 
 async function doConsult(mode) {
   if (!S.room || S.consultBusy || S.workBusy) return;
+  const review = mode === "search" ? reviewAction(S.room) : null;
+  if (review?.id && review.disabled) return toast(review.detail);
   if (mode !== "team" && searchUnavailable(S.room)) return toast("El equipo está ocupado. Se conserva el turno actual.");
   const id = S.room.id;
   S.consultBusy = true;
   updateRoomHeader(S.room);
   renderDrawer(S.room);
   try {
-    const res = await api("/api/consult", { room_id: id, mode });
+    const res = await api("/api/consult", { room_id: id, mode, ...(review?.id ? {pending_review_id:review.id} : {}) });
     if (S.room?.id !== id) return;
     S.room = res.room; S.rooms = res.rooms;
     if (res.budget) S.budget = res.budget;
@@ -2405,6 +2471,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("btnTeamDebate").onclick = () => doConsult("team");
   document.getElementById("btnConsultCode").onclick = () => doConsult("search");
+  document.getElementById("btnOpenApplicationRoom").onclick = openApplicationRoom;
   document.getElementById("btnStopResume").onclick = () => runWorkButton((S.room?.blocked || S.room?.paperclip?.auto_chain?.paused) ? "resume" : "stop");
   document.getElementById("btnFinishRelease").onclick = async () => {
     if (!S.room || S.workBusy) return;
@@ -2688,6 +2755,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   window.addEventListener("pagehide", notifyWindowClosing);
   setInterval(() => {
+    if (S.room?.paperclip?.pending_review?.state === "rate_limited") renderReviewControls(S.room);
     if (!closingSent) fetch("/api/heartbeat", { method: "POST", headers: { "X-DotChat-Token": TOKEN } }).catch(() => {});
   }, 3000);
 

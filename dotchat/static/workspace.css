@@ -274,6 +274,16 @@ button, input, select, textarea { font-family: inherit; }
 .status-dot.typing { background: var(--online); box-shadow: 0 0 0 3px color-mix(in srgb, var(--online) 22%, transparent); }
 
 .header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.chat-header { flex-wrap: wrap; }
+.review-bar {
+  flex: 1 0 100%; min-width: 0; display: flex; align-items: center; gap: 8px;
+  padding-top: 6px; border-top: 1px solid var(--border);
+}
+.review-bar [hidden] { display: none; }
+.review-context { flex: 1; min-width: 0; color: var(--header-sub); font-size: 11px; line-height: 1.45; }
+.review-context > div { overflow-wrap: anywhere; }
+.review-context code { font: 500 10.5px/1.45 ui-monospace, Consolas, monospace; color: var(--header-ink); }
+#reviewStatus { color: var(--accent); }
 .hdr-btn {
   height: 32px; border: 1px solid var(--border); background: var(--card-bg); color: var(--ink);
   border-radius: 8px; padding: 0 11px; font-size: 12px; font-weight: 650; cursor: pointer;
@@ -992,6 +1002,8 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
   .pinned-milestone { justify-content: flex-start; }
 }
 @media(max-width: 580px) {
+  .review-bar { flex-wrap: wrap; }
+  .review-context { flex-basis: 55%; }
   .project-mark, #btnAtHint, #btnHashHint { display: none; }
   .header-actions { flex-wrap: wrap; justify-content: flex-end; max-width: 52%; }
   .composer-wrap { padding: 7px 9px; }
