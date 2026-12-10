@@ -99,6 +99,16 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         self.assertFalse(client.mock_calls)
         self.assertFalse(self.room.d["paperclip"]["active_task"])
 
+    def test_sigue_keeps_active_review_in_its_existing_route(self):
+        self.room.d["paperclip"]["active_task"] = {
+            "issue_id": "P-8", "state": "ready", "phase": "verify", "path": "app.py",
+            "reviewer": {"name": "Brais"},
+        }
+        msg = self.room.human("Sigue")
+        with patch.object(engine, "_active_repo_task", side_effect=AssertionError("unexpected recovery")):
+            result = engine.orchestrate_from_chat(self.room, text="Sigue", message_id=msg)
+        self.assertEqual(result["action"], "already_running")
+
     def test_short_status_question_uses_persisted_task_without_model(self):
         task = {"issue_id": "DEMO-2", "title": "Corregir el saludo", "phase": "execute",
                 "implementer": {"name": "Vega"}, "state": "retry_pending"}

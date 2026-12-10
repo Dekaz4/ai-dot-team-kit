@@ -563,10 +563,17 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
                            or not _AUTONOMOUS_ACTION_RE.search(clean) or _PURE_QUESTION_RE.search(clean)):
         return None  # Regular chat / team dialogue -> handle_chat_message
 
-    if is_proceed and origin_channel == "master" and message_id and not engine._active_repo_task(room)[1]:
+    if is_proceed and origin_channel == "master" and message_id and not pc.get("active_task"):
         from . import dialogue_runner
         interrupted = dialogue_runner.interrupted_commit_request(room, message_id)
         if interrupted:
+            _, current = engine._active_repo_task(room)
+            if current:
+                event = engine.orchestrator_announce(
+                    room, f"El proyecto tiene un encargo activo: {current['title']} ({current['state']}).",
+                    reply=message_id, evidence={"kind": "already_running", "issue_id": current["issue_id"]},
+                )
+                return {"orchestrated": True, "action": "already_running", "event_id": event}
             mismatch = check_commit_target(room, interrupted["text"], message_id)
             if mismatch:
                 return mismatch
