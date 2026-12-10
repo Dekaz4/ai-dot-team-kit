@@ -1,5 +1,6 @@
 """Visible agent-to-agent dialogue runner, recovery & consensus closing to Paperclip execution."""
 import json
+import math
 import re
 import time
 
@@ -91,6 +92,91 @@ def _record_and_emit_chat_reply(room, agent_info, *, run_id, reply_to_id, origin
     return ev_id, parsed, reply_obj
 
 
+def is_free_rate_limit(exc):
+    return (isinstance(exc, HermesError) and exc.kind in ("quota", "stream_error") and exc.status == 429
+            and bool(getattr(exc, "rate_limit_identity", "")))
+
+
+def _remember_free_limits(room, client):
+    if not isinstance(client, OpenRouterFreeClient):
+        return
+    pc = room.d["paperclip"]
+    snapshot = {"identity": client.rate_limit_identity, "limits": client.rate_limit_snapshot()}
+    if snapshot["limits"] and pc.get("free_chat_limits") != snapshot:
+        pc["free_chat_limits"] = snapshot
+        room.save()
+
+
+def _restore_free_limits(room, client):
+    if not isinstance(client, OpenRouterFreeClient):
+        return
+    identity = client.rate_limit_identity
+    # The same OpenRouter connection may be used in several rooms.
+    for saved_room in tuple(room.store.rooms.values()):
+        pc = saved_room.d.get("paperclip") or {}
+        saved = pc.get("free_chat_limits") or {}
+        if saved.get("identity") == identity:
+            for limit in saved.get("limits", []):
+                client.restore_rate_limit(limit["scope"], limit["model"], limit["retry_after_until"])
+        notice = pc.get("free_chat_notice") or {}
+        if notice.get("identity") == identity:
+            client.restore_rate_limit(notice["scope"], notice["model"], notice["until"])
+    client.raise_if_rate_limited()
+
+
+def chat_request_key(room, message_id, request_id):
+    if request_id:
+        return f"chat-{room.id}-{str(request_id).strip()}"
+    if message_id is not None:
+        return f"chat-message-{room.id}-{message_id}"
+    return None
+
+
+def report_free_rate_limit(room, exc, *, reply_to=None, dedup_key=None, run=None, replies=(), on_progress=None):
+    """Keep one visible notice per cooldown, and settle each request ID that encountered it."""
+    from . import paperclip_engine as engine
+
+    pc = engine._pc(room)
+    run = run or {}
+    now = time.time()
+    scope = exc.rate_limit_scope
+    model = exc.model if scope == "upstream" else ""
+    identity = exc.rate_limit_identity
+    until = exc.retry_after_until
+    retry_after = max(1, until - now)
+    notice = pc.get("free_chat_notice") or {}
+    if (notice.get("identity"), notice.get("scope"), notice.get("model")) == (identity, scope, model) and notice["until"] > now:
+        event = notice["event"]
+        until = max(until, notice["until"])
+    else:
+        if retry_after < 60:
+            wait = f"{math.ceil(retry_after)} s"
+        elif retry_after < 3600:
+            wait = f"{math.ceil(retry_after / 60)} min"
+        else:
+            wait = f"{math.ceil(retry_after / 3600)} h"
+        reason = {
+            "upstream": "El proveedor del modelo gratuito está temporalmente saturado (HTTP 429).",
+            "account": "OpenRouter Free alcanzó el límite de la cuenta (HTTP 429).",
+        }.get(scope, "OpenRouter Free limitó las solicitudes (HTTP 429).")
+        event = engine.orchestrator_announce(
+            room, f"{reason} Puedes volver a intentarlo en unos {wait}.",
+            reply=reply_to,
+            evidence={"kind": "chat_rate_limited", "provider": "openrouter", "http_status": 429,
+                      "rate_limit_scope": scope, "retry_after_until": until, "model": exc.model,
+                      "agent": run.get("agent"), "revision": run.get("revision"), "run_id": exc.run_id},
+            key=f"pc-chat-rate-{dedup_key or reply_to or exc.run_id or int(now)}",
+        )
+    pc["free_chat_notice"] = {"identity": identity, "scope": scope, "model": model, "until": until, "event": event}
+    if dedup_key:
+        pc.setdefault("chat_ledger", {})[dedup_key] = {
+            "at": int(now), "status": "rate_limited", "retry_after_until": until, "replies": [event],
+        }
+    room.save()
+    engine._notify(on_progress)
+    return {"duplicate": False, "status": "rate_limited", "retry_after_until": until, "replies": list(replies)}
+
+
 def _chat_completion(room, run, client, call_id, messages, *, candidates=None, on_delta=None):
     """Pin each wire attempt before sending. A transport failure may have consumed the request."""
     run.update(dispatch_id=call_id, remote_run_id=call_id)
@@ -102,10 +188,15 @@ def _chat_completion(room, run, client, call_id, messages, *, candidates=None, o
             **({"discovery_candidates": candidates, "discovery_json": not run.get("compact_retry")} if candidates else {}),
         )
     except HermesError as exc:
+        if is_free_rate_limit(exc) and exc.partial_usage:
+            from . import paperclip_engine as engine
+            engine.record_run_cost(room, call_id, exc.partial_usage, model=exc.model)
         if exc.kind not in ("timeout", "connection", "uncertain", "truncated", "interrupted") or 400 <= exc.status < 500:
             raise
         return {"state": "running", "uncertain": True, "run_id": exc.run_id or call_id,
                 "error_kind": exc.kind, "usage": exc.partial_usage}
+    finally:
+        _remember_free_limits(room, client)
 
 
 def _retry_diagnostic(room, run, response, paperclip, client, agent, *, on_progress=None):
@@ -122,6 +213,7 @@ def _retry_diagnostic(room, run, response, paperclip, client, agent, *, on_progr
     retry_id = first_id + "-compact"
     candidates = None
     if isinstance(client, OpenRouterFreeClient):
+        _restore_free_limits(room, client)
         previous = (response.get("candidate_attempts") or [{}])[-1].get("candidate") or first_model
         candidates = client.discovery_candidates(run["route"], previous=previous)
         run["route_model"] = candidates[0]
@@ -214,7 +306,15 @@ def reconcile_chat_run(room, *, hermes_client=None):
     if rstate in ("running", "queued", "started"):
         return {"status": "running", "run_id": run_id}
 
-    remote = _retry_diagnostic(room, chat_run, remote, pclient, hclient, chat_run)
+    try:
+        remote = _retry_diagnostic(room, chat_run, remote, pclient, hclient, chat_run)
+    except HermesError as exc:
+        if not is_free_rate_limit(exc):
+            raise
+        pc["chat_run"] = None
+        _remember_free_limits(room, hclient)
+        return report_free_rate_limit(room, exc, reply_to=chat_run.get("reply"),
+                                      dedup_key=chat_run.get("dedup_key"), run=chat_run)
     rstate = (remote.get("state") or "completed").lower()
     if rstate in ("running", "queued", "started"):
         chat_run["remote_run_id"] = remote.get("run_id") or chat_run["dispatch_id"]
@@ -279,11 +379,11 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
 
     pc = engine._pc(room)
     chat_ledger = pc.setdefault("chat_ledger", {})
-    dedup_key = f"chat-{room.id}-{str(request_id).strip()}" if request_id else (
-        f"chat-message-{room.id}-{message_id}" if message_id is not None else None)
+    dedup_key = chat_request_key(room, message_id, request_id)
     if dedup_key and dedup_key in chat_ledger:
         entry = chat_ledger[dedup_key]
-        return {"duplicate": True, "status": entry.get("status", "completed"), "replies": entry.get("replies", [])}
+        return {"duplicate": True, "status": entry.get("status", "completed"), "replies": entry.get("replies", []),
+                **({"retry_after_until": entry["retry_after_until"]} if entry.get("retry_after_until") else {})}
     if pc.get("chat_run") and (pc["chat_run"].get("state") == "pending_recovery"
                                or (dedup_key and pc["chat_run"].get("dedup_key") == dedup_key)):
         return {"duplicate": True, "pending_recovery": True, "replies": []}
@@ -370,6 +470,12 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
         effective_max_hops = max(0, int(max_hops))
 
     pclient, hclient = engine.make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+    try:
+        _restore_free_limits(room, hclient)
+    except HermesError as exc:
+        if not is_free_rate_limit(exc):
+            raise
+        return report_free_rate_limit(room, exc, reply_to=message_id, dedup_key=dedup_key, on_progress=on_progress)
     if is_team_ask and room.d.get("managed_team") and not engine._active_repo_task(room)[1]:
         with engine._repo_lock(room.d["common"]):
             if not engine._active_repo_task(room)[1]:
@@ -524,11 +630,10 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
         support_memory[key] = name if existing.get("agent_id") else f"specialist:{key}"
         return True
 
-    review_open_event = None
-    if is_team_ask:
+    def announce_review():
         pc["last_proposal"] = None
         room.save()
-        review_open_event = engine.orchestrator_announce(
+        return engine.orchestrator_announce(
             room,
             f"@{targets[0]['name']}, échale un ojo crítico al proyecto"
             + (f" (`{revision[:8]}`)" if revision else "")
@@ -537,6 +642,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             evidence={"kind": "review_started", "revision": revision, "files": inspected_paths},
         )
 
+    free_discovery = discovery and isinstance(hclient, OpenRouterFreeClient)
+    review_open_event = announce_review() if is_team_ask and not free_discovery else None
     if allow_support and not addressed_specific:
         for need in chat_dialogue.specialist_plan(text, objective, repo_files, discovery=is_team_ask and bool(revision)):
             if not chat_dialogue.covering_specialist(targets, need["key"]):
@@ -603,6 +710,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 candidates = None
                 if discovery and isinstance(hclient, OpenRouterFreeClient):
                     candidates = hclient.discovery_candidates(route)
+                if is_team_ask and review_open_event is None:
+                    review_open_event = announce_review()
                 selected = candidates[0] if candidates else route["primary_model"]
                 run.update(route_model=selected, route=route,
                            max_tokens=route["max_tokens"] if discovery else min(route["max_tokens"], 700),
@@ -901,7 +1010,11 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     pc["chat_run"] = None
                     room.save()
     except Exception as exc:
-        # Anti-silence guarantee: if a team review opened, always close with a visible reason in the chat.
+        if is_free_rate_limit(exc):
+            _remember_free_limits(room, hclient)
+            return report_free_rate_limit(room, exc, reply_to=message_id, dedup_key=dedup_key,
+                                          run=run, replies=replies, on_progress=on_progress)
+        # Close an announced review with a visible reason.
         if review_open_event is not None:
             engine.orchestrator_announce(
                 room,

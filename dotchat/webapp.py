@@ -20,7 +20,7 @@ from .gitops import list_tracked_files, source, git
 from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
 from .store import AGENT_TEMPLATES, StoreDB, check, safe
-from . import automation, backup, chat_dialogue, dot_link, github, local_services, paperclip_engine, personal_dot, preview, teams
+from . import automation, backup, chat_dialogue, dialogue_runner, dot_link, github, local_services, paperclip_engine, personal_dot, preview, teams
 from .hermes import HermesClient, HermesError, OpenRouterFreeClient
 from .paperclip import PaperclipClient, PaperclipError
 from .web_assets import static_resource
@@ -466,6 +466,12 @@ class ChatBackend:
             except Exception as exc:
                 try:
                     with self.lock:
+                        if dialogue_runner.is_free_rate_limit(exc):
+                            dialogue_runner.report_free_rate_limit(
+                                room, exc, reply_to=message_id,
+                                dedup_key=dialogue_runner.chat_request_key(room, message_id, request_id),
+                            )
+                            return
                         room.event("Sistema", f"El turno de chat falló: {str(exc)[:240]}", technical=True, engine="paperclip")
                         if origin_channel == "master":
                             paperclip_engine.orchestrator_announce(

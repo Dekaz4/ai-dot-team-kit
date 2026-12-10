@@ -3,8 +3,10 @@ import hashlib
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 import json
+import math
 import re
 import socket
+import threading
 import time
 import urllib.error
 from urllib.parse import quote, urlparse
@@ -153,8 +155,11 @@ def _read_completion_stream(response, run_id, model, on_delta):
                 code = str(error.get("code") or "") if isinstance(error, dict) else ""
                 status = int(code) if code.isdigit() and len(code) <= 3 else 0
                 label = f" (HTTP {status})" if status else ""
-                raise HermesError("stream_error", f"El proveedor devolvió un error durante el streaming{label}.",
-                                  run_id=run_id, partial_usage=event.get("usage") or usage, status=status)
+                failure = HermesError("stream_error", f"El proveedor devolvió un error durante el streaming{label}.",
+                                      run_id=run_id, partial_usage=event.get("usage") or usage, status=status)
+                if status == 429:
+                    failure.rate_limit_scope, failure.retry_after = _rate_limit_details({}, event)
+                raise failure
             model = event.get("model") or model
             if isinstance(event.get("usage"), dict):
                 usage = dict(event["usage"])
@@ -509,6 +514,69 @@ class HermesClient:
 
 _OR_FREE_CACHE = {}
 _OR_FREE_CACHE_TTL = 600.0
+_OR_RATE_LIMITS = {}
+_OR_RATE_LOCK = threading.Lock()
+
+
+def _rate_limit_details(headers, body):
+    """Classify explicit limits only. A 429 or an upstream name alone has no scope."""
+    error = body.get("error") if isinstance(body, dict) else None
+    error = error if isinstance(error, dict) else {}
+    metadata = error.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    embedded = metadata.get("headers")
+    hints = {str(k).lower(): str(v)[:160] for k, v in (embedded if isinstance(embedded, dict) else {}).items()}
+    hints.update({str(k).lower(): str(v)[:160] for k, v in (headers or {}).items()})
+    declared = str(hints.get("x-ratelimit-scope") or metadata.get("rate_limit_scope")
+                   or metadata.get("scope") or "").strip().lower()
+    message = str(error.get("message") or "")[:2048].lower()
+    raw = str(metadata.get("raw") or "")[:4096].lower()
+    account = re.search(
+        r"free[ -]models?[- ]per[- ](?:day|minute)|(?:account|api[ -]?key|user)[ -]+(?:rate[ -]?)?(?:limit|quota)|"
+        r"(?:rate limit|quota) (?:exceeded )?for (?:your |this )?(?:account|api[ -]?key)", message)
+    if declared in ("account", "key", "user", "api_key") or account:
+        scope = "account"
+    elif declared in ("model", "upstream", "provider") or re.search(
+            r"rate[ -]?limited upstream|upstream (?:provider )?(?:is )?(?:rate[ -]?limited|at capacity|overloaded)|"
+            r"model (?:is )?(?:temporarily )?(?:at capacity|overloaded)",
+            message + " " + raw):
+        scope = "upstream"
+    else:
+        scope = "unknown"
+    delays = []
+    now = time.time()
+    for field in ("retry-after", "x-ratelimit-reset"):
+        value = hints.get(field, "").strip()
+        if not value:
+            continue
+        try:
+            number = float(value)
+            if field == "x-ratelimit-reset":
+                number = (number / 1000 if number >= 1e12 else number) - now
+        except ValueError:
+            try:
+                number = parsedate_to_datetime(value).timestamp() - now
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+        if math.isfinite(number) and 0 < number <= 10 * 366 * 86400:
+            delays.append(math.ceil(number))
+    # When a reset was omitted, impose a local backoff, without claiming a provider reset time.
+    return scope, max(delays, default=60)
+
+
+def _quota_error(identity, scope, model, until, run_id=""):
+    seconds = max(1, math.ceil(until - time.time()))
+    cause = {"upstream": f"El proveedor del modelo {model} ha limitado las solicitudes",
+             "account": "OpenRouter ha limitado las solicitudes de esta cuenta o clave",
+             "unknown": "OpenRouter ha limitado las solicitudes sin indicar el alcance"}[scope]
+    wait = f"{seconds} s" if seconds < 120 else f"{math.ceil(seconds / 60)} min"
+    error = HermesError("quota", f"{cause} (HTTP 429). Espera {wait} antes de volver a intentarlo.", status=429, run_id=run_id)
+    error.rate_limit_identity, error.rate_limit_scope = identity, scope
+    error.retry_after, error.model, error.candidate_attempts = seconds, model, []
+    error.retry_after_until = until
+    return error
+
+
 _OR_BACKUP_FREE_MODELS = (
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
     "meta/muse-ember-1.1:free",
@@ -548,6 +616,52 @@ class OpenRouterFreeClient:
         self.timeout = float(timeout)
         self._runs = {}
         self.before_candidate = None
+        self.rate_limit_identity = hashlib.sha256((self.base_url + "\0" + self.api_key).encode()).hexdigest()
+
+    def restore_rate_limit(self, scope, model, deadline):
+        if scope not in ("account", "unknown", "upstream"):
+            return
+        if scope == "upstream" and (not isinstance(model, str) or not model):
+            return
+        try:
+            until = float(deadline)
+        except (OverflowError, TypeError, ValueError):
+            return
+        key = (self.rate_limit_identity, model if scope == "upstream" else "")
+        if not math.isfinite(until) or until <= time.time():
+            return
+        with _OR_RATE_LOCK:
+            if until > (_OR_RATE_LIMITS.get(key) or {}).get("retry_after_until", 0):
+                _OR_RATE_LIMITS[key] = {"scope": scope, "model": model or "", "retry_after_until": until}
+            return _OR_RATE_LIMITS[key]["retry_after_until"]
+
+    def rate_limit_snapshot(self):
+        now = time.time()
+        with _OR_RATE_LOCK:
+            for key in [key for key, entry in _OR_RATE_LIMITS.items() if entry["retry_after_until"] <= now]:
+                del _OR_RATE_LIMITS[key]
+            return [dict(entry) for (identity, _), entry in _OR_RATE_LIMITS.items() if identity == self.rate_limit_identity]
+
+    def raise_if_rate_limited(self):
+        self._eligible_candidates(None)
+
+    def _eligible_candidates(self, candidates, run_id=""):
+        snapshot = self.rate_limit_snapshot()
+        blocked = next((e for e in snapshot if e["scope"] != "upstream"), None)
+        if not blocked:
+            if candidates is None:
+                return
+            waits = {e["model"]: e for e in snapshot}
+            ready = [model for model in candidates if model not in waits]
+            if ready or not candidates:
+                return ready
+            blocked = min((waits[m] for m in candidates), key=lambda e: e["retry_after_until"])
+        raise _quota_error(self.rate_limit_identity, blocked["scope"], blocked["model"], blocked["retry_after_until"], run_id)
+
+    def _rate_rejection(self, headers, body, model, run_id):
+        scope, delay = _rate_limit_details(headers, body)
+        until = self.restore_rate_limit(scope, model, time.time() + delay)
+        return _quota_error(self.rate_limit_identity, scope, model, until, run_id)
 
     def _headers(self, *, stream=False, idempotency_key=""):
         if not self.api_key:
@@ -641,26 +755,29 @@ class OpenRouterFreeClient:
 
     def discovery_candidates(self, route, *, previous=None):
         """Prefer available text models that advertise JSON output for short reviews."""
+        self.raise_if_rate_limited()
         available = self.models()
         if not available:
             raise HermesError("invalid", "El catálogo no ofrece modelos gratuitos para buscar mejoras.")
-        if not route.get("auto") and route["primary_model"] in available:
-            return [route["primary_model"]]
+        if not route.get("auto"):
+            if route["primary_model"] not in available:
+                raise HermesError("invalid", "El modelo gratuito seleccionado ya no aparece en el catálogo.")
+            return self._eligible_candidates([route["primary_model"]])
         parameters = _OR_FREE_CACHE.get(self.base_url, (0, (), {}))[2]
         ordered = dict.fromkeys([*route["candidates"], *available])
         def rank(model):
             advertised = parameters.get(model, ())
             return (model == previous, not bool({"response_format", "structured_outputs"}.intersection(advertised)),
                     "reasoning" in model.lower(), model == "openrouter/free")
-        return sorted((m for m in ordered if m in available), key=rank)
+        return self._eligible_candidates(sorted((m for m in ordered if m in available), key=rank))
 
-    def _candidate_chain(self, primary_model, *, allowed=None, limit=2, preferred_models=None):
+    def _candidate_chain(self, primary_model, *, allowed=None, preferred_models=None):
         first = ensure_openrouter_free_model(primary_model)
         available = self.models()
         preferred = dict.fromkeys(preferred_models if preferred_models is not None else (first, *_OR_BACKUP_FREE_MODELS, *available))
         return [model for model in preferred if model in available and
                 (allowed is None or model in allowed) and
-                (model.endswith(":free") or model == "openrouter/free")][:limit]
+                (model.endswith(":free") or model == "openrouter/free")]
 
     def _call_single_candidate(self, candidate, messages, *, max_tokens, reasoning_effort, run_id, idempotency_key, on_delta=None,
                                discovery=False, discovery_json=True):
@@ -715,7 +832,9 @@ class OpenRouterFreeClient:
         if data.get("error"):
             err = data["error"]
             code = int((err.get("code") if isinstance(err, dict) else 0) or 502)
-            raise HermesError("quota" if code in (402, 429) else "unknown", str(err)[:200], run_id=run_id, status=code)
+            if code == 429:
+                raise self._rate_rejection({}, data, fallback_model, run_id)
+            raise HermesError("quota" if code == 402 else "unknown", f"OpenRouter devolvió el error {code}.", run_id=run_id, status=code)
         choices = data.get("choices") or []
         text = ""
         finish = None
@@ -741,10 +860,19 @@ class OpenRouterFreeClient:
                         discovery_candidates=None, discovery_json=True):
         _ = (toolsets, fallback_runs)
         idem = str(idempotency_key or run_id)
-        chain = self._candidate_chain(model, allowed=allowed_models, limit=candidate_limit,
-                                      preferred_models=discovery_candidates)
+        self._eligible_candidates(None, run_id)
+        chain = self._candidate_chain(model, allowed=allowed_models, preferred_models=discovery_candidates)
+        if candidate_limit is None:
+            candidate_limit = len(chain)
         attempts = []
-        for idx, candidate in enumerate(chain):
+        while chain and len(attempts) < candidate_limit:
+            try:
+                candidate = self._eligible_candidates(chain, run_id)[0]
+            except HermesError as exc:
+                exc.candidate_attempts = attempts
+                raise
+            chain.remove(candidate)
+            idx = len(attempts)
             if self.before_candidate:
                 try:
                     self.before_candidate(candidate)
@@ -776,28 +904,34 @@ class OpenRouterFreeClient:
                 return res
             except HermesError as exc:
                 error = exc
+                if error.kind == "stream_error" and error.status == 429:
+                    error.retry_after_until = self.restore_rate_limit(error.rate_limit_scope, candidate, time.time() + error.retry_after)
+                    error.model, error.rate_limit_identity = candidate, self.rate_limit_identity
             except urllib.error.HTTPError as exc:
                 code = exc.code
-                retry_header = exc.headers.get("Retry-After") if exc.headers else None
-                exc.close()
-                kind = "auth" if code in (401, 403) else "quota" if code in (402, 429) else "unknown"
-                if 500 <= code < 600:
-                    kind = "uncertain"
-                error = HermesError(kind, f"OpenRouter ({candidate}) devolvió HTTP {code}.", run_id=run_id, status=code)
-                if code == 429 and retry_header:
-                    try:
-                        error.retry_after = max(0, int(retry_header))
-                    except ValueError:
+                try:
+                    if code == 429:
                         try:
-                            error.retry_after = max(0, parsedate_to_datetime(retry_header).timestamp() - time.time())
-                        except (TypeError, ValueError, OverflowError):
-                            error.retry_after = 0
+                            body = json.loads(exc.read(16384))
+                        except (TypeError, ValueError, OSError, HTTPException):
+                            body = {}
+                        error = self._rate_rejection(exc.headers, body, candidate, run_id)
+                    else:
+                        kind = "auth" if code in (401, 403) else "quota" if code == 402 else "unknown"
+                        if 500 <= code < 600:
+                            kind = "uncertain"
+                        error = HermesError(kind, f"OpenRouter ({candidate}) devolvió HTTP {code}.", run_id=run_id, status=code)
+                finally:
+                    exc.close()
             except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, HTTPException, json.JSONDecodeError):
                 error = HermesError("interrupted", f"Se perdió la respuesta de {candidate}.", run_id=run_id)
             entry.update(status=error.kind, http_status=error.status, usage=error.partial_usage)
+            scope = getattr(error, "rate_limit_scope", "")
+            if scope:
+                entry.update(rate_limit_scope=scope, retry_after=error.retry_after)
             error.candidate_attempts = attempts
-            if (error.status not in (404, 429) or error.kind in ("truncated", "stream_error")
-                    or getattr(error, "retry_after", 0) > 0 or idx + 1 == len(chain)):
+            can_failover = (error.status == 404 or scope == "upstream") and error.kind not in ("truncated", "stream_error")
+            if not can_failover or not chain or len(attempts) >= candidate_limit:
                 raise error from None
         raise HermesError("invalid", "No quedan modelos gratuitos disponibles dentro del presupuesto del encargo.", run_id=run_id)
 

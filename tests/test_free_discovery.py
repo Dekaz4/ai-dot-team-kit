@@ -2,7 +2,9 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dotchat.hermes import HermesError, OpenRouterFreeClient
@@ -86,6 +88,7 @@ class FreeDiscoveryTransportTests(unittest.TestCase):
         ]
         for kind, status, response in scenarios:
             with self.subTest(kind=kind):
+                self.client = OpenRouterFreeClient("fixture-" + kind, self.client.base_url)
                 self.responses = [response]
                 previous = len(self.bodies)
                 with self.assertRaises(HermesError) as failed:
@@ -94,6 +97,71 @@ class FreeDiscoveryTransportTests(unittest.TestCase):
                 self.assertEqual(len(self.bodies), previous + 1)
                 if kind == "quota":
                     self.assertEqual(failed.exception.retry_after, 90)
+
+    def test_upstream_rejection_switches_once_despite_retry_after_and_preserves_fixed_selection(self):
+        fixed = dict(self.route, auto=False, primary_model="text:free")
+        candidates = self.client.discovery_candidates(self.route)
+        upstream = {"error": {"message": "Provider returned error", "metadata": {
+            "provider_name": "Fixture", "raw": "text:free is temporarily rate-limited upstream."}}}
+        success = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        self.responses = [(429, [("Retry-After", "90")], json.dumps(upstream).encode()),
+                          (200, [], json.dumps(success).encode())]
+        receipt = self.send(candidates)
+        self.assertEqual([body["model"] for body in self.bodies], ["text:free", "fast-reasoning:free"])
+        self.assertEqual(receipt["candidate_attempts"][0]["rate_limit_scope"], "upstream")
+        reopened = OpenRouterFreeClient("fixture", self.client.base_url)
+        self.assertEqual(reopened.discovery_candidates(self.route), ["fast-reasoning:free"])
+        with self.assertRaises(HermesError) as waiting:
+            reopened.discovery_candidates(fixed)
+        self.assertEqual(waiting.exception.rate_limit_scope, "upstream")
+        self.assertEqual(waiting.exception.candidate_attempts, [])
+        self.assertEqual(waiting.exception.model, "text:free")
+        reopened.raise_if_rate_limited()  # A different free model remains eligible.
+        with patch("dotchat.hermes.time.time", return_value=waiting.exception.retry_after_until + 1):
+            self.assertEqual(reopened.discovery_candidates(fixed), ["text:free"])
+
+    def test_quota_and_ambiguous_limits_pause_all_candidates_and_survive_client_recreation(self):
+        reset = int(time.time()) + 600
+        denied = {"error": {"code": 429, "message": "Rate limit exceeded: free-models-per-day", "metadata": {
+            "headers": {"X-RateLimit-Reset": str(reset * 1000)}}}}
+        opaque = {"error": {"message": "Too many requests", "metadata": {"provider_name": "Fixture"}}}
+        for scope, body, status in (("account", denied, 429), ("unknown", opaque, 429), ("account", denied, 200)):
+            with self.subTest(scope=scope, status=status):
+                identity = f"credential-{scope}-{status}"
+                self.client = OpenRouterFreeClient(identity, self.client.base_url)
+                self.responses = [(status, [], json.dumps(body).encode())]
+                count = len(self.bodies)
+                with self.assertRaises(HermesError) as received:
+                    self.send(self.client.discovery_candidates(self.route))
+                error = received.exception
+                self.assertEqual(error.rate_limit_scope, scope)
+                self.assertEqual(len(error.candidate_attempts), 1)
+                self.assertEqual(len(self.bodies), count + 1)
+                self.assertEqual(error.model, "text:free")
+                self.assertEqual(error.rate_limit_identity, self.client.rate_limit_identity)
+                self.assertGreater(error.retry_after, 0)
+                if scope == "account":
+                    self.assertAlmostEqual(error.retry_after_until, reset, delta=1.2)
+                for _ in range(2):
+                    reopened = OpenRouterFreeClient(identity, self.client.base_url)
+                    with patch.object(reopened, "models", side_effect=AssertionError("unexpected network")), \
+                            self.assertRaises(HermesError) as blocked:
+                        reopened.discovery_candidates(self.route)
+                    self.assertEqual(blocked.exception.retry_after_until, error.retry_after_until)
+                    self.assertEqual(blocked.exception.candidate_attempts, [])
+                OpenRouterFreeClient(identity + "-separate", self.client.base_url).raise_if_rate_limited()
+                self.assertEqual(len(self.bodies), count + 1)
+
+    def test_restoring_a_wait_does_not_replace_a_longer_wait(self):
+        now = time.time()
+        with patch("dotchat.hermes.time.time", return_value=now):
+            self.client.restore_rate_limit("account", "text:free", now + 30)
+            self.client.restore_rate_limit("account", "text:free", now + 2)
+            snapshot = self.client.rate_limit_snapshot()
+            self.assertEqual(snapshot, [{"model": "text:free", "scope": "account", "retry_after_until": now + 30}])
+        with patch("dotchat.hermes.time.time", return_value=now + 31):
+            self.client.raise_if_rate_limited()
+            self.assertEqual(self.client.rate_limit_snapshot(), [])
 
     def test_busca_mejoras_recovers_one_free_diagnostic_on_its_selected_revision(self):
         temp = tempfile.TemporaryDirectory()

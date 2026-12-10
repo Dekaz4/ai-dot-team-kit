@@ -434,6 +434,15 @@ function renderEventHtml(e, grouped = false) {
     if (ev.run_id) evParts.push(`Turno ${ev.run_id}`);
     if (ev.previous_run_id) evParts.push(`Turno anterior ${ev.previous_run_id}`);
   }
+  if (!isMine && ev?.kind === "chat_rate_limited") {
+    const retryAt = new Date(Number(ev.retry_after_until) * 1000);
+    if (!isNaN(retryAt.getTime())) {
+      evParts.push(`Reintento disponible el ${retryAt.toLocaleString("es", {
+        day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit"
+      })}`);
+    }
+    if (ev.model) evParts.push(ev.model);
+  }
   const support = Array.isArray(e.specialist_sources) && e.specialist_sources.length ?
     `<details class="drawer-extra"><summary>Consultas del equipo (${e.specialist_sources.length})</summary>${e.specialist_sources.map(src =>
       `<p><strong>${esc(src.name)}</strong> · ${esc(src.summary)}</p>`).join("")}</details>` : "";
