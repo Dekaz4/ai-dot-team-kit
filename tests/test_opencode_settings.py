@@ -112,7 +112,7 @@ class PilotSettingsTests(unittest.TestCase):
         run = {"run_id": "pilot-1", "executor": "opencode"}
         task = dict(self.task, active_run=run, state="running", implementer={"name": "Vega"})
         self.room.d["paperclip"]["active_task"] = task
-        worker = opencode_pilot.Worker(self.room, run["run_id"])
+        worker = opencode_pilot.Worker(self.room, task["issue_id"], run["run_id"])
         with patch.dict(opencode_pilot._workers, {self.room.d["common"]: worker}):
             settings.configure(self.room, {"consent": {"approved": False, "data_scope": {}}})
         self.assertTrue(worker.cancel.is_set())
