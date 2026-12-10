@@ -98,6 +98,37 @@ class OpenCodeTurnTests(unittest.TestCase):
             self.assertEqual(git(self.repo, "rev-list", "--count", task["base_sha"] + ".." + published), "1")
             self.assertEqual(run.call_count, 1)
 
+    def reviewed_change(self):
+        with patch.object(pilot.opencode_executor, "run_execute", side_effect=self.reply):
+            delivery = self.step()["delivery"]
+        self.assertEqual(delivery["executor"], "opencode")
+        self.task.update(state="approved", phase="close", approved_sha=delivery["sha"])
+        self.room.save()
+        return delivery["sha"]
+
+    def test_pilot_close_without_delegation_waits_for_master_on_the_reviewed_sha(self):
+        self.db.set_prefs(auto_work=True, delegated=False)
+        sha = self.reviewed_change()
+        base = self.task["base_sha"]
+        self.task["master_approved_sha"] = base
+        pending = engine.orchestrator_auto_close(self.room, paperclip_client=self.pclient)
+        self.assertEqual(pending["state"], "awaiting_integration")
+        refused = engine.integrate_delivery(self.room, sha, paperclip_client=self.pclient, origin_channel="dot")
+        self.assertFalse(refused["integrated"])
+        self.assertEqual(git(self.repo, "rev-parse", "main"), base)
+        with self.assertRaises(ValueError):
+            engine.integrate_delivery(self.room, base, paperclip_client=self.pclient, origin_channel="master")
+        done = engine.integrate_delivery(self.room, sha, paperclip_client=self.pclient, origin_channel="master")
+        self.assertTrue(done["integrated"])
+        self.assertEqual(git(self.repo, "rev-parse", "main"), sha)
+
+    def test_pilot_close_with_delegation_integrates_reviewed_small_change(self):
+        self.db.set_prefs(auto_work=True, delegated=True)
+        sha = self.reviewed_change()
+        done = engine.orchestrator_auto_close(self.room, paperclip_client=self.pclient)
+        self.assertTrue(done["integration"]["integrated"])
+        self.assertEqual(git(self.repo, "rev-parse", "main"), sha)
+
     def test_pause_between_reservation_and_start_preserves_refs(self):
         entered, release = threading.Event(), threading.Event()
         def claim(*args):

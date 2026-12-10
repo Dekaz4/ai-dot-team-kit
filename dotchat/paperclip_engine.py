@@ -1350,6 +1350,8 @@ def _record_delivery(room, task, run_id, payload, applied, model, provider=None)
         "summary": payload.get("text") or "Cambio aplicado en rama aislada.",
         "at": int(time.time()),
     }
+    if provider == "nvidia_build":
+        delivery["executor"] = "opencode"
     task.setdefault("deliveries", []).append(delivery)
     # Persist optional private agent note / shared room decision from structured execution output
     if isinstance(payload.get("memory_note"), str) and payload["memory_note"].strip():
@@ -2319,6 +2321,17 @@ def _chat_evidence(room, request, *, include_source):
     return revision, ordered, snippets
 
 
+def _integration_gate(room, task, *, publish_external=False):
+    from .automation import delegated
+
+    large, reasons = assess_large_change(room, task, publish_external=publish_external)
+    if large:
+        return "awaiting_master_approval", reasons
+    if any(d.get("executor") == "opencode" for d in task.get("deliveries", [])) and not delegated(room):
+        return "awaiting_integration", ["La integración automática de OpenCode requiere delegación activa."]
+    return None, []
+
+
 def orchestrator_auto_close(room, *, paperclip_client=None, test_command=None):
     """Called automatically by MASTER IA once independent review approves a delivery."""
     lock = _repo_lock(room.d["common"])
@@ -2328,26 +2341,25 @@ def orchestrator_auto_close(room, *, paperclip_client=None, test_command=None):
         if not task or task.get("state") != "approved" or task.get("phase") != "close":
             return {"acted": False}
         sha = task.get("approved_sha") or task.get("head_sha")
-        is_large, large_reasons = assess_large_change(room, task)
-        if is_large and task.get("master_approved_sha") != sha:
-            task["state"] = "awaiting_master_approval"
-            task["large_change_reasons"] = large_reasons
+        gate, reasons = _integration_gate(room, task)
+        if gate and task.get("master_approved_sha") != sha:
+            task["state"] = gate
+            task["large_change_reasons"] = reasons if gate == "awaiting_master_approval" else []
             room.save()
             orchestrator_announce(
                 room,
-                f"Revisión completada sobre `{task['path']}` (`{sha[:10]}`), pero detecté un cambio grande: "
-                + " ".join(large_reasons)
+                f"Revisión completada sobre `{task['path']}` (`{sha[:10]}`). "
+                + " ".join(reasons)
                 + " Necesito tu aprobación explícita como **MASTER** para integrarlo.",
                 reply=task.get("last_review_event_id"),
-                evidence={"kind": "large_change_gate", "sha": sha, "file": task["path"]},
-                key=f"pc-orch-large-{sha}",
+                evidence={"kind": gate, "sha": sha, "file": task["path"]},
+                key=f"pc-orch-{gate}-{sha}",
             )
-            return {"acted": True, "state": "awaiting_master_approval", "large_change_reasons": large_reasons}
+            return {"acted": True, "state": gate, "large_change_reasons": task["large_change_reasons"]}
 
-        # Small verified change -> MASTER IA integrates and verifies automatically!
         orchestrator_announce(
             room,
-            f"@{task['reviewer']['name']} aprobó `{sha[:10]}` en `{task['path']}` y el cambio es acotado. "
+            f"@{task['reviewer']['name']} aprobó `{sha[:10]}` en `{task['path']}`. "
             f"Integro y verifico en `{task['target']}` automáticamente.",
             reply=task.get("last_review_event_id"),
             evidence={"kind": "auto_integrate", "sha": sha, "file": task["path"]},
@@ -2358,7 +2370,7 @@ def orchestrator_auto_close(room, *, paperclip_client=None, test_command=None):
             sha,
             paperclip_client=paperclip_client,
             test_command=test_command,
-            origin_channel="master",
+            origin_channel="master_ia",
         )
         return {"acted": True, "integration": res}
 
@@ -2468,7 +2480,7 @@ def approve_large_change(room, sha, *, origin_channel="master"):
     room.save()
     room.event(
         "Sistema",
-        f"MASTER aprobó explícitamente el cambio grande `{sha[:10]}`.",
+        f"MASTER aprobó explícitamente la integración de `{sha[:10]}`.",
         technical=True,
         engine="paperclip",
         key=f"pc-master-appr-{sha}",
@@ -2490,28 +2502,28 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
         check(task.get("approved_sha") == sha and task.get("head_sha") == sha,
               "Solo la aprobación de la última versión entregada habilita la integración.")
 
-        is_large, large_reasons = assess_large_change(room, task, publish_external=publish_external)
-        if is_large and task.get("master_approved_sha") != sha:
+        gate, reasons = _integration_gate(room, task, publish_external=publish_external)
+        if gate and task.get("master_approved_sha") != sha:
             if origin_channel != "master":
-                task["state"] = "awaiting_master_approval"
-                task["large_change_reasons"] = large_reasons
+                task["state"] = gate
+                task["large_change_reasons"] = reasons if gate == "awaiting_master_approval" else []
                 room.save()
                 room.event(
                     "Sistema",
-                    "Cambio grande reservado a MASTER: " + " ".join(large_reasons),
+                    "Integración pendiente de MASTER. " + " ".join(reasons),
                     technical=True,
                     engine="paperclip",
                     key=f"pc-need-master-{sha}",
                 )
                 return {
                     "integrated": False,
-                    "state": "awaiting_master_approval",
-                    "large_change_reasons": large_reasons,
+                    "state": gate,
+                    "large_change_reasons": task["large_change_reasons"],
                     "sha": sha,
                 }
             # Direct explicit MASTER call in the app counts as MASTER approval
             task["master_approved_sha"] = sha
-            task["large_change_reasons"] = large_reasons
+            task["large_change_reasons"] = reasons if gate == "awaiting_master_approval" else []
 
         if github_pr_checks_pending:
             task["state"] = "awaiting_pr_checks"
@@ -2719,7 +2731,7 @@ def status_view(room, *, config=None, files=None):
             "large_change_reasons": list(task.get("large_change_reasons") or []),
             "awaiting_master_approval": task.get("state") == "awaiting_master_approval",
             "rejections": len(task.get("rejections") or []),
-            "can_integrate": bool(task.get("approved_sha") and task["approved_sha"] == task["head_sha"] and task["state"] in ("approved", "awaiting_master_approval")),
+            "can_integrate": bool(task.get("approved_sha") and task["approved_sha"] == task["head_sha"] and task["state"] in ("approved", "awaiting_integration", "awaiting_master_approval")),
             "work_spec": {
                 "mode": (task.get("work_spec") or {}).get("mode", "local_ast"),
                 "risk": (task.get("work_spec") or {}).get("risk", "normal"),
