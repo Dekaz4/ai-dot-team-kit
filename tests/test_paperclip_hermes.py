@@ -44,6 +44,17 @@ def _init_git_repo(repo: Path):
     return run_git("rev-parse", "HEAD")
 
 
+class CandidateTestFeedbackTests(unittest.TestCase):
+    def test_summary_retains_the_failing_case_and_protects_test_values(self):
+        output = "FAIL: test_display (tests.test_user.Name)\nAssertionError: 'private value' != 'private value!'"
+        failure = hermes.CandidateTestFailure("unit", {"stdout": output}, "app.py")
+        self.assertEqual(failure.test_name, "test_display")
+        self.assertIn("índice 13", failure.detail)
+        self.assertNotIn("private", str(failure))
+        numeric = hermes.CandidateTestFailure("unit", {"stdout": "AssertionError: 2 != 1"}, "app.py")
+        self.assertIn("2 != 1", numeric.detail)
+
+
 class MockHermesServer:
     """Real local HTTP server implementing Hermes Gateway endpoints (/health, /v1/capabilities, /v1/models, /v1/runs)."""
 

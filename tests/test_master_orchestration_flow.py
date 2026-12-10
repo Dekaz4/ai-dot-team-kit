@@ -16,6 +16,111 @@ from tests.test_paperclip_hermes import MockHermesServer, MockPaperclipServer, _
 
 
 class MasterOrchestrationFlowTests(unittest.TestCase):
+    def test_team_commit_retries_truncated_reviewer_and_submits_once(self):
+        from dotchat.gitops import git
+        git(self.repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+        prompt = "@equipo haced una aportacion a este proyecto https://github.com/acme/demo y haced un commit"
+        proposals = {"text": "Propongo admitir nombres vacíos en app.py.", "proposal": {
+            "path": "app.py", "goal": "Usar un saludo neutro cuando falte el nombre",
+            "criteria": ["greet('') devuelve un saludo sin un espacio final"]}}
+        replies = [dict(state="completed", text=json.dumps(proposals)),
+                   dict(state="completed", finish_reason="length", text="PARTIAL_NOT_EVIDENCE"),
+                   dict(state="completed", finish_reason="stop",
+                        text=json.dumps({"stance": "agree", "text": "De acuerdo con este alcance en app.py."}))]
+        captured = []
+        client = Mock()
+        def chat(run_id, model, messages, **kwargs):
+            captured.append((run_id, model, messages))
+            return replies.pop(0)
+        client.chat_completion.side_effect = chat
+        msg_id = self.room.human(prompt)
+        self.assertIsNone(engine.orchestrate_from_chat(self.room, text=prompt, message_id=msg_id))
+        with patch("dotchat.chat_dialogue.specialist_plan", return_value=[]):
+            result = engine.handle_chat_message(self.room, text=prompt, message_id=msg_id,
+                                                request_id="team-commit", hermes_client=client)
+            repeated = engine.handle_chat_message(self.room, text=prompt, message_id=msg_id,
+                                                  request_id="team-commit", hermes_client=client)
+        self.assertTrue(repeated["duplicate"])
+        self.assertEqual(len(result["replies"]), 2)
+        task = self.room.d["paperclip"]["active_task"]
+        self.assertEqual((task["path"], task["base_sha"], task["phase"]), ("app.py", self.base_sha, "execute"))
+        self.assertNotEqual(task["implementer"]["agent_id"], task["reviewer"]["agent_id"])
+        self.assertEqual(len(captured), 3)
+        failed, retry = captured[1:]
+        self.assertEqual(retry[0], failed[0] + "-compact")
+        self.assertEqual(retry[1], failed[1])
+        request = json.loads(retry[2][-1]["content"])
+        self.assertEqual(request["propuesta"]["path"], "app.py")
+        self.assertEqual([item["path"] for item in request["evidencia"]], ["app.py"])
+        self.assertNotIn("PARTIAL_NOT_EVIDENCE", str(retry))
+        self.assertTrue(all("PARTIAL_NOT_EVIDENCE" not in e["text"] for e in self.room.events(30)))
+
+    def test_incomplete_commit_review_resumes_original_owner_request(self):
+        from dotchat import dialogue_runner
+        prompt = "@equipo preparad un commit"
+        msg = self.room.human(prompt)
+        client = Mock()
+        client.chat_completion.return_value = {"finish_reason": "length", "state": "completed", "text": "partial"}
+        with patch("dotchat.chat_dialogue.specialist_plan", return_value=[]):
+            result = engine.handle_chat_message(self.room, text=prompt, message_id=msg, request_id="once",
+                                                hermes_client=client)
+            repeated = engine.handle_chat_message(self.room, text=prompt, message_id=msg, request_id="once",
+                                                  hermes_client=client)
+        self.assertTrue(result["incomplete"])
+        self.assertTrue(repeated["duplicate"])
+        self.assertEqual(client.chat_completion.call_count, 2)
+        self.assertFalse(self.room.d["paperclip"]["active_task"])
+        followup = self.room.human("Sigue")
+        self.assertEqual(dialogue_runner.interrupted_commit_request(self.room, followup)["id"], msg)
+        with patch.object(engine, "handle_chat_message", return_value={}) as resume:
+            result = engine.orchestrate_from_chat(self.room, text="Sigue", message_id=followup)
+        self.assertEqual(result["action"], "recover_commit")
+        self.assertEqual(resume.call_args.kwargs["text"], prompt)
+        self.assertEqual(resume.call_args.kwargs["message_id"], msg)
+        from dotchat.gitops import git
+        git(self.repo, "commit", "--allow-empty", "-m", "advance target")
+        with patch.object(engine, "handle_chat_message", side_effect=AssertionError("stale revision")):
+            result = engine.orchestrate_from_chat(self.room, text="Sigue", message_id=followup)
+        self.assertEqual(result["action"], "review_stale")
+        self.room.human("Otra cosa")
+        self.assertIsNone(dialogue_runner.interrupted_commit_request(self.room, self.room.human("Sigue")))
+
+    def test_commit_targets_room_origin_and_respects_read_only_requests(self):
+        from dotchat import master_orchestrator as master
+        from dotchat.gitops import git
+        git(self.repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+        self.assertFalse(master.requests_commit("¿Cómo puedo hacer un commit?"))
+        self.assertFalse(master.requests_commit("@equipo revisadlo sin hacer un commit"))
+        prompt = "@equipo haced un commit en https://github.com/otra/carpeta"
+        msg = self.room.human(prompt)
+        client = Mock()
+        result = engine.handle_chat_message(self.room, text=prompt, message_id=msg, hermes_client=client)
+        self.assertEqual(result["action"], "repository_mismatch")
+        self.assertFalse(client.mock_calls)
+        self.assertFalse(self.room.d["paperclip"]["active_task"])
+
+    def test_sigue_keeps_active_review_in_its_existing_route(self):
+        self.room.d["paperclip"]["active_task"] = {
+            "issue_id": "P-8", "state": "ready", "phase": "verify", "path": "app.py",
+            "reviewer": {"name": "Brais"},
+        }
+        msg = self.room.human("Sigue")
+        with patch.object(engine, "_active_repo_task", side_effect=AssertionError("unexpected recovery")):
+            result = engine.orchestrate_from_chat(self.room, text="Sigue", message_id=msg)
+        self.assertEqual(result["action"], "already_running")
+
+    def test_short_status_question_uses_persisted_task_without_model(self):
+        task = {"issue_id": "DEMO-2", "title": "Corregir el saludo", "phase": "execute",
+                "implementer": {"name": "Vega"}, "state": "retry_pending"}
+        self.room.d["paperclip"]["active_task"] = task
+        message = self.room.human("¿Cómo va?")
+        with patch.object(engine, "make_clients", side_effect=AssertionError("unexpected external call")):
+            result = engine.orchestrate_from_chat(self.room, text="¿Cómo va?", message_id=message)
+        self.assertEqual(result["action"], "status")
+        status = next(e for e in self.room.events(10) if e["id"] == result["event_id"])
+        self.assertIn("Vega", status["text"])
+        self.assertIn("pendiente de reintento", status["text"])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)

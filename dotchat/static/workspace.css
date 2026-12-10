@@ -892,6 +892,11 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
   overflow: hidden; animation: fadeUp 0.15s ease-out;
 }
 .modal-card.wide { max-width: 760px; }
+.oc-option { display: flex; align-items: baseline; gap: .55rem; margin: .55rem 0; cursor: pointer; }
+.oc-models { margin-bottom: 1rem; }
+.oc-models summary { cursor: pointer; }
+.oc-consent { margin-top: 1rem; border: 1px solid var(--border); border-radius: 8px; padding: .7rem; }
+#ocAgents, #ocResult:not(:empty) { margin-top: .5rem; }
 .modal-head {
   padding: 16px 20px 13px; border-bottom: 1px solid var(--border);
   display: flex; align-items: center; justify-content: space-between;

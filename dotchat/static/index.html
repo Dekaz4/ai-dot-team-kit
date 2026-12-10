@@ -300,6 +300,7 @@
         <label><input type="checkbox" id="prefDelegated"> <strong>Delegar las decisiones en Dekaz para todos los proyectos</strong></label>
         <p class="work-note">Con la coordinación activa, «Buscar mejoras» permite enviar el archivo y sus cambios a las conexiones de los agentes. Puede consumir saldo. Dekaz integra localmente las correcciones comprobadas y te reserva los cambios importantes o de alcance incierto. El push del equipo se autoriza por separado en GitHub.</p>
       </div>
+      <button class="btn-secondary" id="openCodeConnection" hidden>OpenCode en esta sala</button>
       <div id="connectionsList"></div>
     </div>
     <div class="modal-foot">
@@ -507,6 +508,52 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="modalOpenCode">
+  <form class="modal-card" id="openCodeForm" role="dialog" aria-modal="true" aria-labelledby="ocTitle" autocomplete="off">
+    <div class="modal-head">
+      <h2 id="ocTitle">OpenCode en esta sala</h2>
+      <button type="button" class="modal-close" data-close="modalOpenCode" aria-label="Cerrar">×</button>
+    </div>
+    <div class="modal-body">
+      <strong id="ocRoom"></strong>
+      <p class="work-note" id="ocRepo"></p>
+      <label class="oc-option"><input id="ocEnabled" type="checkbox"> Usar OpenCode para los turnos de implementación</label>
+      <div class="field"><label for="ocBinary">Ejecutable de OpenCode</label>
+        <input id="ocBinary" type="text" placeholder="Detección automática">
+      </div>
+      <div class="grid-2">
+        <div class="field"><label for="ocModel">Modelo NVIDIA de la sala</label>
+          <input id="ocModel" type="text" required spellcheck="false" placeholder="proveedor/modelo">
+        </div>
+        <div class="field"><label for="ocTimeout">Tiempo máximo por turno (segundos)</label>
+          <input id="ocTimeout" type="number" min="5" max="2400" required>
+        </div>
+      </div>
+      <details class="oc-models"><summary>Modelo por agente ejecutor</summary><div id="ocAgents"></div></details>
+      <div class="field"><label for="ocKey">Clave de NVIDIA Build</label>
+        <input id="ocKey" type="password" autocomplete="new-password" spellcheck="false">
+        <small id="ocKeyStatus"></small>
+      </div>
+      <div class="card-actions">
+        <button type="button" class="btn-secondary" id="ocHealth">Comprobar binario local</button>
+        <button type="button" class="btn-secondary" id="ocProbe">Probar modelo con un ejemplo</button>
+      </div>
+      <small>La prueba del modelo usa tu cuota de NVIDIA Build. Envía un archivo ficticio y OpenCode puede incluir el sistema operativo y la ruta local de su sesión de prueba, que puede contener tu nombre de usuario.</small>
+      <p class="work-note" role="status" id="ocResult"></p>
+      <fieldset class="oc-consent"><legend>Datos que puede recibir NVIDIA Build</legend>
+        <p class="work-note">NVIDIA Build registra el uso. OpenCode puede incluir en cada petición el sistema operativo y la ruta absoluta de su carpeta privada de sesión. Esa ruta puede contener tu nombre de usuario del sistema.</p>
+        <label class="oc-option"><input id="ocApproved" type="checkbox"> Autorizo este envío para el repositorio y la sala indicados</label>
+        <label class="oc-option"><input id="ocCode" type="checkbox"> Código autorizado, objetivo, criterios, identificadores del turno y de la versión de Git, y diagnóstico de pruebas fallidas</label>
+        <label class="oc-option"><input id="ocMessages" type="checkbox"> Historial adicional de mensajes de la sala y observaciones de la revisión</label>
+        <label class="oc-option"><input id="ocMemory" type="checkbox"> Memoria del equipo y del agente en esta sala</label>
+      </fieldset>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn-secondary" data-close="modalOpenCode">Cancelar</button>
+      <button type="submit" class="btn-primary" id="ocSave">Guardar</button>
+    </div>
+  </form>
+</div>
 <div class="modal-backdrop" id="modalDecision">
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="decisionTitle">
     <div class="modal-head">
