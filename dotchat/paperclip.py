@@ -630,17 +630,21 @@ class PaperclipClient:
         if not _is_uuid(issue_id):
             return
         issue = self.get_issue(issue_id)
+        if issue.get("id") != issue_id:
+            raise PaperclipError("uncertain", "Paperclip no confirmó la incidencia de la evidencia pendiente.")
         assignee = issue.get("assigneeAgentId")
         if not assignee:
             return
         path = f"/api/agents/{quote(str(assignee), safe='')}"
         agent = self._request_json("GET", path)
+        if agent.get("id") != assignee:
+            raise PaperclipError("uncertain", "Paperclip no confirmó el responsable de la incidencia.")
         runtime = agent.get("runtimeConfig") or {}
         heartbeat = runtime.get("heartbeat") or {}
         if heartbeat.get("wakeOnDemand") is False:
             return
         metadata = agent.get("metadata") or {}
-        if (agent.get("id") != assignee or metadata.get("source") != "dotchat"
+        if (metadata.get("source") != "dotchat"
                 or metadata.get("dotchat_room_id") != room_id or metadata.get("role_kind") == "coordinator"):
             raise PaperclipError("conflict", "El responsable de la incidencia no es un trabajador de esta sala.")
         changed = self._request_json("PATCH", path, {
