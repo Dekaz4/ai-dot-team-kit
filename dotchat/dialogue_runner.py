@@ -35,7 +35,7 @@ def _role_tension_cue(agent):
 
 
 def _record_and_emit_chat_reply(room, agent_info, *, run_id, reply_to_id, origin_channel,
-                                  raw_text, model, usage, repo_files=None, internal=False):
+                                  raw_text, model, usage, repo_files=None, internal=False, provider=None):
     from . import paperclip_engine as engine
 
     engine.record_run_cost(room, run_id, usage, model=model)
@@ -55,20 +55,23 @@ def _record_and_emit_chat_reply(room, agent_info, *, run_id, reply_to_id, origin
     mid, avatar, color, role_label = engine._member_visuals(
         room, agent_info["name"], agent_info.get("role") or agent_info.get("profile_id", "agente")
     )
-    prov_lbl = "openrouter" if engine.room_llm_provider(room) == "openrouter" else "hermes"
+    evidence = {"run_id": run_id, "origin_channel": origin_channel, "role": role_label}
+    for field in ("proposal", "stance", "incomplete_metadata"):
+        if parsed.get(field):
+            evidence[field] = parsed[field]
     ev_id = engine.emit_evidence_message(
         room,
         agent_info["name"],
         reply_text[:4000],
         kind="chat_reply",
-        evidence={"run_id": run_id, "origin_channel": origin_channel, "role": role_label},
+        evidence=evidence,
         key=f"pc-chat-{run_id}",
         reply=reply_to_id,
         member=mid or agent_info.get("agent_id"),
         avatar=avatar,
         color=color,
         profile=role_label,
-        provider=prov_lbl,
+        provider=provider or engine.room_llm_provider(room),
         model=model,
         internal_coordination=internal,
     )
@@ -82,6 +85,26 @@ def _record_and_emit_chat_reply(room, agent_info, *, run_id, reply_to_id, origin
         "stance": parsed.get("stance", ""),
     }
     return ev_id, parsed, reply_obj
+
+
+def _incomplete_reply(room, run_id, response, requested_model, reply_to, dedup_key=None):
+    from . import paperclip_engine as engine
+    state = str(response.get("state") or "completed").lower()
+    finish = str(response.get("finish_reason") or "").lower()
+    if state in ("completed", "done", "succeeded") and finish in ("", "stop", "end_turn", "completed"):
+        return False
+    engine.record_run_cost(room, run_id, response.get("usage"), model=engine._hermes_model(response, requested_model))
+    event_id = engine.orchestrator_announce(
+        room, "La respuesta del agente quedó incompleta. Para continuar, acota la pregunta o divídela en dos turnos.",
+        reply=reply_to, evidence={"kind": "incomplete_chat_reply", "run_id": run_id, "finish_reason": finish or state},
+        key=f"pc-incomplete-chat-{run_id}",
+    )
+    if dedup_key:
+        engine._pc(room).setdefault("chat_ledger", {})[dedup_key] = {
+            "at": int(time.time()), "status": "incomplete", "replies": [event_id],
+        }
+        room.save()
+    return True
 
 
 def reconcile_chat_run(room, *, hermes_client=None):
@@ -124,6 +147,10 @@ def reconcile_chat_run(room, *, hermes_client=None):
 
     pc["chat_run"] = None
     if rstate in ("completed", "done", "succeeded"):
+        if _incomplete_reply(room, run_id, remote, chat_run.get("route_model"),
+                             chat_run.get("reply"), chat_run.get("dedup_key")):
+            room.save()
+            return {"status": "incomplete", "run_id": run_id}
         raw_text = (remote.get("text") or "").strip()
         if raw_text:
             agent_info = {
@@ -144,6 +171,7 @@ def reconcile_chat_run(room, *, hermes_client=None):
                 usage=remote.get("usage"),
                 repo_files=engine._repo_tracked_files(room),
                 internal=bool(chat_run.get("internal_coordination")),
+                provider=chat_run.get("provider"),
             )
             dedup_key = chat_run.get("dedup_key")
             if dedup_key:
@@ -271,6 +299,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
     check(all_profiles, "No hay agentes sincronizados para esta sala de Paperclip.")
 
     revision, repo_files, snippets = engine._chat_evidence(room, text, include_source=is_team_ask)
+    allow_create = chat_dialogue.is_creation_request(text)
     # Visible agent-to-agent dialogue by default so teammates collaborate openly in the main room thread.
     internal_debate = False
     initial_readme = chat_dialogue.initial_readme(repo_files)
@@ -452,6 +481,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 "profile_id": agent.get("profile_id", "developer"),
                 "role_kind": agent.get("role_kind", "execute"),
                 "origin_channel": origin_channel,
+                "provider": engine.room_llm_provider(room),
                 "dedup_key": dedup_key or "",
                 "state": "running",
                 "reply": reply_to_id,
@@ -462,13 +492,21 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             engine._notify(on_progress)
 
             try:
+                # The room may have switched routes since the previous speaker's turn.
+                pclient, hclient = engine.make_clients(
+                    room, paperclip_client=paperclip_client, hermes_client=hermes_client
+                )
+                for field, client in (("paperclip_url", pclient), ("worker_url", hclient)):
+                    url = getattr(client, "base_url", None)
+                    if isinstance(url, str):
+                        pc["chat_run"][field] = url
                 mem_raw = memory.build_context_bundle(room.store, room.id, agent["name"])
                 mem = workspec.filter_relevant_memories(mem_raw, inspected_paths, prompt_text, max_items=4)
                 tension_cue = _role_tension_cue(agent)
                 mid = engine._member_visuals(room, agent["name"], agent["profile_id"])[0]
                 member = room.store.members.get(mid, {})
                 route = select_route(
-                    provider=engine.room_llm_provider(room),
+                    provider=pc["chat_run"]["provider"],
                     phase="advice" if is_team_ask else "chat",
                     profile=agent.get("role_profile_id") or agent["profile_id"],
                     user_text=prompt_text,
@@ -477,6 +515,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     **routing_context,
                 )
                 pc["chat_run"]["route_model"] = route["primary_model"]
+                room.save()
+                engine.bind_turn_profile(room, pclient, hclient, agent, route["primary_model"])
                 instructions = agent.get("instructions") or member.get("instructions", "")
                 review_cue = ""
                 if agent.get("role_kind") == "verify" and is_team_ask:
@@ -516,9 +556,16 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                                 "No te quedes esperando confirmación de @MASTER IA para decisiones pequeñas o reversibles (umbrales de prueba, redacción, botones o datos de ejemplo): acuérdalas directamente con tu compañero y cierra con stance:'agree'. "
                                 "Usa room_memory, private_agent_memory y recent_closed_tasks para aprender de rondas anteriores, retroalimentar a tus compañeros y no repetir cambios ya integrados. "
                                 "Durante este debate eres de solo lectura y no puedes declarar tareas ejecutadas. "
-                                "Distingue hechos e hipótesis. Un archivo nuevo es una propuesta, nunca evidencia. Si solo hay un README, "
-                                "trabaja con él y di qué falta definir. Podéis proponer un cambio cohesivo de 1 a 5 archivos versionados; "
-                                "no condicionales al código que aún se tendría que crear. Contrasta el consejo de los especialistas y explica si cambia tu propuesta. "
+                                "Distingue hechos e hipótesis. "
+                                + (
+                                    "El propietario pide CREAR algo nuevo: podéis proponer crear 1 a 3 archivos nuevos válidos (por ejemplo `examples/juego-coches.html` o `juego.html`). "
+                                    "Un archivo nuevo todavía NO existe en Git; NO pidas need_files ni rechaces porque «no está versionado». Revisa el diseño/alcance propuesto y cierra con stance:'agree' y proposal:{path,goal,criteria}. "
+                                    if allow_create else
+                                    "Un archivo nuevo es una propuesta, nunca evidencia. Si solo hay un README, "
+                                    "trabaja con él y di qué falta definir. Podéis proponer un cambio cohesivo de 1 a 5 archivos versionados; "
+                                    "no condicionales al código que aún se tendría que crear. "
+                                )
+                                + "Contrasta el consejo de los especialistas y explica si cambia tu propuesta. "
                                 f"{unavailable_cue}"
                                 f"{already_loaded_cue}"
                                 f"{review_cue}"
@@ -566,19 +613,21 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     )
                     remote_rid = resp.get("run_id") or sub_run_id
                     pc["chat_run"]["remote_run_id"] = remote_rid
-                    if (resp.get("state") or "").lower() in ("queued", "running", "started") and not (resp.get("text") or "").strip():
+                    if (resp.get("state") or "").lower() in ("queued", "running", "started"):
                         pc["chat_run"]["state"] = "pending_recovery"
                         pc["chat_run"]["pending_since"] = int(time.time())
                         room.save()
                         room.event(
                             "Sistema",
-                            f"@{agent['name']} sigue procesando en Hermes (`{remote_rid}`); recuperaré su respuesta automáticamente sin repetir gasto.",
+                            f"El proveedor aceptó el turno de @{agent['name']} (`{remote_rid}`). Recuperaré la respuesta al terminar.",
                             technical=True,
                             engine="paperclip",
                             key=f"pc-chat-wait-{run_id}",
                         )
                         return {"duplicate": False, "pending_recovery": True, "run_id": run_id, "replies": replies}
 
+                    if _incomplete_reply(room, sub_run_id, resp, route["primary_model"], reply_to_id, dedup_key):
+                        return {"duplicate": False, "status": "incomplete", "run_id": run_id, "replies": replies}
                     raw_text = (resp.get("text") or "").strip()
                     parsed = chat_dialogue.parse_dialogue_response(raw_text, repo_files=repo_files)
                     req_files = parsed.get("need_files") or []
@@ -593,6 +642,18 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                         if isinstance(pc.get("chat_run"), dict):
                             pc["chat_run"]["partial_text"] = ""
                             engine._notify(on_progress)
+                        if allow_create and parsed["unavailable_files"] and fetch_try < 2:
+                            new_targets = ", ".join(sorted(set(parsed["unavailable_files"])))
+                            already_loaded_cue = (
+                                f"IMPORTANTE: {new_targets} es un ARCHIVO NUEVO que el equipo va a CREAR en este encargo "
+                                "(todavía no existe en Git). NO intentes leerlo ni devuelvas stance:'need_file'; "
+                                "evalúa el diseño/criterios propuestos y responde con stance:'agree' o 'refine'. "
+                            )
+                            engine.record_run_cost(
+                                room, f"{run_id}-read-{fetch_try}", resp.get("usage"),
+                                model=engine._hermes_model(resp, route["primary_model"]),
+                            )
+                            continue
                         new_missing = set(parsed["unavailable_files"]) - unavailable
                         unavailable.update(new_missing)
                         missing_files.update(new_missing)
@@ -642,6 +703,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     usage=None,
                     repo_files=repo_files,
                     internal=internal_debate,
+                    provider=pc["chat_run"]["provider"],
                 )
                 reply_text = parsed["text"]
                 if docs_round:
@@ -694,7 +756,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                             reply_obj["stance"] = "refine"
 
                 if hop < effective_max_hops and len(replies) < max_turns:
-                    cons_now = chat_dialogue.extract_consensus(replies, inspected_paths, repo_files) if is_team_ask else {"agreed": False}
+                    cons_now = chat_dialogue.extract_consensus(replies, inspected_paths, repo_files, allow_create=allow_create) if is_team_ask else {"agreed": False}
                     if cons_now.get("agreed"):
                         next_peer = None
                     else:
@@ -765,8 +827,9 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
         and not (text or "").lstrip().startswith("¿")
     )
     if is_team_ask and replies and not pc.get("active_task"):
-        cons = chat_dialogue.extract_consensus(replies, inspected_paths, repo_files)
+        cons = chat_dialogue.extract_consensus(replies, inspected_paths, repo_files, allow_create=allow_create)
         detected = cons["path"] if cons.get("agreed") else ""
+        create_new = bool(cons.get("create_path"))
         if detected and docs_round and missing_files:
             reviewer = next((r for r in reversed(replies) if r.get("reviewer")), {})
             candidate = " ".join([cons["title"], *cons["criteria"]])
@@ -796,6 +859,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             pc["last_proposal"] = {
                 "path": detected,
                 "extra_paths": extra_paths,
+                "create_path": create_new,
                 "title": prop_title,
                 "criteria": prop_criteria,
                 "work_spec": compiled_spec,
@@ -815,6 +879,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     path=detected,
                     extra_paths=extra_paths,
                     expected_base=revision,
+                    create_path=create_new,
                     work_spec=compiled_spec,
                     message_id=message_id,
                     source_channel=origin_channel,

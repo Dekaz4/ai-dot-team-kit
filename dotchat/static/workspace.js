@@ -175,7 +175,7 @@ function renderSidebar() {
   list.innerHTML = filtered.map(r => {
     const active = S.room && S.room.id === r.id ? " active" : "";
     const isTyping = r.live && r.live.active;
-    const preview = isTyping
+    const preview = isTyping || r.live?.phase === "waiting_service"
       ? `${esc(r.live.name)} · ${esc(r.live.stage)}`
       : (r.last_author ? `<strong>${esc(r.last_author)}:</strong> ${esc(r.last_text)}` : esc(r.last_text));
     return `
@@ -355,6 +355,10 @@ function renderEventHtml(e, grouped = false) {
         </div>`;
     }
     if (e.notice) {
+      if (e.service_incident) {
+        const closed = ["available", "superseded"].includes(e.service_incident.state);
+        return `<div class="sys-pill-row"${evAttr}><div class="sys-pill${closed ? '' : ' notice'}">${esc(e.text)}</div></div>`;
+      }
       const needsReset = e.text.includes("Nuevo debate");
       const btnReset = needsReset ? ` <button class="icon-pill" style="margin-left:6px" onclick="resetDebateNow()">🔄 Nuevo debate</button>` : "";
       return `<div class="sys-pill-row"${evAttr}><div class="sys-pill notice">⚠️ ${esc(e.text)}${btnReset}</div></div>`;
@@ -426,8 +430,11 @@ function renderEventHtml(e, grouped = false) {
   const files = isAgent ? messageFiles(e) : "";
   const diff = e.diff_preview ? `<pre class="diff-box">${renderDiffHtml(e.diff_preview)}</pre>` + (e.diff_truncated && e.diff_event_id ?
     `<button class="icon-pill" onclick="scrollToEvent(${Number(e.diff_event_id)})">Ir al diff completo</button>` : "") : "";
-  const evidence = evParts.length || support || files || diff ? `<details class="message-evidence"><summary>${ev?.kind === 'fix' ? 'Ver cambios' : 'Ver evidencia'}</summary>
-    ${evParts.length ? `<p>${esc(evParts.join(" · "))}</p>` : ""}${files}${support}${diff}</details>` : "";
+  const proposal = ev?.proposal ? `<pre class="diff-box">${esc(JSON.stringify(ev.proposal, null, 2))}</pre>` : "";
+  const stance = ev?.stance ? `<p>Postura del agente · ${esc(ev.stance)}</p>` : "";
+  const incomplete = ev?.incomplete_metadata ? "<p>El agente devolvió datos técnicos incompletos.</p>" : "";
+  const evidence = evParts.length || support || files || diff || proposal || stance || incomplete ? `<details class="message-evidence"><summary>${ev?.kind === 'fix' ? 'Ver cambios' : 'Ver evidencia'}</summary>
+    ${evParts.length ? `<p>${esc(evParts.join(" · "))}</p>` : ""}${files}${support}${diff}${stance}${proposal}${incomplete}</details>` : "";
 
   let capsuleHtml = "";
   if (!isMine && ev) {
@@ -500,6 +507,20 @@ function repoIdentity(r) {
   return source + (target ? `<span title="Rama de destino: ${esc(target)}">${icon("branch")}<b>${esc(target)}</b></span>` : "");
 }
 
+function executionLabel(r) {
+  const ex = r.paperclip?.active_execution;
+  if (r.live?.phase === "waiting_service") return r.live.stage || "Esperando servicio";
+  if (!ex) return "";
+  if (ex.state === "running") return r.live?.stage || "Preparando el turno";
+  const labels = {
+    ready:"Preparando el turno", retry_pending:"Preparando el reintento",
+    blocked:"Bloqueado", uncertain:"Envío incierto · pendiente de reconciliación",
+    review_stop:"Bloqueado en revisión", paused:"En pausa", approved:"Aprobado para integrar",
+    awaiting_master_approval:"Pendiente de aprobación de MASTER", awaiting_pr_checks:"Esperando las pruebas de la PR"
+  };
+  return labels[ex.state] || ex.state;
+}
+
 function updatePinnedMilestone(r) {
   const bar = document.getElementById("pinnedMilestone");
   const pc = r.paperclip || {};
@@ -507,11 +528,10 @@ function updatePinnedMilestone(r) {
   const proposal = pc.proposal;
   const done = pc.last_delivery;
   const step = pc.next_step;
-  const phases = {execute:"En preparación", verify:"En revisión", close:"En integración"};
   const title = active?.title || proposal?.title || step?.title || done?.title || r.kit_status?.task?.title;
   bar.hidden = !title;
   if (!title) return;
-  const state = active ? (active.awaiting_master_approval ? "Tu decisión" : phases[active.phase] || "En curso") :
+  const state = active ? executionLabel(r) :
     proposal ? (proposal.important ? "Tu decisión" : "Propuesta") : step ? "Siguiente paso" : done ? "Integrado" : "En curso";
   const path = active?.path || proposal?.path || (!step && done?.path) || "";
   const details = [state, title, path].filter(Boolean).join(" · ");
@@ -531,8 +551,8 @@ function showActiveWorkSpec() {
   const mq = pc.milestone_queue || [];
   const lines = [];
   if (ws) {
-    const riskTxt = ws.risk === "high" ? "ALTO (QA sube a Sol / Astra)" : "NORMAL (Cascada rápida en gpt-6-luna)";
-    lines.push(`Compilador: MASTER IA (${ws.mode === "master_architect" ? "Arquitecto Astra" : "AST + anclas locales"})`);
+    const riskTxt = ws.risk === "high" ? "ALTO" : "NORMAL";
+    lines.push(`Compilador: MASTER IA (${ws.mode === "master_architect" ? "planificación con modelo" : "AST + anclas locales"})`);
     lines.push(`Semáforo de riesgo QA: ${riskTxt}`);
     if (ws.director_summary) lines.push(`Resumen: ${ws.director_summary}`);
     if (ws.files_scope?.length) lines.push(`Alcance (${ws.files_scope.length}): ${ws.files_scope.join(", ")}`);
@@ -566,9 +586,9 @@ function updatePipelineRail(r) {
   const hasDebateDone = Boolean((r.events || []).some(e => e.member || e.specialist));
   const debateActive = Boolean(live.active && ["chat", "advice"].includes(live.phase));
   const specDone = Boolean(exec?.work_spec || pc.proposal || duel || (pc.milestone_queue || []).length);
-  const codeActive = Boolean((exec && exec.phase === "execute" && (live.active || exec.state === "running")) || (duel && duel.state === "running"));
+  const codeActive = Boolean(live.active && live.confirmed && live.phase === "execute");
   const codeDone = Boolean((exec && (exec.phase === "verify" || exec.phase === "close" || exec.delivery_files?.length)) || (duel && duel.state === "ready") || pc.last_delivery);
-  const qaActive = Boolean(exec && exec.phase === "verify" && (live.active || exec.state === "running"));
+  const qaActive = Boolean(live.active && live.confirmed && live.phase === "verify");
   const qaDone = Boolean((exec && (exec.phase === "close" || exec.approved_sha)) || (duel && duel.state === "ready") || pc.last_delivery);
   const previewReady = Boolean((duel && duel.state === "ready") || exec?.delivery_files?.length || pc.last_delivery || (pc.version_timeline || []).length);
   const costTxt = fmtUsd(pc.spend?.usd || r.usage?.cost_usd || 0);
@@ -583,7 +603,7 @@ function updatePipelineRail(r) {
     `<span class="rail-connector"></span>` +
     `<button type="button" class="rail-step ${stCls(false, specDone)}" onclick="showActiveWorkSpec()" title="Ver WorkSpec masticado por MASTER IA">${icon("spec")}<span>WorkSpec</span></button>` +
     `<span class="rail-connector"></span>` +
-    `<span class="rail-step ${stCls(codeActive, codeDone)}" title="Ejecutores rápidos tiran código directo con contexto recortado">${icon("bolt")}<span>Código Mini</span></span>` +
+    `<span class="rail-step ${stCls(codeActive, codeDone)}" title="Ejecución del turno de implementación">${icon("bolt")}<span>Código</span></span>` +
     `<span class="rail-connector"></span>` +
     `<span class="rail-step ${stCls(qaActive, qaDone)}" title="Smoke checks deterministas + revisión QA independiente">${icon("shield")}<span>Smoke + QA</span></span>` +
     `<span class="rail-connector"></span>` +
@@ -607,6 +627,9 @@ function updateRoomHeader(r) {
   if (r.blocked) {
     dot.className = "status-dot paused";
     sub.textContent = a.detail || "Grupo en pausa";
+  } else if (r.live?.phase === "waiting_service") {
+    dot.className = "status-dot paused";
+    sub.textContent = r.live.stage || "Esperando servicio";
   } else if (r.live && r.live.active) {
     dot.className = "status-dot typing";
     const qTxt = r.live.queued && r.live.queued.length ? ` (después: @${r.live.queued.join(", @")})` : "";
@@ -617,12 +640,16 @@ function updateRoomHeader(r) {
       a.status === "permission" ? "Permiso pendiente" :
       a.active ? (a.detail || "Coordinación automática") :
       r.job_card?.state === "error" ? "Intervención incompleta" :
-      r.paperclip?.active_execution ? `Tarea · ${r.paperclip.active_execution.title}` :
+      r.paperclip?.active_execution ? `${executionLabel(r)} · ${r.paperclip.active_execution.title}` :
       r.kit_status?.task ? `Tarea · ${r.kit_status.task.title}` : "Sin actividad";
   }
   const count = roomCompanions(r).filter(m => !m.approval_required).length;
   const advisors = r.engine === "paperclip" ? (r.paperclip?.specialist_profiles || []).filter(p => !p.planned && p.status === "running").length : 0;
-  sub.title = sub.textContent = `${count} agente${count === 1 ? '' : 's'}${advisors ? ` + ${advisors} de apoyo` : ''} · ${sub.textContent}`;
+  sub.textContent = `${count} agente${count === 1 ? '' : 's'}${advisors ? ` + ${advisors} de apoyo` : ''} · ${sub.textContent}`;
+  const serviceStates = {available:"disponible", starting:"iniciando", reconnecting:"reconectando", failed:"fallo"};
+  const services = Object.entries(r.service_status || {}).map(([name, info]) =>
+    `${name}: ${serviceStates[info.state] || info.state}`);
+  sub.title = [sub.textContent, ...services].join("\n");
 
   const search = document.getElementById("btnConsultCode");
   search.disabled = S.consultBusy || S.workBusy || searchUnavailable(r);
@@ -676,7 +703,7 @@ function applyRoomDelta(delta, scrollBottom = false) {
   // Merge updated metadata cleanly into active room
   for (const k of ["automation", "engine", "paperclip", "team", "team_assessment", "agent_setup", "blocked", "pending",
                    "limits", "usage", "members", "default_recipient", "kit_status", "work", "draft",
-                   "job_card", "retry", "live"]) {
+                   "job_card", "retry", "live", "service_status"]) {
     if (k in delta) S.room[k] = delta[k];
   }
   if (delta.budget) S.budget = delta.budget;
@@ -685,7 +712,15 @@ function applyRoomDelta(delta, scrollBottom = false) {
     if (idx >= 0) S.rooms[idx] = delta.room_summary;
   }
 
-  // Append only brand-new events directly to DOM without touching existing nodes
+  for (const updated of delta.updated_events || []) {
+    const index = S.room.events.findIndex(e => e.id === updated.id);
+    if (index < 0 || S.room.events[index].text === updated.text) continue;
+    S.room.events[index] = updated;
+    const node = document.getElementById(`ev-${updated.id}`);
+    if (node) node.outerHTML = renderEventHtml(updated);
+  }
+
+  // Append new events without redrawing the conversation.
   const existingIds = new Set((S.room.events || []).map(x => x.id));
   for (const e of (delta.events || [])) {
     if (!existingIds.has(e.id)) {
@@ -778,18 +813,6 @@ function workPanel(r, inline) {
     if (inline && !isErr && !ex.awaiting_master_approval) return "";
     const isDone = ex.can_integrate;
     const cls = isDone ? "approved" : isErr ? "error" : "neutral";
-    const statusLabels = {
-      ready: "Listo para avanzar",
-      running: "Ejecutando en Hermes…",
-      blocked: "Detenido · requiere reanudar",
-      paused: "En pausa",
-      uncertain: "Conexión incierta · reconcilia antes de repetir",
-      review_stop: "Detenido tras 2 rechazos",
-      approved: "Aprobado · listo para integrar",
-      awaiting_master_approval: "Cambio grande · requiere aprobación de MASTER",
-      awaiting_pr_checks: "Esperando checks de PR en GitHub",
-      retry_pending: "Preparando reintento compacto",
-    };
     const btns = [];
     if (["paused", "blocked", "retry_pending"].includes(ex.state)) {
       btns.push(`<button class="btn-primary" onclick="paperclipAction('resume')">Reanudar</button>`);
@@ -803,7 +826,7 @@ function workPanel(r, inline) {
     btns.push(`<button class="btn-secondary" onclick="paperclipAction('reconcile')">Reconciliar</button>`);
     btns.push(`<button class="btn-secondary" onclick="paperclipAction('cancel')">Cancelar</button>`);
     const largeInfo = (ex.large_change_reasons || []).length ? ` · ${ex.large_change_reasons.join(" ")}` : "";
-    const det = (statusLabels[ex.state] || ex.state) + largeInfo + (ex.last_error ? ` · ${ex.last_error}` : "");
+    const det = executionLabel(r) + largeInfo + (ex.last_error ? ` · ${ex.last_error}` : "");
     return `<div class="work-card ${cls}${inline ? ' inline' : ''}">
       <div class="work-title">Paperclip · ${esc(ex.path)} · ${esc(ex.phase)} (${esc(ex.owner)})</div>
       <div class="work-detail">${esc(ex.title)}</div>
@@ -953,7 +976,8 @@ function isLiveMember(live, p) {
 
 function liveModel(live) {
   const known = live.model && !/^(auto|smart)$/i.test(live.model);
-  return agentConnection(live.provider, known ? live.model : "Modelo por confirmar");
+  const label = known && live.model_confirmed === false ? `solicitado: ${live.model}` : live.model;
+  return agentConnection(live.provider, known ? label : "Modelo por confirmar");
 }
 
 function agentFacts(r, p) {
@@ -1392,7 +1416,7 @@ function renderDrawer(r) {
     r.blocked ? "En pausa" : a.status === "permission" ? "Permiso" :
     a.can_integrate ? "Tu decisión" : r.job_card?.state === "error" ? "Incompleta" :
     r.paperclip?.active_execution?.awaiting_master_approval || r.paperclip?.proposal?.important ? "Tu decisión" :
-    phases[r.paperclip?.active_execution?.phase || t?.phase] || (r.paperclip?.proposal ? "Propuesta" : a.active ? "En curso" : "Disponible");
+    executionLabel(r) || phases[t?.phase] || (r.paperclip?.proposal ? "Propuesta" : a.active ? "En curso" : "Disponible");
   document.getElementById("drawerWorkBox").innerHTML = workPanel(r, false);
   document.getElementById("btnOpenLimits").disabled = limitsUnavailable(r);
   document.getElementById("btnOpenLimits").title = r.work ? "Amplía las intervenciones o la reserva de salida" : "Configura la ronda";
@@ -1408,7 +1432,7 @@ function renderDrawer(r) {
     <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
       <div style="display:flex;justify-content:space-between;align-items:center;font-weight:700;color:var(--ink);font-size:12.5px;margin-bottom:6px">
         <span>Motor de esta sala</span>
-        <span class="sender-badge">${r.engine === "paperclip" ? "Paperclip + Hermes" : "DotKit local"}</span>
+        <span class="sender-badge">${r.engine === "paperclip" ? esc("Paperclip · " + agentConnection(pc.llm_provider, "")) : "DotKit local"}</span>
       </div>
       <div style="font-size:11.5px;line-height:1.45;margin-bottom:6px">
         <div>Disponibles: <strong>${(pc.available_profiles || []).length}</strong> · En tarea: <strong>${(pc.task_participants || []).length}</strong> · En curso: <strong>${pcExec ? esc(pcExec.phase + " (" + pcExec.owner + ")") : (pc.chat_run ? esc("chat (" + pc.chat_run.agent + ")") : "ninguna")}</strong></div>
@@ -1479,6 +1503,10 @@ async function paperclipAction(action, payload = {}) {
       renderRoom(false);
     }
     if (res.budget) S.budget = res.budget;
+    if (action === "resume" && res.result?.resumed === false) {
+      toast(res.result.error || (res.result.duplicate ? "El encargo ya está en curso." : "El encargo sigue detenido."), !res.result.duplicate);
+      return;
+    }
     toast(action === "coordinator" ? "MASTER IA es el agente principal en Paperclip" : "Paperclip · " + action + " completado");
   } catch (e) {
     toast(e.message, true);
@@ -1509,6 +1537,7 @@ async function loadBootstrap(roomId = null, scroll = true) {
   S.catalog_profiles = data.catalog_profiles;
   S.rooms = data.rooms;
   S.room = data.active_room;
+  updateStudioModeBadge();
   applyTheme(S.prefs.theme);
   renderSidebar();
   renderRoom(scroll);
@@ -1911,7 +1940,9 @@ function updateStudioModeBadge() {
   if (!badge) return;
   const dp = (S.room?.paperclip?.llm_provider || S.prefs?.default_provider || "openai").toLowerCase();
   const isFree = dp === "openrouter" || dp === "free" || dp === "auto";
-  badge.textContent = isFree ? "Activo: OpenRouter Gratis ($0)" : "Activo: OpenAI GPT-6 Auto";
+  const pending = (S.rooms || []).filter(r => r.pending_provider_sync).map(r => r.name);
+  const mode = isFree ? "OpenRouter Gratis ($0)" : "OpenAI GPT-6 Auto";
+  badge.textContent = "Modo de la sala: " + mode + (pending.length ? " · Pendientes de sincronizar: " + pending.join(", ") : "");
   if (btnOai) btnOai.classList[isFree ? "remove" : "add"]("mode-btn-active");
   if (btnOr) btnOr.classList[isFree ? "add" : "remove"]("mode-btn-active");
 }
@@ -2401,11 +2432,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (sel && S.prefs?.default_provider) sel.value = S.prefs.default_provider;
       updateStudioModeBadge();
       renderSidebar(); renderRoom(false);
-      if (provider === "openrouter") {
-        toast(`Estudio reconfigurado en OpenRouter Gratis ($0) · ${data.updated_agents} agentes y ${data.updated_rooms || 0} salas en cascada :free`);
-      } else {
-        toast(`Estudio reconfigurado en OpenAI GPT-6 Auto · ${data.updated_agents} agentes y ${data.updated_rooms || 0} salas (Luna · Sol · Astra)`);
-      }
+      const mode = provider === "openrouter" ? "OpenRouter Gratis ($0)" : "OpenAI GPT-6 Auto";
+      const pending = (data.rooms || []).filter(r => r.pending_provider_sync).map(r => r.name);
+      toast(`Configuración guardada en ${mode} para ${data.updated_agents} agentes.` +
+            (pending.length ? " Pendientes de sincronizar: " + pending.join(", ") : " Fichas sincronizadas."));
     } catch (e) {
       toast(e.message, true);
       if (provider === "openrouter") {

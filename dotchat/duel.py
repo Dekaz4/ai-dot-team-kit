@@ -384,7 +384,7 @@ def run_duel(room, *, prompt="", path="", extra_paths=None, duel_offer=None, mes
                     avatar=av,
                     color=col,
                     profile=role_label,
-                    provider=getattr(hclient, "provider_label", "openrouter" if room_prov == "openrouter" else "hermes"),
+                    provider=(getattr(hclient, "provider_label", None) if isinstance(getattr(hclient, "provider_label", None), str) else ("openrouter" if room_prov == "openrouter" else "hermes")),
                     model=model_used,
                     revision=applied["sha"],
                 )

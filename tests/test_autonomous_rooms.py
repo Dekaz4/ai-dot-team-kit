@@ -95,6 +95,24 @@ class AutonomousRoomsTests(unittest.TestCase):
         self.assertFalse(q2["duplicate"])
         self.assertNotEqual(q1["request_key"], q2["request_key"])
 
+    def test_open_order_relayed_by_dekaz_with_a_new_message_id_keeps_both_authors(self):
+        text = "Corrige el saludo #app.py"
+        master = self.room.human(text, request_id="master-1")
+        first = paperclip_engine.orchestrate_from_chat(self.room, text=text, message_id=master, request_id="master-1")
+        issue_id = first["result"]["task"]["issue_id"]
+        channel = personal_dot.Channel(self.room)
+        self.addCleanup(channel.close)
+        self.assertIn("encargar", channel.snapshot["acciones"])
+        dot_link.write(channel.inbox, {"turno": channel.turn, "accion": "encargar", "texto": text, "id": "dekaz-1"},
+                       exclusive=True)
+        channel._receive(None, channel.snapshot)
+        pc = self.room.d["paperclip"]
+        self.assertEqual(len(self.pc_srv.issues), 1)
+        self.assertEqual(pc["active_task"]["issue_id"], issue_id)
+        self.assertFalse(pc.get("pending_requests"))
+        senders = [e["author"] for e in self.room.events() if e["text"] == text]
+        self.assertEqual(senders, ["MASTER", "Dekaz"])
+
     def test_chat_accepts_reply_after_old_twenty_second_limit_without_resubmitting(self):
         agent = next(iter(self.room.d["paperclip"]["agent_map"].values()))["name"]
         message = f"@{agent} Revisa esta consulta."

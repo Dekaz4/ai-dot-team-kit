@@ -155,6 +155,8 @@ async function openGitHub(initialView = "auto") {
     if (pushPanel.hidden) return;
     const matching = enabled && teamPush.repo === project?.repo && teamPush.login === account.login;
     const last = teamPush?.last;
+    const integrated = (S.room?.paperclip?.version_timeline || []).filter(item => item.origin === "history").at(-1);
+    const confirmedMerge = last?.merge?.merged && last.merge.target_sha;
     const block = enabled ? '' : !account.connected ? 'Conecta GitHub para activar este permiso.' :
       !project?.repo ? 'Esta sala es local. Usa «Explorar repositorios» para vincular una copia de GitHub.' :
       !project.can_push ? 'Tu cuenta no tiene permiso de escritura en este repositorio.' : '';
@@ -162,12 +164,14 @@ async function openGitHub(initialView = "auto") {
       <p>Los agentes que implementan pueden publicar sus entregas al terminar la revisión. Dot Chat sube el commit aprobado a una rama <code>dotchat/entrega-…</code>.</p>
       ${enabled ? `<p class="work-note">Permitido en ${esc(teamPush.repo)} con @${esc(teamPush.login)}${matching ? '' : ' · la conexión actual es distinta o no está disponible'}.</p>` : ''}
       ${block ? `<p class="work-note">${esc(block)}</p>` : ''}
-      ${last?.ok ? `<p>Última entrega: ${repoLink(last.repo, last.branch, last.branch)}</p>` : last ? `<p class="work-note">Último push: ${esc(last.detail)}</p>` : ''}
-      ${last?.merge ? `<p>${last.merge.merged ? 'Entrega integrada en GitHub.' : esc(last.merge.detail)} ${Number.isSafeInteger(last.merge.number) ?
-        `<a href="https://github.com/${esc(project.repo)}/pull/${last.merge.number}" target="_blank" rel="noopener noreferrer">Abrir PR #${last.merge.number} ↗</a>` : ''}</p>` : ''}
+      ${integrated ? `<p>Integración local confirmada: <code>${esc(integrated.sha.slice(0,12))}</code></p>` : ''}
+      ${last ? `<p>Entrega de la última publicación: <code>${esc(last.sha?.slice(0,12))}</code></p>` : ''}
+      ${last?.ok ? `<p>Rama remota confirmada: ${repoLink(last.repo, last.branch, last.branch)}</p>` : last ? `<p class="work-note">Rama remota pendiente de confirmar: ${esc(last.detail)}</p>` : ''}
+      ${last?.merge ? `<p>${last.merge.merged && last.merge.target_sha ? 'Fusión confirmada en ' + repoLink(last.repo, last.merge.target_branch, last.merge.target_branch) : esc(last.merge.detail || 'Falta verificar la rama de destino.')} ${Number.isSafeInteger(last.merge.number) ?
+        `<a href="https://github.com/${esc(last.repo)}/pull/${last.merge.number}" target="_blank" rel="noopener noreferrer">Abrir PR #${last.merge.number} ↗</a>` : ''}</p>` : ''}
       <button class="btn-secondary" id="ghAllowTeamPush" type="button" ${!enabled && !project?.can_push ? 'disabled' : ''}>${enabled ? 'Revocar push del equipo' : 'Permitir push al equipo'}</button>
       ${enabled ? `<button class="btn-secondary" id="ghTeamMerge" type="button" ${!teamPush.merge && !matching ? 'disabled' : ''}>${teamPush.merge ? 'Revocar merge del equipo' : 'Permitir merge al equipo'}</button>
-      ${matching && teamPush.merge && last?.ok && last.grant_id && !last.merge?.merged ? '<button class="btn-secondary" id="ghRetryTeamMerge" type="button">Comprobar y hacer merge</button>' : ''}
+      ${matching && teamPush.merge && last?.ok && last.grant_id && !confirmedMerge ? '<button class="btn-secondary" id="ghRetryTeamMerge" type="button">Comprobar y hacer merge</button>' : ''}
       <p class="work-note">El merge del equipo integra las entregas revisadas mediante PR si GitHub permite unirlas.</p>` : ''}`;
     if (enabled) el("ghTeamMerge").onclick = async () => {
       const next = await request("/api/github/team-merge", {room_id:roomId, enabled:!teamPush.merge}, "Guardando permiso de merge…", true);
@@ -177,7 +181,7 @@ async function openGitHub(initialView = "auto") {
       message(next.merge ? "Merge del equipo activado en este repositorio." : "Merge del equipo revocado.");
       el("ghTeamMerge").focus();
     };
-    if (matching && teamPush.merge && last?.ok && last.grant_id && !last.merge?.merged) el("ghRetryTeamMerge").onclick = async () => {
+    if (matching && teamPush.merge && last?.ok && last.grant_id && !confirmedMerge) el("ghRetryTeamMerge").onclick = async () => {
       const next = await request("/api/github/retry-merge", {room_id:roomId, sha:last.sha}, "Comprobando el pull request…", true);
       if (!next) return;
       last.merge = next.merge;

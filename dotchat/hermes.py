@@ -1,5 +1,6 @@
 """Private Hermes Agent Gateway client with strict per-run isolation and local DotKit validation."""
 import hashlib
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 import json
 import re
@@ -129,6 +130,47 @@ def session_key_for_run(run_id):
 
 def _opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def _read_completion_stream(response, run_id, model, on_delta):
+    parts, usage = [], {}
+    finish = None
+    try:
+        for raw in response:
+            line = raw.decode("utf-8").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            if not data:
+                continue
+            event = json.loads(data)
+            if not isinstance(event, dict) or event.get("error"):
+                raise HermesError("truncated", "El proveedor interrumpió la respuesta en directo.", run_id=run_id, partial_usage=usage)
+            model = event.get("model") or model
+            if isinstance(event.get("usage"), dict):
+                usage = dict(event["usage"])
+            choices = event.get("choices") or []
+            if not isinstance(choices, list) or (choices and not isinstance(choices[0], dict)):
+                raise HermesError("truncated", "Paquete de streaming no válido.", run_id=run_id, partial_usage=usage)
+            choice = choices[0] if choices else {}
+            delta = choice.get("delta") or {}
+            text = delta.get("content") if isinstance(delta, dict) else None
+            if text is not None and not isinstance(text, str):
+                raise HermesError("truncated", "Fragmento de texto no válido.", run_id=run_id, partial_usage=usage)
+            if text:
+                parts.append(text)
+                on_delta(text, "".join(parts))
+            finish = choice.get("finish_reason") or finish
+    except (OSError, HTTPException, UnicodeDecodeError, json.JSONDecodeError):
+        if not finish:
+            raise HermesError("truncated", "Se cortó la respuesta durante el streaming.", run_id=run_id, partial_usage=usage) from None
+        usage["partial_usage"] = True
+    if not finish:
+        raise HermesError("truncated", "El proveedor cerró el flujo sin confirmar el final.", run_id=run_id, partial_usage=usage)
+    return {"run_id": run_id, "state": "completed", "finish_reason": finish,
+            "text": "".join(parts), "usage": usage, "model": model}
 
 
 class HermesClient:
@@ -404,43 +446,7 @@ class HermesClient:
                     raw = resp.read().decode("utf-8", "replace")
                     data = json.loads(raw) if raw.strip() else {}
                     return self._normalize_chat_response(data, run_id, fallback_model)
-                text_parts = []
-                finish = None
-                ended = False
-                usage = {}
-                model = fallback_model
-                for raw_line in resp:
-                    line = raw_line.decode("utf-8", "replace").strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        ended = True
-                        break
-                    if not data:
-                        continue
-                    try:
-                        evt = json.loads(data)
-                    except Exception:
-                        continue
-                    if not isinstance(evt, dict):
-                        continue
-                    if evt.get("error"):
-                        raise HermesError("interrupted", "Hermes interrumpió la respuesta en directo.", run_id=run_id)
-                    if isinstance(evt.get("model"), str):
-                        model = evt["model"]
-                    if isinstance(evt.get("usage"), dict):
-                        usage = evt["usage"]
-                    choice = (evt.get("choices") or [{}])[0] or {}
-                    delta = (choice.get("delta") or {}).get("content") or ""
-                    if delta:
-                        text_parts.append(delta)
-                        on_delta(delta, "".join(text_parts))
-                    if choice.get("finish_reason"):
-                        finish = choice.get("finish_reason") or finish
-                if not ended and finish is None:
-                    raise HermesError("interrupted", "Se cortó la respuesta en directo de Hermes.", run_id=run_id)
-                return {"run_id": run_id, "state": "completed", "finish_reason": finish or "stop", "text": "".join(text_parts), "usage": usage, "model": model}
+                return _read_completion_stream(resp, run_id, fallback_model, on_delta)
         except urllib.error.HTTPError as exc:
             code = exc.code
             try:
@@ -526,12 +532,15 @@ class OpenRouterFreeClient:
 
     def __init__(self, api_key="", base_url="https://openrouter.ai/api/v1", timeout=45.0):
         clean = validate_service_url(base_url or "https://openrouter.ai/api/v1", allow_private_http=True).rstrip("/")
+        if (urlparse(clean).hostname or "").lower().rstrip(".") == "api.openai.com":
+            raise HermesError("invalid", "El destino de OpenRouter apunta a OpenAI. Corrige la URL en Conexiones.")
         if clean.endswith("/chat/completions"):
             clean = clean[:-len("/chat/completions")]
         self.base_url = clean
         self.api_key = (api_key or "").strip()
         self.timeout = float(timeout)
         self._runs = {}
+        self.before_candidate = None
 
     def _headers(self, *, stream=False, idempotency_key=""):
         if not self.api_key:
@@ -548,8 +557,27 @@ class OpenRouterFreeClient:
             headers["Idempotency-Key"] = str(idempotency_key)
         return headers
 
+    def _read_endpoint(self, endpoint, *, authenticated=False):
+        headers = self._headers() if authenticated else {"Accept": "application/json"}
+        req = urllib.request.Request(self.base_url + endpoint, headers=headers)
+        try:
+            with _opener().open(req, timeout=min(8.0, self.timeout)) as response:
+                data = json.loads(response.read(4 * 1024 * 1024))
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if authenticated and status in (401, 403):
+                raise HermesError("auth", "OpenRouter rechazó la clave.", status=status) from None
+            raise HermesError("connection", f"OpenRouter {endpoint} devolvió HTTP {status}.", status=status) from None
+        except (OSError, ValueError, HTTPException):
+            raise HermesError("connection", f"No se pudo leer OpenRouter {endpoint}.") from None
+        if not isinstance(data, dict) or data.get("error"):
+            raise HermesError("invalid", f"Respuesta no válida de OpenRouter {endpoint}.")
+        return data.get("data")
+
     def health(self):
-        return {"status": "ok", "service": "openrouter-free", "free_only": True}
+        self.models(force=True)
+        return {"status": "ok", "service": "openrouter-free", "free_only": True, "catalog_accessible": True}
 
     def capabilities(self):
         return {"tools": ["read_only", "propose_patch"], "session_key_strategy": "run", "free_only": True}
@@ -559,56 +587,59 @@ class OpenRouterFreeClient:
         cached = _OR_FREE_CACHE.get(self.base_url)
         if not force and cached and (now - cached[0]) < _OR_FREE_CACHE_TTL:
             return list(cached[1])
-        req = urllib.request.Request(self.base_url + "/models", headers={"Accept": "application/json", "User-Agent": "DotChat/1.5"})
-        discovered = []
-        try:
-            with _opener().open(req, timeout=8.0) as resp:
-                data = json.loads(resp.read(3 * 1024 * 1024).decode("utf-8", "replace"))
-            for item in (data.get("data") or []):
-                mid = item.get("id") if isinstance(item, dict) else str(item)
-                if isinstance(mid, str) and (mid == "openrouter/free" or mid.endswith(":free")):
-                    if "lightning:free" not in mid and not mid.startswith("~"):
-                        discovered.append(mid)
-        except Exception:
-            pass
-        ordered = []
-        for m in (*_OR_BACKUP_FREE_MODELS, *discovered):
-            if m not in ordered:
-                ordered.append(m)
+        _OR_FREE_CACHE.pop(self.base_url, None)
+        catalog = self._read_endpoint("/models")
+        if not isinstance(catalog, list):
+            raise HermesError("invalid", "El catálogo de OpenRouter no contiene una lista de modelos.")
+        discovered = [row["id"] for row in catalog if isinstance(row, dict) and isinstance(row.get("id"), str)
+                      and (row["id"] == "openrouter/free" or row["id"].endswith(":free"))
+                      and not row["id"].startswith("~")]
+        ordered = list(dict.fromkeys([m for m in _OR_BACKUP_FREE_MODELS if m in discovered] + discovered))
         _OR_FREE_CACHE[self.base_url] = (now, ordered)
         return list(ordered)
 
-    def verify(self, *, required_model=None, required_tools=None):
-        _ = required_tools
-        if not self.api_key:
-            raise HermesError("auth", "Falta la clave gratuita de OpenRouter.")
-        models = self.models(force=True)
-        return {
-            "ok": True,
-            "base_url": self.base_url,
-            "health": self.health(),
-            "capabilities": self.capabilities(),
-            "models": models,
-            "session_key_strategy": "run",
-            "kanban_disabled": True,
-        }
+    def connection_status(self, *, required_model=None):
+        status = dict(configured=bool(self.api_key), catalog_accessible=False, credential_verified=False,
+                      models=[], base_url=self.base_url, capabilities=self.capabilities(),
+                      session_key_strategy="run", kanban_disabled=True)
+        errors = []
+        try:
+            status["models"] = self.models(force=True)
+            status["catalog_accessible"] = True
+            if not status["models"] or required_model and required_model not in status["models"]:
+                raise HermesError("model", "El modelo solicitado no está disponible en el catálogo gratuito.")
+        except HermesError as exc:
+            errors.append(exc)
+        try:
+            key = self._read_endpoint("/key", authenticated=True)
+            if not isinstance(key, dict) or not key:
+                raise HermesError("invalid", "OpenRouter no confirmó la credencial.")
+            status["credential_verified"] = True
+        except HermesError as exc:
+            errors.append(exc)
+        status["ok"] = not errors
+        status["kind"] = errors[0].kind if errors else ""
+        status["detail"] = " ".join(str(exc) for exc in errors) or f"Clave comprobada. {len(status['models'])} modelos gratuitos disponibles."
+        return status
 
-    def _candidate_chain(self, primary_model):
+    def verify(self, *, required_model=None, required_tools=None):
+        status = self.connection_status(required_model=required_model)
+        if not status["ok"]:
+            raise HermesError(status["kind"], status["detail"])
+        return status
+
+    def _candidate_chain(self, primary_model, *, allowed=None, limit=2):
         first = ensure_openrouter_free_model(primary_model)
-        chain = [first]
-        # Keep flagship backups ahead when primary is the 550B architect/high-risk model
-        is_heavy = "ultra-550b" in first
-        backups = (
-            ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "recursive/flint-v1.1:free", "meta/muse-ember-1.1:free", "particle-ai/particle-1:free", "google/gemma-4-31b-it:free", "openrouter/free")
-            if is_heavy else _OR_BACKUP_FREE_MODELS
-        )
-        for cand in backups:
-            if cand not in chain:
-                chain.append(cand)
-        return chain[:6]
+        available = self.models()
+        preferred = dict.fromkeys((first, *_OR_BACKUP_FREE_MODELS, *available))
+        return [model for model in preferred if model in available and
+                (allowed is None or model in allowed) and
+                (model.endswith(":free") or model == "openrouter/free")][:limit]
 
     def _call_single_candidate(self, candidate, messages, *, max_tokens, reasoning_effort, run_id, idempotency_key, on_delta=None):
-        eff_max = max(int(max_tokens) + 350, 650)
+        eff_max = int(max_tokens)
+        if eff_max < 1:
+            raise HermesError("invalid", "Presupuesto de salida agotado.", run_id=run_id)
         eff_effort = "low" if reasoning_effort in (None, "", "minimal") else str(reasoning_effort)
         payload = {
             "model": candidate,
@@ -617,7 +648,7 @@ class OpenRouterFreeClient:
             "reasoning": {"effort": eff_effort},
         }
         if on_delta:
-            stream_payload = dict(payload, stream=True)
+            stream_payload = dict(payload, stream=True, stream_options={"include_usage": True})
             req = urllib.request.Request(
                 self.base_url + "/chat/completions",
                 data=json.dumps(stream_payload, ensure_ascii=False).encode("utf-8"),
@@ -630,49 +661,9 @@ class OpenRouterFreeClient:
                     raw = resp.read(2 * 1024 * 1024).decode("utf-8", "replace")
                     data = json.loads(raw) if raw.strip() else {}
                     return self._parse_non_stream(data, run_id, candidate)
-                parts = []
-                finish = "stop"
-                usage = {}
-                actual_model = candidate
-                for raw_line in resp:
-                    line = raw_line.decode("utf-8", "replace").strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    chunk = line[5:].strip()
-                    if chunk == "[DONE]":
-                        break
-                    if not chunk:
-                        continue
-                    try:
-                        evt = json.loads(chunk)
-                    except Exception:
-                        continue
-                    if not isinstance(evt, dict):
-                        continue
-                    if evt.get("error"):
-                        err = evt["error"]
-                        code = int((err.get("code") if isinstance(err, dict) else 0) or 502)
-                        raise HermesError("quota" if code in (402, 429) else "unknown", f"Error en stream ({code})", run_id=run_id, status=code)
-                    if isinstance(evt.get("model"), str) and evt["model"]:
-                        actual_model = evt["model"]
-                    if isinstance(evt.get("usage"), dict):
-                        usage = dict(evt["usage"])
-                    ch = (evt.get("choices") or [{}])[0] or {}
-                    delta = (ch.get("delta") or {}).get("content") or ""
-                    if delta:
-                        parts.append(delta)
-                        on_delta(delta, "".join(parts))
-                    if ch.get("finish_reason"):
-                        finish = ch["finish_reason"]
-                usage["cost_usd"] = 0.0
-                return {
-                    "run_id": run_id,
-                    "state": "completed",
-                    "finish_reason": finish or "stop",
-                    "text": "".join(parts),
-                    "usage": usage,
-                    "model": actual_model,
-                }
+                result = _read_completion_stream(resp, run_id, candidate, on_delta)
+                result["usage"]["cost_usd"] = 0.0
+                return result
 
         req = urllib.request.Request(
             self.base_url + "/chat/completions",
@@ -694,11 +685,13 @@ class OpenRouterFreeClient:
             raise HermesError("quota" if code in (402, 429) else "unknown", str(err)[:200], run_id=run_id, status=code)
         choices = data.get("choices") or []
         text = ""
-        finish = "stop"
+        finish = None
         if choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}
             text = msg.get("content") or ""
-            finish = choices[0].get("finish_reason") or "stop"
+            finish = choices[0].get("finish_reason")
+        if not finish:
+            raise HermesError("truncated", "Falta la confirmación de fin de la respuesta.", run_id=run_id, partial_usage=data.get("usage"))
         usage = dict(data.get("usage") or {})
         usage["cost_usd"] = 0.0
         return {
@@ -711,12 +704,16 @@ class OpenRouterFreeClient:
         }
 
     def chat_completion(self, run_id, model, messages, *, max_tokens=1500, reasoning_effort=None, idempotency_key=None,
-                        toolsets=None, on_delta=None, fallback_runs=True):
+                        toolsets=None, on_delta=None, fallback_runs=True, allowed_models=None, candidate_limit=2):
         _ = (toolsets, fallback_runs)
         idem = str(idempotency_key or run_id)
-        chain = self._candidate_chain(model)
-        last_err = None
+        chain = self._candidate_chain(model, allowed=allowed_models, limit=candidate_limit)
+        attempts = []
         for idx, candidate in enumerate(chain):
+            if self.before_candidate:
+                self.before_candidate(candidate)
+            entry = {"candidate": candidate, "model": candidate, "max_tokens": int(max_tokens)}
+            attempts.append(entry)
             try:
                 res = self._call_single_candidate(
                     candidate,
@@ -727,42 +724,40 @@ class OpenRouterFreeClient:
                     idempotency_key=f"{idem}:{idx}" if idx else idem,
                     on_delta=on_delta,
                 )
-                if (res.get("text") or "").strip():
-                    self._runs[run_id] = dict(res)
-                    if len(self._runs) > 120:
-                        del self._runs[next(iter(self._runs))]
-                    return res
-                last_err = HermesError("empty", f"El modelo gratuito {candidate} agotó tokens de razonamiento sin texto visible.", run_id=run_id)
+                entry.update(model=res.get("model") or candidate, status=res.get("finish_reason"), usage=dict(res.get("usage") or {}))
+                res["candidate_attempts"] = attempts
+                res["usage"] = dict(res.get("usage") or {}, candidate_attempts=attempts)
+                self._runs[run_id] = dict(res)
+                if len(self._runs) > 120:
+                    del self._runs[next(iter(self._runs))]
+                return res
             except HermesError as exc:
-                if exc.kind == "auth":
-                    raise
-                last_err = exc
-                continue
+                error = exc
             except urllib.error.HTTPError as exc:
                 code = exc.code
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-                if code in (401, 403):
-                    raise HermesError("auth", "OpenRouter rechazó la API key. Comprueba tu clave gratuita en Conexiones.", run_id=run_id, status=code) from None
-                # 429 rate-limit, 404 retired free model, 400/422 param mismatch or 5xx upstream -> hop immediately to next :free model!
-                last_err = HermesError(
-                    "quota" if code in (402, 429) else "unknown",
-                    f"OpenRouter ({candidate}) devolvió HTTP {code}.",
-                    run_id=run_id,
-                    status=code,
-                )
-                continue
-            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, HTTPException) as exc:
-                last_err = HermesError("timeout", f"Tiempo agotado en modelo gratuito {candidate}: {exc}", run_id=run_id)
-                continue
-        if last_err is not None:
-            raise last_err
-        raise HermesError("unknown", "Ningún modelo gratuito de OpenRouter respondió en este turno.", run_id=run_id)
+                retry_header = exc.headers.get("Retry-After") if exc.headers else None
+                exc.close()
+                kind = "auth" if code in (401, 403) else "quota" if code in (402, 429) else "unknown"
+                error = HermesError(kind, f"OpenRouter ({candidate}) devolvió HTTP {code}.", run_id=run_id, status=code)
+                if code == 429 and retry_header:
+                    try:
+                        error.retry_after = max(0, int(retry_header))
+                    except ValueError:
+                        try:
+                            error.retry_after = max(0, parsedate_to_datetime(retry_header).timestamp() - time.time())
+                        except (TypeError, ValueError, OverflowError):
+                            error.retry_after = 0
+            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, HTTPException, json.JSONDecodeError):
+                error = HermesError("interrupted", f"Se perdió la respuesta de {candidate}.", run_id=run_id)
+            entry.update(status=error.kind, http_status=error.status, usage=error.partial_usage)
+            error.candidate_attempts = attempts
+            if (error.status not in (404, 429) or error.kind == "truncated"
+                    or getattr(error, "retry_after", 0) > 0 or idx + 1 == len(chain)):
+                raise error from None
+        raise HermesError("invalid", "No quedan modelos gratuitos disponibles dentro del presupuesto del encargo.", run_id=run_id)
 
     def start_run(self, run_id, model, messages, policy, *, max_tokens=1500, idempotency_key=None, reasoning_effort=None, metadata=None):
-        _ = metadata
+        options = metadata or {}
         if not isinstance(policy, dict) or policy.get("session_key_strategy") != "run":
             raise HermesError("permission", "La ejecución exige aislamiento por turno (sessionKeyStrategy=run).", run_id=run_id)
         return self.chat_completion(
@@ -773,6 +768,8 @@ class OpenRouterFreeClient:
             reasoning_effort=reasoning_effort,
             idempotency_key=idempotency_key or run_id,
             toolsets=[],
+            allowed_models=options.get("allowed_models"),
+            candidate_limit=options.get("candidate_limit", 2),
         )
 
     def get_run(self, run_id):
@@ -850,9 +847,9 @@ def _normalize_patch_changes(changes, *, base_text_by_path=None):
     return out
 
 
-def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, policy, *,
+def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, policy, *, checkpoint=None,
                           branch_ref=None, expected_head=None, test_command=None, commit_message="hermes isolated patch",
-                          create=False, focal_tests=None):
+                          create=False, focal_tests=None, goal="", intermediate=False):
     """Validate profile policy, apply patch via DotKit validators without host writes, and optionally run isolated tests."""
     norm_path = _normalize_scope_path(path)
     allowed_norm = [_normalize_scope_path(p) for p in (allowed_paths or [norm_path])]
@@ -898,7 +895,8 @@ def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, po
     changes = _normalize_patch_changes(raw_changes, base_text_by_path=base_text_by_path)
 
     def validate(applied):
-        smoke = run_smoke_checks(repo, applied["sha"], applied["paths"], focal_tests=None if test_command else focal_tests)
+        smoke = run_smoke_checks(repo, applied["sha"], applied["paths"], focal_tests=None if test_command else focal_tests,
+                                 goal=goal, intermediate=intermediate)
         applied["smoke"] = smoke
         if not smoke["ok"]:
             detail = f" ({smoke['stdout'][-280:]})" if smoke.get("stdout") else ""
@@ -908,8 +906,13 @@ def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, po
             if not tests["ok"]:
                 raise ValueError(tests["summary"])
             applied["tests"] = tests
+            if smoke.get("behavior"):
+                tests["behavior"] = smoke["behavior"]
+                tests["summary"] += " · " + smoke["summary"]
         else:
             applied["tests"] = smoke
+        if checkpoint:
+            checkpoint(applied)
 
     return apply_isolated_patch(
         repo,

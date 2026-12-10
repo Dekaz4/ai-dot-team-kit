@@ -1,5 +1,6 @@
 """Start the existing local Paperclip and Hermes installations without a terminal."""
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,50 @@ _STARTING = {}
 _PAPERCLIP_VERSION = "2026.1202.0"
 _CONNECT_TIMEOUT = 3.0
 _WSAECONNREFUSED = 10061
+
+
+class ServiceReadiness:
+    """Share in-flight probes and retry deadlines for rooms using the same API."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._endpoints = {}
+
+    def probe(self, service, client, check):
+        credential = hashlib.sha256(client.api_key.encode()).digest()
+        key = (service, client.base_url, credential)
+        with self._lock:
+            endpoint = self._endpoints.setdefault(key, {"lock": threading.Lock(), "next": 0.0})
+        with endpoint["lock"]:
+            now = time.monotonic()
+            if now < endpoint["next"]:
+                return endpoint["result"], endpoint["next"] - now
+            try:
+                data = check()
+                health = data.get("health", data) if isinstance(data, dict) else {}
+                if not isinstance(health, dict):
+                    raise ValueError("La API no devolvió un estado de salud válido.")
+                status = str(health.get("status", "")).lower()
+                if health.get("ok") is False or (health.get("ok") is not True and
+                        status not in ("ok", "healthy", "ready", "up", "running", "available")):
+                    raise ValueError(f"La API no está disponible ({status or 'sin confirmar'}).")
+            except (OSError, ValueError, RuntimeError) as exc:
+                since = endpoint.setdefault("unavailable_since", now)
+                count = endpoint["failures"] = endpoint.get("failures", 0) + 1
+                state = "reconnecting" if endpoint.get("seen_ready") else "starting"
+                if now - since >= 120 or getattr(exc, "kind", "") in ("auth", "invalid", "permission"):
+                    state = "failed"
+                delay = min(30, 2 ** min(count - 1, 5))
+                result = {"service": service, "state": state, "detail": str(exc)[:240]}
+            else:
+                endpoint["seen_ready"] = True
+                endpoint.pop("unavailable_since", None)
+                endpoint["failures"] = 0
+                result = {"service": service, "state": "available"}
+                delay = 3
+            endpoint["result"] = result
+            endpoint["next"] = time.monotonic() + delay
+            return result, delay
 
 
 def _port_open(host, port):
@@ -97,6 +142,37 @@ def _launch(name, args, home, log_dir):
                                 close_fds=True, **flags)
 
 
+def _launch_once(name, port, args, home, logs, *, child_exited):
+    """Coordinate separate desktop and --services-only processes during cold startup."""
+    logs.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (logs / f"{name}-{port}.startup").open("a+b") as lease:
+        lease.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            return None
+        # Another launcher may have exited after spawning the daemon, before it bound its port.
+        raw = lease.read(128).strip()
+        if raw and not child_exited:
+            try:
+                last_start = float(raw)
+            except ValueError:
+                last_start = 0
+            if 0 <= time.time() - last_start < 180:
+                return None
+        child = _launch(name, args, home, logs)
+        lease.seek(0)
+        lease.truncate()
+        lease.write(str(time.time()).encode("ascii"))
+        lease.flush()
+        return child
+
+
 def _note(log_dir, service, detail):
     try:
         log_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -151,8 +227,10 @@ def ensure_local_services(paperclip_url="http://127.0.0.1:3100", hermes_url="htt
                 _note(logs, name, "No se encontró el ejecutable instalado.")
                 continue
             try:
-                _STARTING[endpoint] = _launch(name, args, home, logs)
-                started.append(name)
+                launched = _launch_once(name, port, args, home, logs, child_exited=child is not None)
+                if launched is not None:
+                    _STARTING[endpoint] = launched
+                    started.append(name)
             except OSError as exc:
                 _note(logs, name, f"No se pudo crear el proceso ({exc.errno}).")
     return started

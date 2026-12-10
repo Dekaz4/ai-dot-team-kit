@@ -41,20 +41,44 @@ _SPECIALTY_ALIASES = {"producto":"product", "analisis-funcional":"product", "mer
                       "entrega-y-operaciones":"devops", "desarrollo-movil":"mobile", "desarrollo-de-juegos":"game"}
 
 
-def visible_chat_partial(raw):
-    """Project just the public text from an incomplete dialogue envelope."""
-    raw = raw.lstrip()
-    if raw.startswith("```"):
-        first, newline, tail = raw.partition("\n")
-        if not newline:
-            return ""
-        if first.casefold() not in ("```json", "```"):
-            return raw
-        raw = tail.lstrip()
-    if not raw or raw in ("`", "``"):
-        return ""
-    if not raw.startswith("{"):
-        return raw
+_CHAT_FIELDS = {"text", "reply", "memory_note", "room_decision", "ask_specialist",
+                "need_files", "proposal", "stance", "support_feedback"}
+_CHAT_METADATA = _CHAT_FIELDS - {"text", "reply"}
+
+
+def _dialogue_parts(raw):
+    """Split an agent envelope from Markdown, preserving ordinary code examples."""
+    raw = (raw or "").strip()
+    fenced = False
+    for boundary in re.finditer(r"(?m)^[ \t]*(?:```[^\n]*|\{)|(?<=[.!?])[ \t]+\{", raw):
+        prefix = raw[:boundary.start()].rstrip()
+        token = boundary[0].strip()
+        if token.startswith("```"):
+            fenced = not fenced
+            if not fenced or token.casefold() not in ("```json", "```"):
+                continue
+            payload = raw[boundary.end():].strip()
+            if payload.endswith("```"):
+                payload = payload[:-3].rstrip()
+        elif fenced:
+            continue
+        else:
+            payload = raw[boundary.start():].strip()
+        if not payload.startswith("{"):
+            continue
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            first = re.match(r'^\{\s*"([^"]+)"\s*:', payload)
+            if first and first[1] in (_CHAT_METADATA if prefix else _CHAT_FIELDS):
+                return prefix, payload, None
+            continue
+        if isinstance(obj, dict) and (obj.keys() & (_CHAT_METADATA if prefix else _CHAT_FIELDS)):
+            return prefix, payload, obj
+    return raw, "", None
+
+
+def _partial_reply(raw):
     text = raw[1:].lstrip()
     decoder = json.JSONDecoder()
     while text:
@@ -64,7 +88,7 @@ def visible_chat_partial(raw):
             if not rest.startswith(":"):
                 return ""
             rest = rest[1:].lstrip()
-            if key == "text" and rest.startswith('"'):
+            if key in ("text", "reply") and rest.startswith('"'):
                 prefix = re.match(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*', rest)
                 return json.loads(prefix[0] + '"') if prefix else ""
             _, end = decoder.raw_decode(rest)
@@ -75,6 +99,20 @@ def visible_chat_partial(raw):
         except ValueError:
             return ""
     return ""
+
+
+def visible_chat_partial(raw):
+    """Keep control fields out of streamed text as soon as the envelope begins."""
+    prose, payload, obj = _dialogue_parts(raw)
+    if obj is not None:
+        return str(obj.get("text") or obj.get("reply") or prose)
+    if payload:
+        return prose or _partial_reply(payload)
+    # A growing protocol key is ambiguous until its closing quote arrives.
+    pending = re.search(r'(?m)^\s*(?:```(?:json)?\s*)?\{\s*(?:"([^"\n]*)"?)?\s*$', prose)
+    if pending and any(key.startswith(pending[1] or "") for key in _CHAT_FIELDS):
+        return prose[:pending.start()].rstrip()
+    return "" if prose in ("`", "``", "```", "```json") else prose
 
 
 def specialist_identity(skill):
@@ -453,9 +491,15 @@ def _normalize_need_files(raw_list, repo_files):
 def parse_dialogue_response(raw_text, repo_files=None):
     """Parse plain or JSON agent dialogue output cleanly, supporting need_files, proposal & stance."""
     clean_raw = (raw_text or "").strip()
-    parsed = _parse_json_lenient(clean_raw)
+    prose, payload, parsed = _dialogue_parts(clean_raw)
+    if not prose and payload:
+        if parsed is None:
+            prose = _partial_reply(payload) or "Respuesta estructurada incompleta."
+        else:
+            prose = "Propuesta registrada." if parsed.get("proposal") else "Respuesta sin texto público."
     result = {
-        "text": clean_raw,
+        "text": prose,
+        "incomplete_metadata": bool(payload and parsed is None),
         "memory_note": "",
         "room_decision": "",
         "ask_specialist": None,
@@ -469,7 +513,7 @@ def parse_dialogue_response(raw_text, repo_files=None):
         return result
 
     if isinstance(parsed.get("text"), str) and parsed["text"].strip():
-        result["text"] = parsed["text"].strip()
+        result["text"] = _dialogue_parts(parsed["text"])[0] or prose or "Propuesta registrada."
     elif isinstance(parsed.get("reply"), str) and parsed["reply"].strip():
         result["text"] = parsed["reply"].strip()
     if isinstance(parsed.get("memory_note"), str):
@@ -565,12 +609,43 @@ def extract_duel_candidates(replies, inspected_paths, repo_files):
     }
 
 
-def extract_consensus(replies, inspected_paths, repo_files):
-    """Determine if a proposal has grounded consensus between an author and a reviewer on a verified file."""
+_CREATE_REQUEST_RE = re.compile(
+    r"(?i)\b(?:crea(?:r|me|d)?|haz(?:me)?|construye|genera(?:r|me)?|dise[ñn]a(?:r|me)?|desarrolla(?:r|me)?|"
+    r"nuevo\s+(?:archivo|juego|prototipo|script|m[oó]dulo|componente|html|panel|widget))\b"
+)
+
+
+def is_creation_request(text):
+    """Detect when the owner explicitly asks to create a new artifact/file rather than review existing code."""
+    clean = (text or "").strip()
+    if not clean or re.search(r"(?i)\b(?:busca(?:d)? mejoras|revisa(?:d)?|analiza(?:d)?)\b", clean):
+        return False
+    return bool(_CREATE_REQUEST_RE.search(clean))
+
+
+def detect_new_file_mention(text):
+    """Extract a valid new relative file path mentioned in text (backticks, #path or bare path.ext)."""
+    if not text:
+        return ""
+    for pat in (
+        r"`([a-zA-Z0-9_][a-zA-Z0-9_./-]{0,160}\.[a-zA-Z0-9]{1,8})`",
+        r"#([a-zA-Z0-9_][a-zA-Z0-9_./-]{0,160}\.[a-zA-Z0-9]{1,8})",
+        r"(?<![\w./-])([a-zA-Z0-9_][a-zA-Z0-9_./-]{0,160}\.(?:html|htm|css|js|ts|py|json|md))\b",
+    ):
+        for m in re.finditer(pat, text):
+            cand = m.group(1).strip().lstrip("./")
+            if valid_scope_path(cand):
+                return cand
+    return ""
+
+
+def extract_consensus(replies, inspected_paths, repo_files, *, allow_create=False):
+    """Determine if a proposal has grounded consensus between an author and a reviewer on a verified or new file."""
     if not replies or len(replies) < 2:
         return {"agreed": False, "needs_refine": False, "path": "", "title": "", "criteria": []}
 
     inspected = [p for p in (inspected_paths or []) if valid_scope_path(p)]
+    repo_set = {p for p in (repo_files or []) if valid_scope_path(p)}
     allowed_set = set(inspected)
 
     # Identify latest non-reviewer proposal and latest reviewer response
@@ -591,52 +666,74 @@ def extract_consensus(replies, inspected_paths, repo_files):
     proposer = non_rev_replies[-1]
     prop_obj = proposer.get("proposal") or {}
     prop_path = ""
-    if isinstance(prop_obj, dict) and prop_obj.get("path") in allowed_set:
-        prop_path = prop_obj["path"]
+    raw_prop_path = str(prop_obj.get("path") or "").strip().lstrip("./") if isinstance(prop_obj, dict) else ""
+    if raw_prop_path and (raw_prop_path in allowed_set or (allow_create and valid_scope_path(raw_prop_path))):
+        prop_path = raw_prop_path
     if not prop_path:
         for nr in reversed(non_rev_replies):
-            if (nr.get("proposal") or {}).get("path"):
+            nr_prop = nr.get("proposal") or {}
+            nr_p = str(nr_prop.get("path") or "").strip().lstrip("./") if isinstance(nr_prop, dict) else ""
+            if nr_p:
+                if nr_p in allowed_set or (allow_create and valid_scope_path(nr_p)):
+                    proposer = nr
+                    prop_path = nr_p
+                    prop_obj = nr_prop
+                    break
                 continue  # Never substitute an incidental filename for a proposed but unavailable path.
             cand = detect_mentioned_file(nr.get("text") or "", inspected)
             if cand in allowed_set:
                 proposer = nr
                 prop_path = cand
-                prop_obj = nr.get("proposal") or {}
+                prop_obj = nr_prop
                 break
+            if allow_create:
+                new_cand = detect_new_file_mention(nr.get("text") or "")
+                if new_cand:
+                    proposer = nr
+                    prop_path = new_cand
+                    prop_obj = nr_prop
+                    break
 
     if not prop_path:
         return {"agreed": False, "needs_refine": False, "path": "", "title": "", "criteria": []}
 
-    rev_mentions_prop = detect_mentioned_file(rev_text, inspected) == prop_path
+    is_new_file = prop_path not in repo_set
+    rev_mentions_prop = (
+        detect_mentioned_file(rev_text, inspected) == prop_path
+        or (is_new_file and prop_path.casefold() in rev_text.casefold())
+    )
     rev_structured_agree = rev_stance == "agree" and not rev_blocks
     needs_refine = rev_stance == "refine" or (
         rev_blocks and any(kw in rev_text.casefold() for kw in ("aclar", "concret", "ajusta", "propuesta", "detalla"))
-        and bool(detect_mentioned_file(rev_text, repo_files))
+        and bool(detect_mentioned_file(rev_text, repo_files) or (allow_create and is_new_file))
     )
 
     if rev_stance != "refine" and not rev_blocks and (rev_mentions_prop or rev_structured_agree):
         summary_line = (prop_obj.get("goal") if isinstance(prop_obj, dict) else "") or (
             proposer.get("text", "").splitlines()[0][:200]
         )
-        prop_title = f"Aplicar mejora prioritaria acordada en {prop_path}: {str(summary_line)[:200]}"
+        prefix = "Crear " if is_new_file else "Aplicar mejora prioritaria acordada en "
+        prop_title = f"{prefix}{prop_path}: {str(summary_line)[:200]}"
         raw_crit = prop_obj.get("criteria") if isinstance(prop_obj, dict) else None
         if isinstance(raw_crit, list) and any(isinstance(c, str) and c.strip() for c in raw_crit):
             criteria = [c.strip()[:280] for c in raw_crit if isinstance(c, str) and c.strip()][:5]
         else:
             criteria = [
-                f"Aplicar los cambios prioritarios acordados sobre {prop_path}",
+                f"Crear {prop_path} funcional y autocontenido según lo acordado" if is_new_file
+                else f"Aplicar los cambios prioritarios acordados sobre {prop_path}",
                 "Mantener intacto el contenido ajeno al encargo y pasar validación independiente",
             ]
         valid_repo = set(p for p in (repo_files or inspected) if valid_scope_path(p))
         extra_paths = [
             p for p in ((prop_obj.get("paths") if isinstance(prop_obj, dict) else None) or [])
-            if p != prop_path and p in valid_repo
+            if p != prop_path and (p in valid_repo or (allow_create and valid_scope_path(p)))
         ][:4]
         return {
             "agreed": True,
             "needs_refine": False,
             "path": prop_path,
             "extra_paths": extra_paths,
+            "create_path": bool(is_new_file or any(p not in repo_set for p in extra_paths)),
             "title": prop_title,
             "criteria": criteria,
             "based_on": last_rev.get("event_id"),

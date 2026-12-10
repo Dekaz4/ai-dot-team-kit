@@ -1,9 +1,13 @@
 import unittest
+import io
+import json
+from urllib.error import HTTPError, URLError
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from dotchat import paperclip_engine
 from dotchat.paperclip import PaperclipClient
+from dotchat.hermes import HermesError, OpenRouterFreeClient
 
 
 COMPANY = "00000000-0000-4000-8000-000000000001"
@@ -12,6 +16,60 @@ AGENTS = f"/api/companies/{COMPANY}/agents"
 
 
 class PaperclipAgentSyncTests(unittest.TestCase):
+    def test_free_connection_checks_catalog_and_key_independently_without_inference(self):
+        client = OpenRouterFreeClient("fixture", "http://127.0.0.1:13182")
+        key_status, catalog_online, calls = 401, True, []
+
+        def response(req, **_):
+            calls.append((req.get_method(), req.full_url, req.get_header("Authorization")))
+            if req.full_url.endswith("/key"):
+                if key_status != 200:
+                    raise HTTPError(req.full_url, key_status, "rejected", {}, None)
+                data = {"data": {"label": "fixture"}}
+            else:
+                self.assertTrue(req.full_url.endswith("/models"))
+                if not catalog_online:
+                    raise URLError("offline")
+                data = {"data": [{"id": "test/model:free"}, {"id": "test/paid"}]}
+            return io.BytesIO(json.dumps(data).encode())
+
+        with patch("dotchat.hermes._opener") as opener:
+            opener.return_value.open.side_effect = response
+            denied = client.connection_status()
+            self.assertTrue(denied["configured"] and denied["catalog_accessible"])
+            self.assertFalse(denied["ok"] or denied["credential_verified"])
+            self.assertEqual(denied["models"], ["test/model:free"])
+            key_status, catalog_online = 200, False
+            offline = client.connection_status()
+            self.assertTrue(offline["credential_verified"])
+            self.assertFalse(offline["ok"] or offline["catalog_accessible"])
+            catalog_online = True
+            self.assertFalse(client.connection_status(required_model="retired:free")["ok"])
+            self.assertTrue(client.verify(required_model="test/model:free")["ok"])
+        self.assertTrue(all(method == "GET" for method, _, _ in calls))
+        self.assertTrue(all(not auth if url.endswith("/models") else auth == "Bearer fixture" for _, url, auth in calls))
+
+    def test_record_only_native_issue_cannot_wake_a_model(self):
+        client = PaperclipClient(record_only=True)
+        with patch.object(client, "_request_json", return_value={"id": "issue"}) as requests:
+            client.create_issue(COMPANY, title="Prueba", criteria=["OK"], path="x", base_sha="a",
+                                assignee_id=COMPANY, idempotency_key="test", company_id=COMPANY)
+            client.claim_issue("issue", COMPANY, "run", "execute")
+            client.start_run("issue", agent_id=COMPANY, run_id="run", phase="execute", idempotency_key="turn")
+        self.assertEqual(len(requests.call_args_list), 2)
+        self.assertNotIn("assigneeAgentId", requests.call_args_list[0].args[2])
+        self.assertIsNone(requests.call_args_list[1].args[2]["assigneeAgentId"])
+        self.assertFalse(any(call.args[1].endswith(("/claim", "/runs")) for call in requests.call_args_list))
+
+    def test_recovery_refuses_new_host_without_sending_the_previous_credential(self):
+        stored = {"provider": "openrouter", "worker_url": "http://127.0.0.1:8001", "paperclip_url": "http://127.0.0.1:3100"}
+        room = SimpleNamespace(d={"paperclip": {"active_task": {"active_run": stored}}}, store=SimpleNamespace(
+            get_api_key=lambda provider, alias: ("new-key", "http://127.0.0.1:8002" if provider == "openrouter" else "", "vault")))
+        with patch("dotchat.hermes._opener") as opener:
+            with self.assertRaises(HermesError) as changed:
+                paperclip_engine.make_clients(room)
+            self.assertEqual(changed.exception.kind, "endpoint_changed")
+            opener.assert_not_called()
     def test_company_coordinator_becomes_primary_without_changing_the_reviewers_role(self):
         client = PaperclipClient()
         reviewer = "00000000-0000-4000-8000-000000000002"
@@ -80,10 +138,12 @@ class PaperclipAgentSyncTests(unittest.TestCase):
             self.fail(f"Unexpected {method} {path}")
 
         store = SimpleNamespace(
+            preferred_agent_provider=lambda: "openai",
+            get_api_key=lambda *_: ("fixture-key", "", "fixture"),
             members={
-                "brais": {"name": "Brais", "profile": "review", "provider": "openai",
+                "brais": {"name": "Brais", "profile": "review", "provider": "openai", "avatar": "B", "color": "#fff",
                           "model": "gpt-5.2", "instructions": "Comprueba la regresión.", "version": 1},
-                "sofia": {"name": "Sofia", "profile": "ux", "provider": "openai",
+                "sofia": {"name": "Sofia", "profile": "ux", "provider": "openai", "avatar": "S", "color": "#eee",
                           "model": "auto", "instructions": "Evalúa la navegación.", "version": 1},
             },
             rooms={},
@@ -95,7 +155,7 @@ class PaperclipAgentSyncTests(unittest.TestCase):
                 d={"name": "Equipo", "common": "repo", "members": ["brais", "sofia"],
                    "paperclip": {"company_id": COMPANY, "team_synced": True,
                                  "agent_map": {"review": {"agent_id": unrelated["id"]}}}},
-                state=lambda: ({}, {"config": {"target": "main"}}),
+                state=lambda: ({}, {"config": {"target": "main", "brief": {}}}),
                 save=lambda: None, event=lambda *args, **kwargs: None,
             )
             store.rooms[room_id] = room
@@ -103,13 +163,13 @@ class PaperclipAgentSyncTests(unittest.TestCase):
 
         profile = {"id": "review", "mid": "brais", "name": "Revisión técnica",
                    "responsibility": "Valida el alcance", "deliverable": "Dictamen independiente",
-                   "skills": ["Pruebas"]}
+                   "skills": ["Pruebas"], "phases": ["verify"]}
         first = make_room("room-1")
         second = make_room("room-2")
 
         with patch.object(client, "_request_json", side_effect=request), patch.object(
             paperclip_engine.teams, "describe_team", return_value={"profiles": [profile]}
-        ):
+        ), patch.object(paperclip_engine.teams, "complete_paperclip_roster", side_effect=lambda brief, profiles: profiles):
             self.assertTrue(paperclip_engine.team_sync_needed(first))
             result = paperclip_engine.sync_team(first, paperclip_client=client, hermes_client=hermes)
             self.assertFalse(paperclip_engine.team_sync_needed(first))
@@ -142,3 +202,28 @@ class PaperclipAgentSyncTests(unittest.TestCase):
             self.assertEqual(agents[second_agents["review"]["agent_id"]]["name"], "Brais")
             self.assertEqual(agents[unrelated["id"]], unrelated)
             self.assertEqual(len(create_keys), 4)
+
+            active = {"state": "running", "active_run": {"run_id": "old-run", "provider": "openai"}}
+            first.d["paperclip"]["active_task"] = active
+            free = SimpleNamespace(base_url="https://openrouter.ai/api/v1")
+            for room in (first, second):
+                paperclip_engine.set_room_provider(room, "openrouter", requested_model="auto")
+                paperclip_engine.sync_team(room, paperclip_client=client, hermes_client=free)
+            self.assertEqual(paperclip_engine.room_llm_provider(first), "openai")
+            self.assertIn("pending_provider_sync", first.d["paperclip"])
+            self.assertNotIn("pending_provider_sync", second.d["paperclip"])
+            self.assertEqual(reviewer["adapterType"], "hermes_gateway")
+            active["active_run"] = None
+            paperclip_engine.apply_pending_turn_provider(first, paperclip_client=client, hermes_client=free)
+            self.assertEqual(reviewer["adapterType"], "process")
+            self.assertEqual(reviewer["adapterConfig"]["dotchatEndpoint"], free.base_url)
+            self.assertNotIn("apiKey", reviewer["adapterConfig"])
+            self.assertEqual(reviewer["metadata"]["dotchat_requested_provider"], "openrouter")
+            self.assertTrue(reviewer["metadata"]["dotchat_model"].endswith(":free"))
+            self.assertEqual(paperclip_engine.room_llm_provider(first), "openrouter")
+            for room in (first, second):
+                paperclip_engine.set_room_provider(room, "openai", requested_model="auto")
+                paperclip_engine.apply_pending_turn_provider(room, paperclip_client=client, hermes_client=hermes)
+                self.assertNotIn("pending_provider_sync", room.d["paperclip"])
+                self.assertEqual(room.d["paperclip"]["agent_map"]["review"]["adapter"]["adapterType"], "hermes_gateway")
+            self.assertFalse(reviewer["adapterConfig"]["model"].endswith(":free"))

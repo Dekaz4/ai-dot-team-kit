@@ -471,6 +471,21 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
     is_proceed = is_proceed_command(clean)
     mentions_orch = bool(re.search(r"(?i)(?:^|\s)@?master[\s_-]*ia\b", clean))
     m_hash = re.search(r"#([^\s#]+)", clean)
+    active = pc.get("active_task")
+    approval = re.fullmatch(r"(?i)(?:@?master[\s_-]*ia[,\s]+)?apruebo (?:el )?cambio(?: grande)?\s+([0-9a-f]{7,64})[.!]?", clean)
+    if active and active.get("state") == "awaiting_master_approval" and (is_proceed or approval):
+        sha = active.get("approved_sha") or active.get("head_sha")
+        if origin_channel == "master" and approval and sha and sha.startswith(approval[1].lower()):
+            engine.approve_large_change(room, sha, origin_channel="master")
+            res = engine.integrate_delivery(room, sha, paperclip_client=paperclip_client, origin_channel="master")
+            return {"orchestrated": True, "action": "integrated_large", "result": res}
+        engine.orchestrator_announce(
+            room, f"El cambio grande espera la decisión de MASTER sobre `{sha[:10]}`. "
+                  f"Puedes revisarlo y pulsar «Aprobar cambio grande» o escribir «apruebo el cambio {sha[:10]}».",
+            reply=message_id, evidence={"kind": "approval_required", "sha": sha},
+            key=f"pc-approval-instructions-{sha}",
+        )
+        return {"orchestrated": True, "action": "approval_required"}
 
     if not is_proceed and (not (mentions_orch or m_hash)
                            or not _AUTONOMOUS_ACTION_RE.search(clean) or _PURE_QUESTION_RE.search(clean)):
@@ -483,17 +498,16 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
             room.d["blocked"] = False
         room.save()
 
-    active = pc.get("active_task")
-    # 1. If task is awaiting MASTER approval and MASTER says 'dale'/'sigue'/'aprueba'
-    if active and active.get("state") == "awaiting_master_approval" and is_proceed and origin_channel == "master":
-        sha = active.get("approved_sha") or active.get("head_sha")
-        engine.approve_large_change(room, sha, origin_channel="master")
-        res = engine.integrate_delivery(room, sha, paperclip_client=paperclip_client, origin_channel="master")
-        return {"orchestrated": True, "action": "integrated_large", "result": res}
-
     # 2. If task is paused/blocked/reopened and MASTER says 'sigue'/'dale'/'reanuda'
     if active and active.get("state") in ("paused", "blocked", "retry_pending", "reopened") and is_proceed:
         res = engine.resume_task(room, paperclip_client=paperclip_client)
+        if res.get("resumed") is False:
+            engine.orchestrator_announce(
+                room, res.get("error") or "El encargo sigue detenido. Consulta el último intento para elegir otra estrategia.",
+                reply=message_id, evidence={"kind": "resume_blocked", "issue_id": active["issue_id"]},
+                key=f"pc-resume-blocked-{active['issue_id']}-{active.get('head_sha', '')}-{res.get('reason', '')}",
+            )
+            return {"orchestrated": True, "action": "resume_blocked", "result": res}
         engine.orchestrator_announce(
             room,
             f"Reanudo el encargo `{active['issue_id']}` sobre `{active['path']}` en fase `{active['phase']}`.",
@@ -621,6 +635,7 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
         message_id=message_id,
         source_channel=origin_channel,
         expected_base=expected_base,
+        create_path=chat_dialogue.is_creation_request(clean) and any(p not in repo_files for p in all_scope),
         paperclip_client=paperclip_client,
         hermes_client=hermes_client,
     )
@@ -635,8 +650,9 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
         director_note = f" {wspec['director_summary']}" if wspec.get("mode") == "master_architect" and wspec.get("director_summary") else ""
         engine.orchestrator_announce(
             room,
-            f"Encargo masticado sobre {scope_label} (`{task['issue_id'][:8]}`).{director_note} "
-            f"**@{task['implementer']['name']}** tira el código directo con el `WorkSpec` y **@{task['reviewer']['name']}** revisa el SHA exacto.",
+            f"Encargo preparado sobre {scope_label} (`{task['issue_id'][:8]}`).{director_note} "
+            f"El siguiente turno es de **@{task['implementer']['name']}**. Cuando entregue el cambio, "
+            f"**@{task['reviewer']['name']}** comprobará esa revisión.",
             reply=message_id,
             evidence={"kind": "orchestration", "issue_id": task["issue_id"], "file": target_path, "files": all_scope, "revision": task["base_sha"]},
             key=f"pc-orch-start-{task['issue_id']}",

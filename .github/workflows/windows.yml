@@ -1,0 +1,35 @@
+name: Dot Chat on Windows
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Configure Git for disposable repositories
+        run: |
+          git config --global user.name "Dot Chat CI"
+          git config --global user.email "ci@localhost"
+          git config --global core.autocrlf false
+      - name: Install browser test driver
+        run: python -m pip install playwright
+      - name: Run regression suites with simulated providers
+        run: python -m unittest discover -s tests -v
+      - name: Exercise the reference game's controls and scoring
+        run: node --test tests/racing_controls.test.cjs
+      - name: Launch Studio through a Windows shortcut in Chrome
+        run: python .github/scripts/windows_studio.py

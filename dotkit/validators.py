@@ -17,6 +17,7 @@ import textwrap
 import time
 
 from .config import check
+from .canvas_game import check_game, is_driving_game
 from .proof import Proof, SHA
 
 ALLOWED_EXTENSIONS = (
@@ -325,12 +326,13 @@ def apply_isolated_patch(
     return result
 
 
-def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None):
+def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None, goal="", intermediate=False):
     check(isinstance(sha, str) and bool(SHA.fullmatch(sha)), "SHA invalido para smoke checks")
     paths = [str(p).strip().replace("\\", "/") for p in (paths or []) if str(p).strip()]
     if not paths:
         return dict(ok=True, tested=False, summary="Sin archivos para smoke check.")
     results = []
+    behavior = {}
     node = shutil.which("node")
     with tempfile.TemporaryDirectory(prefix="dotkit-smoke-") as tmp:
         wt = Path(tmp) / "worktree"
@@ -370,6 +372,13 @@ def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None):
                     if not re.search(r"<[a-z][\w:-]*(?:\s[^<>]*|/?)>", text, re.IGNORECASE):
                         return dict(ok=False, tested=True, summary=f"Smoke check HTML falló en {path}: falta marcado HTML.")
                     results.append(f"html:{path}")
+                    if is_driving_game(path, goal):
+                        report = check_game(text, timeout=timeout, goal=goal, intermediate=intermediate)
+                        behavior[path] = report
+                        if not report["ok"]:
+                            return dict(ok=False, tested=report["tested"], sha=sha,
+                                        summary=f"{path}: {report['summary']}", checks=results, behavior=behavior)
+                        results.append(report["summary"])
                 else:
                     full.read_text(encoding="utf-8")
                     results.append(f"utf8:{path}")
@@ -394,7 +403,8 @@ def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None):
                 run_git(repo, "worktree", "remove", "--force", str(wt))
             except ValueError:
                 pass
-    return dict(ok=True, tested=True, summary="Smoke checks OK" + (": " + ", ".join(results) if results else "."), checks=results)
+    return dict(ok=True, tested=True, sha=sha, summary="Smoke checks OK" + (": " + ", ".join(results) if results else "."),
+                checks=results, behavior=behavior)
 
 
 def run_isolated_tests(repo, sha, command=None, *, timeout=60):

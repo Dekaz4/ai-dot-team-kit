@@ -8,7 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from dotchat import local_services, ui
+from dotchat import local_services, paperclip_engine, ui, webapp
+from dotchat.store import StoreDB
+from tests.test_paperclip_hermes import _init_git_repo
 
 
 class LocalServiceStartup(unittest.TestCase):
@@ -157,3 +159,80 @@ class LocalServiceStartup(unittest.TestCase):
         start.assert_called_once_with(log_dir=data_dir / "services")
         open_chat.assert_not_called()
         show_error.assert_not_called()
+
+    def test_second_launcher_reuses_child_before_it_binds_the_port(self):
+        with patch.object(local_services, "_port_open", return_value=False), \
+                patch.object(local_services, "_launch") as start:
+            self.assertEqual(local_services.ensure_local_services(hermes_url="", log_dir=self.log_dir), ["paperclip"])
+            local_services._STARTING.clear()  # A separate --services-only process has no Popen handle.
+            self.assertEqual(local_services.ensure_local_services(hermes_url="", log_dir=self.log_dir), [])
+            start.assert_called_once()
+
+    def test_inherited_turn_waits_90_seconds_and_resolves_one_incident_after_restart(self):
+        repo = self.home / "repo"
+        _init_git_repo(repo)
+        database = self.home / "data"
+        db = StoreDB(database)
+        room = db.register_or_adopt(repo, attach_starter_team=False)
+        room.set_engine("paperclip")
+        room.d["paperclip"]["active_task"] = {
+            "issue_id": "issue", "state": "running", "phase": "execute",
+            "active_run": {"run_id": "inherited", "state": "running"},
+        }
+        room.save()
+        rid = room.id
+        pc = Mock(base_url="http://127.0.0.1:3100", api_key="", timeout=3)
+        worker = Mock(base_url="https://openrouter.test", api_key="", timeout=3, provider_label="openrouter")
+        worker.verify.return_value = {"ok": True}
+        now = [0]
+        probes = []
+
+        def health():
+            probes.append(now[0])
+            if now[0] < 90:
+                raise ConnectionRefusedError("Paperclip aún está arrancando.")
+            return {"status": "ok"}
+
+        pc.health.side_effect = health
+        with patch.object(webapp.ChatBackend, "_maybe_autostart_services"), \
+                patch.object(paperclip_engine, "make_clients", return_value=(pc, worker)), \
+                patch.object(local_services.time, "monotonic", side_effect=lambda: now[0]):
+            backend = webapp.ChatBackend(db)
+            for second in range(90):
+                now[0] = second
+                if second == 10:
+                    backend.shutdown()
+                    db = StoreDB(database)
+                    room = db.rooms[rid]
+                    backend = webapp.ChatBackend(db)
+                self.assertFalse(backend._services_ready(room, "inherited"))
+                self.assertEqual(backend._live_state(room)["phase"], "waiting_service")
+            worker.verify.assert_not_called()
+            worker.start_run.assert_not_called()
+            self.assertLess(len(probes), 15)
+            self.assertEqual(len([e for e in room.events() if e.get("service_incident")]), 1)
+            now[0] = 125
+            with patch.object(webapp.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)), \
+                    patch.object(webapp.time, "sleep"), patch.object(paperclip_engine, "reconcile") as reconcile:
+                backend._drive_paperclip_async(room, mode="poll")
+                reconcile.assert_called_once_with(room)
+            self.assertTrue(backend._services_ready(room, "inherited"))
+            events = [e for e in room.events() if e.get("service_incident")]
+            self.assertEqual([e["service_incident"]["state"] for e in events], ["available"])
+            with patch.object(backend, "_room_runtime_meta", return_value={}), \
+                    patch.object(backend, "room_summary", return_value={}):
+                delta = backend.serialize_room_delta(room, after_id=events[0]["id"])
+            self.assertIn(events[0]["id"], [e["id"] for e in delta["updated_events"]])
+            self.assertFalse(room.d["paperclip"]["service_waits"])
+            backend.shutdown()
+
+    def test_invalid_key_fails_until_new_credential_is_configured(self):
+        from dotchat.hermes import HermesError
+        ready = local_services.ServiceReadiness()
+        client = Mock(api_key="incorrect", base_url="https://provider.test")
+        client.verify.side_effect = HermesError("auth", "Clave rechazada.")
+        self.assertEqual(ready.probe("OpenRouter", client, client.verify)[0]["state"], "failed")
+        client.api_key = "correct"
+        client.verify.side_effect = None
+        client.verify.return_value = {"ok": True}
+        self.assertEqual(ready.probe("OpenRouter", client, client.verify)[0]["state"], "available")

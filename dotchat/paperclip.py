@@ -96,6 +96,16 @@ def _opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
+def recording_adapter_config(endpoint, model):
+    """Paperclip has no manual adapter. Keep a portable, inert process for this local worker."""
+    return {
+        "adapterType": "process",
+        "adapterConfig": {"command": "node", "args": ["-e", "process.exit(0)"],
+                          "model": model, "dotchatEndpoint": endpoint},
+        "runtimeConfig": {"heartbeat": {"enabled": False, "wakeOnDemand": False, "maxConcurrentRuns": 1}},
+    }
+
+
 def _is_uuid(value):
     return isinstance(value, str) and bool(_UUID_RE.fullmatch(value.strip()))
 
@@ -120,6 +130,9 @@ def _agent_update_needed(existing_agent, update_payload):
             return True
     if "reportsTo" in update_payload and existing_agent.get("reportsTo") != update_payload.get("reportsTo"):
         return True
+    for key, value in (update_payload.get("runtimeConfig", {}).get("heartbeat") or {}).items():
+        if ((existing_agent.get("runtimeConfig") or {}).get("heartbeat") or {}).get(key) != value:
+            return True
     want_meta = update_payload.get("metadata")
     have_meta = existing_agent.get("metadata")
     if isinstance(want_meta, dict):
@@ -164,11 +177,12 @@ def _company_coordinator(agents, company_id):
 class PaperclipClient:
     """REST client for Paperclip (native paperclipai 2026.x + compatibility fallback)."""
 
-    def __init__(self, base_url="http://127.0.0.1:3100", api_key="", timeout=20.0):
+    def __init__(self, base_url="http://127.0.0.1:3100", api_key="", timeout=20.0, *, record_only=False):
         self.base_url = validate_service_url(base_url, allow_private_http=True)
         self.api_key = (api_key or "").strip()
         self.timeout = float(timeout)
         self._company_id = ""
+        self.record_only = record_only
 
     def _headers(self, *, idempotency_key=""):
         headers = {
@@ -351,6 +365,11 @@ class PaperclipClient:
             "adapterType": spec.get("adapterType") or "hermes_gateway",
             "adapterConfig": dict(spec.get("adapterConfig") or {}),
         }
+        if spec.get("runtimeConfig"):
+            fields["runtimeConfig"] = dict(spec["runtimeConfig"])
+        if spec.get("model"):
+            metadata["dotchat_model"] = spec["model"]
+            metadata["dotchat_execution"] = "direct" if spec.get("adapterType") == "process" else "gateway"
         collection = f"/api/companies/{quote(cid, safe='')}/agents"
         try:
             listed = self._request_json("GET", collection)
@@ -396,7 +415,7 @@ class PaperclipClient:
                 return self._synced_agent(agent)
 
         create = {**fields, "budgetMonthlyCents": 0, "metadata": metadata}
-        if is_coordinator:
+        if is_coordinator and "runtimeConfig" not in create:
             create["runtimeConfig"] = {"heartbeat": {"enabled": False, "maxConcurrentRuns": 1}}
         elif coordinator:
             create["reportsTo"] = coordinator["id"]
@@ -411,7 +430,8 @@ class PaperclipClient:
         agent = created.get("agent") if isinstance(created.get("agent"), dict) else created
         return self._synced_agent(agent, created)
 
-    def configure_dotchat_coordinator(self, *, company_id="", hermes_url="http://127.0.0.1:8642", hermes_key=""):
+    def configure_dotchat_coordinator(self, *, company_id="", hermes_url="http://127.0.0.1:8642", hermes_key="",
+                                      model=MASTER_MODEL, worker_endpoint=None):
         """Represent the local coordinator in native Paperclip and select it for the current board user."""
         cid = self.ensure_company(company_id)
         if not _is_uuid(cid):
@@ -421,16 +441,20 @@ class PaperclipClient:
         listed = self._request_json("GET", root + "/agents")
         agents = listed.get("items") if isinstance(listed.get("items"), list) else listed.get("agents", [])
         coordinator = _company_coordinator(agents, cid)
-        if not coordinator or (coordinator.get("adapterConfig") or {}).get("model") != MASTER_MODEL:
+        adapter_type = "process" if self.record_only else "hermes_gateway"
+        if (not coordinator or coordinator.get("adapterType") != adapter_type
+                or (coordinator.get("adapterConfig") or {}).get("model") != model):
             spec = dict(profile_id="master-ia", room_id=f"dotchat-company:{cid}", name="MASTER IA",
                         role_kind="coordinator", role="Coordinación de Dot Chat",
                         responsibility="Coordina las asignaciones, consultas y relevos. Los revisores conservan su dictamen independiente.",
-                        **hermes_gateway_adapter_config(
-                            hermes_url, MASTER_MODEL, {"read_only": True, "tools": ["read_only"]},
+                        provider="openrouter" if self.record_only else "openai", model=model,
+                        **(recording_adapter_config(worker_endpoint or "https://openrouter.ai/api/v1", model)
+                           if self.record_only else hermes_gateway_adapter_config(
+                            hermes_url, model, {"read_only": True, "tools": ["read_only"]},
                             api_key=hermes_key, paperclip_url=self.base_url,
                             instructions=("Representas a MASTER IA en Paperclip. Explica el flujo y consulta el contexto disponible. "
                                           "Los turnos y cambios de los repositorios se coordinan desde Dot Chat; no crees tareas "
-                                          "paralelas ni afirmes que se ha ejecutado trabajo.")))
+                                          "paralelas ni afirmes que se ha ejecutado trabajo."))))
             synced = self.sync_agent(cid, spec)
             if synced.get("approval_required"):
                 raise PaperclipError("approval", "Paperclip dejó el alta de MASTER IA pendiente. Apruébala en Paperclip y vuelve a intentarlo.")
@@ -555,7 +579,7 @@ class PaperclipClient:
         }
         if _is_uuid(project_id):
             native_payload["projectId"] = project_id
-        if _is_uuid(assignee_id):
+        if _is_uuid(assignee_id) and not self.record_only:
             native_payload["assigneeAgentId"] = assignee_id
 
         try:
@@ -575,7 +599,7 @@ class PaperclipClient:
             "path": path,
             "base_sha": base_sha,
             "idempotency_key": idempotency_key,
-            "assignee_id": assignee_id,
+            "assignee_id": None if self.record_only else assignee_id,
             "reviewer_id": reviewer_id,
             "metadata": dict(metadata or {}),
         }
@@ -591,6 +615,8 @@ class PaperclipClient:
 
     def update_issue(self, issue_id, payload, *, idempotency_key=""):
         body = dict(payload or {})
+        if self.record_only:
+            body["assigneeAgentId"] = None
         raw_state = str(body.get("state") or "").lower()
         if raw_state and "status" not in body and raw_state in _STATUS_MAP:
             body["status"] = _STATUS_MAP[raw_state]
@@ -602,6 +628,9 @@ class PaperclipClient:
         )
 
     def claim_issue(self, issue_id, agent_id, run_id, phase):
+        if self.record_only:
+            return self.update_issue(issue_id, {"state": "in_review" if phase == "verify" else "running"},
+                                     idempotency_key=f"claim:{issue_id}:{run_id}")
         try:
             return self._request_json(
                 "POST",
@@ -644,6 +673,9 @@ class PaperclipClient:
             raise
 
     def start_run(self, issue_id, *, agent_id, run_id, phase, idempotency_key, payload=None):
+        if self.record_only:
+            # The issue status was recorded by claim_issue. Only Dot Chat calls the provider.
+            return {"run_id": run_id, "state": "recorded", "issue_id": issue_id, "phase": phase}
         try:
             return self._request_json(
                 "POST",

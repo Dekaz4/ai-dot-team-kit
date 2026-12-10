@@ -406,7 +406,7 @@ class StudioConversationAndLiveDuelTests(unittest.TestCase):
         self.assertEqual(turn_models, ["gpt-6-luna", "gpt-6.2-sol", "gpt-6-luna"])
         engine.orchestrator_auto_close(self.room)
 
-        # 4. High-risk task (auth/token) -> Execute STILL tries gpt-6-luna first, while QA escalates to gpt-6.2-sol!
+        # 4. High-risk changes get reasoning capacity on the first implementation and an independent QA pass.
         cur_sha = git(self.repo, "rev-parse", "HEAD")
         sub_hi = engine.submit_request(
             self.room,
@@ -432,7 +432,7 @@ class StudioConversationAndLiveDuelTests(unittest.TestCase):
         self.hermes_srv.next_response = high_risk_turns
         self.assertTrue(engine.run_next_turn(self.room)["accepted"])
         self.assertEqual(engine.run_next_turn(self.room)["decision"], "approve")
-        self.assertEqual(hi_models, ["gpt-6-luna", "gpt-6.2-sol"])
+        self.assertEqual(hi_models, ["gpt-6.2-astra", "gpt-6.2-sol"])
 
     @unittest.skipUnless(shutil.which("node"), "Node requerido para test UI")
     def test_ui_renders_pipeline_rail_duel_offer_and_version_capsule(self):
@@ -470,7 +470,7 @@ const r = S.room = {{
   ]
 }};
 renderRoom(false);
-assert.match(document.getElementById("pipelineRail").innerHTML, /WorkSpec[\\s\\S]*Código Mini[\\s\\S]*Split A\\/B listo/);
+assert.match(document.getElementById("pipelineRail").innerHTML, /WorkSpec[\\s\\S]*Código[\\s\\S]*Split A\\/B listo/);
 const feedHtml = document.getElementById("feedInner").innerHTML;
 assert.match(feedHtml, /Que cada uno construya su propuesta/);
 assert.match(feedHtml, /Elegir Opción A/);
@@ -495,6 +495,14 @@ assert.match(feedHtml, /Probar en vivo/);
                 return
 
             def do_GET(self):
+                if self.path.endswith("/key"):
+                    raw = json.dumps({"data": {"label": "fixture"}}).encode()
+                    self.send_response(200 if self.headers.get("Authorization") == "Bearer sk-or-test-free-key" else 401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 if self.path.endswith("/models"):
                     raw = json.dumps({"data": [
                         {"id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"},
@@ -566,12 +574,18 @@ assert.match(feedHtml, /Probar en vivo/);
             # 2. Click 'Activar OpenRouter Gratis ($0) en todos' -> 1 click reconfigures prefs, roster & Paperclip room!
             switched = post_app("/api/agents/apply-all", {"provider": "openrouter", "model": "auto"})
             self.assertEqual(switched["active_mode"], "openrouter")
+            health = post_app("/api/connections/test", {"provider": "openrouter", "model": "auto"})
+            self.assertTrue(all(health[k] for k in ("ok", "saved", "catalog_accessible", "credential_verified")))
+            self.assertEqual(or_calls, [])
             self.assertEqual(self.db.get_prefs()["default_provider"], "openrouter")
             self.assertEqual(engine.room_llm_provider(self.room), "openrouter")
             self.assertEqual(engine.room_master_model(self.room), "nvidia/nemotron-3-ultra-550b-a55b:free")
             self.assertTrue(all(m["provider"] == "openrouter" and m["model"] == "auto" for m in self.db.members.values()))
+            engine.apply_pending_turn_provider(self.room)
             for prof in self.room.d["paperclip"]["agent_map"].values():
                 self.assertEqual(prof["provider"], "openrouter")
+                self.assertEqual(prof["adapter"]["adapterType"], "process")
+                self.assertFalse(prof["adapter"]["runtimeConfig"]["heartbeat"]["wakeOnDemand"])
                 self.assertTrue(prof["model"].endswith(":free") or prof["model"] == "openrouter/free")
 
             # Verify identical cascade + QA risk semaphore on OpenRouter :free!
@@ -589,21 +603,78 @@ assert.match(feedHtml, /Probar en vivo/);
             turn_res = engine.run_next_turn(self.room)
             self.assertTrue(turn_res["accepted"])
             self.assertGreaterEqual(len(or_calls), 2)  # Candidate 1 hit 429 -> Candidate 2 succeeded!
+            task = self.room.d["paperclip"]["active_task"]
+            card = self.room.d["paperclip"]["agent_map"][task["implementer"]["profile_id"]]
+            self.assertEqual(card["adapter"]["adapterConfig"]["model"], or_calls[-1])
             self.assertEqual(self.room.d["paperclip"]["accounted_runs"][turn_res["delivery"]["run_id"]]["usd"], 0.0)
+            before = len(or_calls)
+            healthy = hclient.chat_completion("healthy", "openrouter/free", [{"role": "user", "content": "OK"}])
+            self.assertEqual(healthy["state"], "completed")
+            self.assertEqual(len(or_calls), before + 1)
 
             # 4. Click 'Activar OpenAI Auto en todos' -> 1 click switches everything cleanly back to GPT-6 Luna/Sol/Astra!
             back = post_app("/api/agents/apply-all", {"provider": "openai", "model": "auto"})
             self.assertEqual(back["active_mode"], "openai")
             self.assertEqual(engine.room_llm_provider(self.room), "openai")
             self.assertEqual(engine.room_master_model(self.room), "gpt-6.2-astra")
+            engine.apply_pending_turn_provider(self.room)
             for prof in self.room.d["paperclip"]["agent_map"].values():
-                self.assertEqual(prof["model"], "gpt-6-luna")
+                self.assertEqual(prof["model"], "gpt-6-luna", (prof["profile_id"], prof["provider"], prof.get("requested_model")))
         finally:
             backend.shutdown()
             app_srv.shutdown()
             app_srv.server_close()
             or_srv.shutdown()
             or_srv.server_close()
+
+    def test_create_new_artifact_request_allows_new_file_creation_and_live_preview(self):
+        # Reproduce exact user prompt: "Crea un juego de coches" -> Valeria proposes new examples/juego-coches.html,
+        # Brais initially tries need_files on the new path -> engine clarifies it's a NEW file to create -> consensus -> creates file!
+        step = {"n": 0}
+
+        def create_debate(_body):
+            step["n"] += 1
+            if step["n"] == 1:
+                return {"state": "completed", "text": json.dumps({
+                    "text": "@Brais atajo limpio: un solo `examples/juego-coches.html` con canvas y JS vanilla, WASD y reinicio con R.",
+                    "proposal": {"path": "examples/juego-coches.html", "goal": "Juego de coches HTML5 con canvas y WASD"},
+                })}
+            if step["n"] == 2:
+                # Reviewer mistakenly asks to read the brand-new file first
+                return {"state": "completed", "text": json.dumps({
+                    "stance": "need_file",
+                    "text": "Consultando archivo examples/juego-coches.html",
+                    "need_files": [{"path": "examples/juego-coches.html"}],
+                })}
+            return {"state": "completed", "text": json.dumps({
+                "stance": "agree",
+                "text": "Perfecto, creamos `examples/juego-coches.html` autocontenido sin dependencias externas.",
+            })}
+
+        self.hermes_srv.next_response = create_debate
+        m = self.room.human("Crea un juego de coches")
+        res = engine.handle_chat_message(self.room, text="Crea un juego de coches", author="MASTER", message_id=m)
+        self.assertGreaterEqual(len(res["replies"]), 2)
+        task = self.room.d["paperclip"]["active_task"]
+        self.assertIsNotNone(task, "Expected automatic creation task for examples/juego-coches.html")
+        self.assertEqual(task["path"], "examples/juego-coches.html")
+        self.assertTrue(task["create_path"])
+
+        # Execute creation turn -> creates examples/juego-coches.html in isolated branch & renders in preview!
+        self.hermes_srv.next_response = {
+            "state": "completed",
+            "finish_reason": "stop",
+            "text": json.dumps({
+                "text": "Juego de coches jugable creado en examples/juego-coches.html.",
+                "path": "examples/juego-coches.html",
+                "base_sha": self.base_sha,
+                "content": (Path(__file__).parent / "fixtures" / "juego-coches.html").read_text(encoding="utf-8"),
+            }),
+        }
+        d1 = engine.run_next_turn(self.room)
+        self.assertTrue(d1["accepted"])
+        prev = preview.preview_data(self.room, "main", path="examples/juego-coches.html", pin_sha=d1["delivery"]["sha"])
+        self.assertIn("Juego de Coches", prev["html"])
 
 
 if __name__ == "__main__":

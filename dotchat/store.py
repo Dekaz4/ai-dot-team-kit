@@ -1,4 +1,5 @@
 """Private single-user session. One foreground process per store, durable events and DPAPI API vault."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -352,8 +353,11 @@ class StoreDB:
         return "spend:" + time.strftime("%Y-%m")
 
     def record_spend(self, cost_usd=0.0, tokens=0, cached_tokens=0, model="", *, room=None):
+        return self.record_run_spend("", cost_usd, tokens, cached_tokens, model, room=room)
+
+    def _add_monthly_spend(self, conn, cost_usd, tokens, cached_tokens, model):
         skey = self._month_key()
-        row = self.db.execute("select value from settings where key=?", (skey,)).fetchone()
+        row = conn.execute("select value from settings where key=?", (skey,)).fetchone()
         cur = json.loads(row[0]) if row else {"usd": 0.0, "calls": 0, "tokens": 0, "cached_tokens": 0, "by_model": {}}
         cur["usd"] = round(float(cur.get("usd", 0.0)) + float(cost_usd or 0.0), 6)
         cur["calls"] = int(cur.get("calls", 0)) + 1
@@ -365,24 +369,13 @@ class StoreDB:
             entry["calls"] += 1
             entry["usd"] = round(entry["usd"] + float(cost_usd or 0.0), 6)
             bm[model] = entry
-        with self.db:
-            self.db.execute(
-                "insert into settings values(?,?) on conflict(key) do update set value=excluded.value",
-                (skey, json.dumps(cur)),
-            )
-            if room is not None:
-                room._save()
+        conn.execute("insert into settings values(?,?) on conflict(key) do update set value=excluded.value",
+                     (skey, json.dumps(cur)))
         return cur
 
     def record_run_spend(self, run_id, cost_usd=0.0, tokens=0, cached_tokens=0, model="", *, partial=False, room=None):
         """Record spend at most once per run_id (idempotent across retries, reconnects and reloads)."""
         run_id = str(run_id or "").strip()
-        if not run_id:
-            return self.record_spend(cost_usd, tokens, cached_tokens, model, room=room)
-        row = self.db.execute("select value from settings where key='accounted_runs'").fetchone()
-        ledger = json.loads(row[0]) if row else {}
-        if run_id in ledger:
-            return ledger[run_id]
         entry = {
             "usd": round(float(cost_usd or 0.0), 6),
             "tokens": int(tokens or 0),
@@ -391,22 +384,29 @@ class StoreDB:
             "partial": bool(partial),
             "at": int(time.time()),
         }
-        ledger[run_id] = entry
-        if len(ledger) > 4000:
-            for old_key in list(ledger)[:-4000]:
-                ledger.pop(old_key, None)
-        self.record_spend(entry["usd"], entry["tokens"], entry["cached_tokens"], entry["model"], room=room)
-        with self.db:
-            self.db.execute(
-                "insert into settings values('accounted_runs',?) on conflict(key) do update set value=excluded.value",
-                (json.dumps(ledger),),
-            )
+        # A separate transaction prevents simultaneous room workers from overwriting totals
+        # or committing a different worker's half-written monthly entry on the shared connection.
+        with closing(sqlite3.connect(self.home / "chat.sqlite", timeout=10)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if run_id:
+                row = conn.execute("select value from settings where key='accounted_runs'").fetchone()
+                ledger = json.loads(row[0]) if row else {}
+                if run_id in ledger:
+                    return ledger[run_id]
+                ledger[run_id] = entry
+                if len(ledger) > 4000:
+                    for old_key in list(ledger)[:-4000]:
+                        ledger.pop(old_key, None)
+                conn.execute("insert or replace into settings values('accounted_runs',?)", (json.dumps(ledger),))
+            month = self._add_monthly_spend(conn, entry["usd"], entry["tokens"], entry["cached_tokens"], model)
+            if room is not None:
+                room._save(conn)
             if partial:
-                self.db.execute(
+                conn.execute(
                     "insert into settings values('partial_cost_coverage','true') "
                     "on conflict(key) do update set value='true'"
                 )
-        return entry
+        return entry if run_id else month
 
     def get_budget_summary(self):
         """Report recorded spending across all months, independent of round limits."""
@@ -887,9 +887,9 @@ class Room:
             self.save()
         return {"engine": self.d["engine"], "paperclip": dict(pc)}
 
-    def _save(self):
+    def _save(self, conn=None):
         self.d["stamp"] = int(time.time())
-        self.db.execute(
+        (self.db if conn is None else conn).execute(
             "insert into rooms values(?,?,?) on conflict(id) do update set data=excluded.data",
             (self.id, self.d["common"], pack(self.d)),
         )
@@ -922,6 +922,35 @@ class Room:
             (self.id, limit),
         ).fetchall()
         return [dict(id=i, **json.loads(body)) for i, body in reversed(rows)]
+
+    def service_notice(self, turn, service, state, detail):
+        """One persistent, editable incident per service and turn, including its resolution."""
+        key = f"service:{self.id}:{turn}:{service}"
+        waits = self.d["paperclip"].setdefault("service_waits", {})
+        opened = waits.get(key, {})
+        if state in ("available", "superseded") and not opened:
+            return
+        now = int(time.time())
+        record = {"turn": turn, "service": service, "state": state, "detail": detail,
+                  "since": opened.get("since", now)}
+        if opened == record:
+            return
+        if state in ("available", "superseded"):
+            waits.pop(key)
+            message = (f"{service} disponible. Se ha recuperado la conexión del turno." if state == "available"
+                       else f"Espera de {service} cerrada porque el turno ha cambiado.")
+        else:
+            waits[key] = record
+            label = {"starting": "Iniciando", "reconnecting": "Reconectando con", "failed": "Fallo de conexión con"}[state]
+            message = f"{label} {service}. El turno espera al servicio. {detail}".strip()
+        body = {"author": "Sistema", "text": safe(message), "at": record["since"], "updated_at": now,
+                "notice": True, "service_incident": record}
+        with self.db:
+            self.db.execute("insert into events(room,body,key) values(?,?,?) "
+                            "on conflict(key) do update set body=excluded.body",
+                            (self.id, json.dumps(body), key))
+            self._save()
+        return True
 
     def queue_github_delivery(self, *, sha, base, target, task, writers):
         """Called by the local workflow only after the independent close is verified."""

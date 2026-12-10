@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-from . import dot_link
+from . import chat_dialogue, dot_link
 from .automation import delegated
 from .gitops import git
 from .store import check, safe
@@ -100,8 +100,12 @@ class Channel:
                     actions.append("preguntar")
                 if delegated(room) or room.engine() == "paperclip":
                     actions.extend(["buscar", "encargar"])
+            elif pc_view and pc_view.get("active_execution") and not d.get("permission") and d["members"]:
+                actions.append("encargar")  # The room ledger links relays or queues independent orders.
         events = room.events(32)
-        messages = [dict(id=e["id"], autor=e["author"], texto=_excerpt(e["text"]))
+        messages = [dict(id=e["id"], autor=e["author"], texto=_excerpt(
+                    chat_dialogue.parse_dialogue_response(e["text"])["text"]
+                    if (e.get("evidence") or {}).get("kind") == "chat_reply" else e["text"]))
                     for e in events if e.get("member") or e.get("human") or e.get("coordination")
                     or e.get("inspection") or e.get("notice") or e["author"] == "Kit"]
         head = git(room.root, "rev-parse", "refs/heads/" + status["target"])
@@ -176,15 +180,21 @@ class Channel:
                 single_reply=action == "preguntar",
             )
             if action == "encargar":
-                m_file = re.search(r"#([^\s#]+)", text)
-                check(m_file, "Indica el archivo autorizado con #ruta en el encargo para Paperclip.")
-                target_path = m_file.group(1)
+                from . import master_orchestrator
+                paths = master_orchestrator.m_hash_in_text(text)
+                check(paths, "Indica el archivo autorizado con #ruta en el encargo para Paperclip.")
+                target_path = paths[0]
                 goal = re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
+                goal = re.sub(r"(?i)^@?master[\s_-]*ia[,:\s]*", "", goal).strip()
+                create_paths = chat_dialogue.is_creation_request(text) and bool(
+                    set(paths) - set(paperclip_engine._repo_tracked_files(room)))
                 paperclip_engine.submit_request(
                     room,
                     title=goal[:240],
                     criteria=[goal[:400]],
                     path=target_path,
+                    extra_paths=paths[1:],
+                    create_path=create_paths,
                     request_id=req_id,
                     message_id=message,
                     source_channel="dekaz",

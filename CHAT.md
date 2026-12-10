@@ -78,6 +78,37 @@ Las comprobaciones de Python, JSON y texto son estáticas. Para un hallazgo de e
 
 ## Fallos, consumo y recuperación
 
+### Identificar la instalación y la sala
+
+En Windows, abre las propiedades de **Abrir-Dot-Chat.lnk**. El archivo `Chat.pyw` de **Destino** identifica el código que ejecutas. El argumento `--data` identifica la carpeta con la base privada `chat.sqlite` y `--repo` indica el proyecto inicial. Una sala puede analizar un repositorio diferente de la carpeta que contiene la aplicación. Para identificar la versión del código, ejecuta `git rev-parse HEAD` y `git status --short` en la carpeta de `Chat.pyw`.
+
+### Recuperar un turno de Paperclip
+
+| Lo que muestra la sala | Qué ocurre |
+| --- | --- |
+| Esperando servicio | Studio comprueba si la API necesaria está disponible. Conserva una incidencia y actualiza su estado al recuperar el servicio. |
+| Configuración de proveedor pendiente | Un turno en curso conserva el proveedor que aceptó el trabajo. La nueva configuración se aplica al siguiente turno. En OpenRouter Free, Dot Chat consulta el modelo directamente y Paperclip registra el trabajo. |
+| Envío incierto | La reconciliación busca el identificador original. Los turnos nuevos guardan ambas URLs. Si cambia un destino, restáuralo para consultar el turno anterior. Los turnos históricos pueden carecer de esa información. Dos respuestas de identificador desconocido mantienen la incertidumbre. |
+| Respuesta truncada | Se conserva el último SHA completo. En creaciones HTML por etapas, el siguiente intento puede producir un documento mínimo y ampliarlo con parches. El historial conserva la estrategia y el presupuesto de cada turno. |
+| Cambio grande pendiente de MASTER | El revisor emite su dictamen sobre un SHA concreto. MASTER decide sobre esa versión. Una modificación posterior requiere otra revisión. |
+
+La integración local actualiza la rama de destino del repositorio de la sala. El panel de GitHub distingue esa operación de la publicación de la rama y de la incorporación de la entrega en la rama remota de destino. Si GitHub está inaccesible, la confirmación remota sigue pendiente.
+
+El selector **OpenRouter Gratis ($0)** de Studio usa la conexión OpenRouter `DEFAULT` o su variable `OPENROUTER_API_KEY`. La prueba de conexión comprueba por separado la clave y el catálogo, sin pedir una respuesta al modelo. Al sincronizar la sala o preparar el siguiente turno se actualizan las fichas antiguas. Los alias por agente y los proveedores alternativos del modo genérico **Gratis** pertenecen a la configuración de conexiones.
+
+Antes de una migración, comprueba la copia en un directorio nuevo. Desde la carpeta de la aplicación puedes ejecutar lo siguiente en Python, sustituyendo las dos rutas por las tuyas. Los recuentos se contrastan con el manifiesto y SQLite comprueba la integridad. Las credenciales protegidas por Windows dependen de la cuenta que creó la copia.
+
+```python
+from pathlib import Path
+from dotchat.backup import create_backup, restore_backup
+
+respaldo = create_backup(Path("ruta/a/datos"))
+resultado = restore_backup(respaldo["archive"], Path("ruta/nueva/ensayo"))
+print(resultado["integrity"], resultado["counts"])
+```
+
+La integración continua de Windows usa repositorios temporales, Git real y proveedores simulados. La prueba de Studio abre la aplicación mediante un acceso directo de ensayo y comprueba la vista previa en Chrome. Para repetir el caso del juego desde la revisión histórica, define `DOTCHAT_RACING_BASE_REPO` con un repositorio que contenga `733e28eb36` y ejecuta `python -B -m unittest tests.test_racing_acceptance`. La prueba escribe las referencias en su propio repositorio temporal.
+
 En Windows, Dot Chat inicia Paperclip y Hermes locales en segundo plano si están instalados y la sala los usa. Paperclip conserva su instancia y base de datos. Para arrancarlos con la ventana de Dot Chat cerrada, usa `pythonw.exe -B Chat.pyw --services-only` con el mismo `--data` de tu acceso directo. Los registros de arranque quedan en `services/paperclip.log` y `services/hermes.log` dentro de esa carpeta de datos.
 
 | Aviso o situación | Qué hacer |

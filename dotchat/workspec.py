@@ -1,5 +1,6 @@
 """MASTER IA WorkSpec compiler, AST/landmark context slicer, memory filter & MilestonePlan queue."""
 import ast
+from functools import lru_cache
 import json
 from pathlib import PurePosixPath
 import re
@@ -31,6 +32,50 @@ def infer_work_spec_risk(paths, query_text="", focal_tests=None):
     if len(paths or []) >= 4 and py_code_touched and not focal_tests:
         return "high"
     return "normal"
+
+
+@lru_cache(maxsize=64)
+def source_at_sha(repo, sha, path):
+    """Cache only validated immutable Git blobs across repeated phase attempts."""
+    if not re.fullmatch(r"[a-f0-9]{40,64}", sha):
+        raise ValueError("La evidencia de ejecución requiere un SHA completo.")
+    return source(repo, sha, path)
+
+
+def delivery_strategy(task, phase):
+    if phase == "verify":
+        return "review_diff"
+    compact = bool(task.get("compact_retry"))
+    if (task.get("create_path") and task["head_sha"] == task["base_sha"]
+            and len(task.get("allowed_paths") or [task["path"]]) == 1):
+        brief = " ".join([task["title"], *task.get("criteria", [])])
+        if (compact or len(task.get("criteria", [])) >= 3 or len(brief) > 400
+                or re.search(r"(?i)\b(juego|game|simulador|aplicación|interactive|interactiv\w*)\b", brief)):
+            task.setdefault("creation_stage", "minimal")
+    stage = task.get("creation_stage")
+    if stage in ("minimal", "expand"):
+        return stage + ("_compact" if compact else "")
+    return "compact_patch" if compact else "patch"
+
+
+def stage_instruction(strategy, path):
+    if strategy == "minimal_compact" and path.lower().endswith((".htm", ".html")):
+        return ("Etapa mínima tras el corte. Entrega solo el documento HTML completo, del doctype al cierre "
+                "</html>, sin JSON ni Markdown. Una sola interacción elemental en unas 30 líneas, sin "
+                "estilos elaborados. La siguiente etapa incorporará el resto de los criterios.")
+    if strategy.startswith("minimal"):
+        return ("Primera etapa: crea una base mínima ejecutable con una interacción o función real "
+                "y una estructura sencilla que permita ampliarla. Reserva los criterios adicionales para "
+                "la siguiente etapa. Devuelve SOLO JSON con path, base_sha y content."
+                + (" Limita esta base a una sola función breve." if strategy.endswith("compact") else ""))
+    if strategy.startswith("expand"):
+        return ("Amplía la versión mínima indicada por base_sha con parches pequeños, hasta cumplir los criterios "
+                "de esta etapa. Devuelve SOLO JSON con path, base_sha y edits (de 1 a 4 bloques search/replace "
+                "literales). Conserva la estructura existente y omite el contenido completo del archivo.")
+    if strategy == "compact_patch":
+        return ('Devuelve solo JSON con "base_sha", "path" y "edits": [{"search":"bloque literal",'
+                '"replace":"bloque nuevo"}]. Para varios archivos usa "changes": [{"path":"...", "edits":[...]}].')
+    return ""
 
 
 def _keywords(text):

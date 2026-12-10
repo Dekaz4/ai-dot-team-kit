@@ -274,6 +274,41 @@ _HIGH_IMPACT = {"security", "architecture", "identidad-y-acceso", "pagos", "webh
 _SCOPED_FINDINGS = {"timeout", "docstring", "mutable-default"}
 
 
+def bound_free_turn(route, history, phase):
+    """Keep up to three free candidates and four switches throughout one assignment."""
+    used = []
+    successful, failed = set(), set()
+    previous, switches = None, 0
+    for run in history.values():
+        if run.get("provider") != "openrouter":
+            continue
+        for attempt in run.get("candidate_attempts") or []:
+            name = attempt.get("candidate") or attempt.get("model")
+            if not name:
+                continue
+            switches += int(previous is not None and previous != name)
+            previous = name
+            if name not in used:
+                used.append(name)
+            if run.get("phase") == phase:
+                if attempt.get("status") == "stop" and run.get("state") == "applied":
+                    successful.add(name)
+                else:
+                    failed.add(name)
+    if route["auto"] and route["primary_model"] in failed - successful:
+        route["primary_model"] = next((m for m in route["candidates"] if m in successful or m not in failed),
+                                      route["primary_model"])
+    limits = {"candidate_limit": 1 if len(used) == 2 or switches >= 3 else 2}
+    if switches >= 4:
+        limits["allowed_models"] = [previous]
+    elif len(used) >= 3:
+        limits["allowed_models"] = used
+    allowed = limits.get("allowed_models")
+    if allowed and route["primary_model"] not in allowed:
+        route["primary_model"] = next((name for name in route["candidates"] if name in allowed), allowed[-1])
+    return limits
+
+
 def select_route(
     *,
     provider,
@@ -308,6 +343,11 @@ def select_route(
         or not scoped and (project_complexity == "high" or project_risk == "high" or source_len > 16000)
     )
     eff_provider = "openrouter" if provider == "free" else provider
+    requested = str(requested_model or "").strip().lower()
+    free_model = requested.endswith(":free") or requested == "openrouter/free"
+    if paperclip_worker and ((eff_provider == "openai" and free_model) or
+                             (eff_provider == "openrouter" and not free_model)):
+        is_auto = True
     is_openai = eff_provider == "openai"
     is_cascade_provider = eff_provider in ("openai", "openrouter")
 
@@ -317,11 +357,11 @@ def select_route(
             tier, effort, hist, reason = "nano", "minimal", 3, "Auto · coordinación"
         elif consult_step == 1:
             tier, effort, hist, reason = ("reasoning", "medium", 5, "Auto · análisis técnico complejo") if (
-                is_openai and advanced
+                is_cascade_provider and advanced
             ) else ("mini", "low", 4, "Auto · análisis de evidencias")
         else:
             tier, effort, hist, reason = ("mini", "low", 5, "Auto · síntesis del análisis") if (
-                is_openai and advanced
+                is_cascade_provider and advanced
             ) else ("nano", "minimal", 5, "Auto · síntesis breve")
         if is_openai and candidate_count > 1:
             if consult_step == 1 and (advanced or project_risk == "high" or project_complexity == "high"):
@@ -330,10 +370,11 @@ def select_route(
                 tier, effort, reason = "mini", "low", "Auto · comparación de mejoras"
         cap = consultation_output_cap(provider, consult_step, candidate_count)
     elif phase == "execute":
-        # Speculative Cascade (identical across OpenAI GPT-6 & OpenRouter :free):
-        # 1st attempt ALWAYS fast worker; escalate ONLY after local check failure or QA rejection.
+        # A scoped first patch uses a worker. High-risk changes need a stronger first pass.
         if (has_work_spec or paperclip_worker) and is_cascade_provider:
-            if rejections == 0:
+            if rejections == 0 and (work_spec_risk == "high" or profile in ("architecture", "security")):
+                tier, cap, effort, hist, reason = "reasoning", 4000, "medium", 8, "Arquitectura o cambio de alto riesgo"
+            elif rejections == 0:
                 tier, cap, effort, hist, reason = "worker", 3200, "low", 4, "Cascada · 1er intento rápido guiado"
             elif rejections == 1:
                 tier, cap, effort, hist, reason = "mini", 4096, "medium", 8, "Cascada · escalado tras fallo previo"
@@ -364,7 +405,9 @@ def select_route(
             else:
                 tier, cap, effort, hist, reason = "mini", 1500, "low", 8, "Auto · revisión diff"
     elif phase == "advice" and is_cascade_provider:
-        if paperclip_worker:
+        if paperclip_worker and advanced and profile in ("architecture", "security", "review"):
+            tier, cap, effort, hist, reason = "reasoning", 2400, "medium", 4, "Análisis especializado de alto impacto"
+        elif paperclip_worker:
             tier, cap, effort, hist, reason = "worker", 1200, "low", 0, "Auto · conversación/consulta rápida"
         elif advanced:
             tier, cap, effort, hist, reason = "reasoning", 2400, "medium", 0, "Auto · diagnóstico especializado"

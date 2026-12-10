@@ -1,5 +1,6 @@
 """Safe backup and restore of Dot Chat history, settings and channel metadata."""
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -11,6 +12,13 @@ from .gitops import git
 from .store import check
 
 
+def _counts(conn):
+    tables = {"rooms", "events", "roster", "settings"}
+    existing = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
+    tables.update(existing & {"memories"})
+    return {table: conn.execute(f"select count(*) from {table}").fetchone()[0] for table in sorted(tables)}
+
+
 def _repo_version(app_root):
     try:
         return git(app_root, "rev-parse", "HEAD")
@@ -20,7 +28,7 @@ def _repo_version(app_root):
 
 def create_backup(home_dir, dest_zip=None, *, output_dir=None, app_root=None):
     """Create a consistent backup archive using SQLite online backup (safe even if active)."""
-    if hasattr(home_dir, "home"):
+    if not isinstance(home_dir, (str, os.PathLike)):
         home_dir = home_dir.home
     home = Path(home_dir).expanduser().resolve()
     db_src = home / "chat.sqlite"
@@ -36,16 +44,11 @@ def create_backup(home_dir, dest_zip=None, *, output_dir=None, app_root=None):
 
     with tempfile.TemporaryDirectory(prefix="dotchat-bak-") as tmp:
         snap_db = Path(tmp) / "chat.sqlite"
-        src_conn = sqlite3.connect(str(db_src), timeout=5)
+        src_conn = sqlite3.connect(db_src.as_uri() + "?mode=ro", uri=True, timeout=5)
         dst_conn = sqlite3.connect(str(snap_db))
         try:
             src_conn.backup(dst_conn)
-            counts = {
-                "rooms": dst_conn.execute("select count(*) from rooms").fetchone()[0],
-                "events": dst_conn.execute("select count(*) from events").fetchone()[0],
-                "roster": dst_conn.execute("select count(*) from roster").fetchone()[0],
-                "settings": dst_conn.execute("select count(*) from settings").fetchone()[0],
-            }
+            counts = _counts(dst_conn)
         finally:
             dst_conn.close()
             src_conn.close()
@@ -97,12 +100,9 @@ def restore_backup(backup_zip, target_home, *, overwrite=False):
     try:
         integrity = conn.execute("pragma integrity_check").fetchone()[0]
         check(integrity == "ok", "La base de datos restaurada no superó la comprobación de integridad")
-        counts = {
-            "rooms": conn.execute("select count(*) from rooms").fetchone()[0],
-            "events": conn.execute("select count(*) from events").fetchone()[0],
-            "roster": conn.execute("select count(*) from roster").fetchone()[0],
-            "settings": conn.execute("select count(*) from settings").fetchone()[0],
-        }
+        counts = _counts(conn)
+        check(all(counts.get(table) == count for table, count in manifest["counts"].items()),
+              "El contenido restaurado no coincide con los recuentos del respaldo")
     finally:
         conn.close()
 

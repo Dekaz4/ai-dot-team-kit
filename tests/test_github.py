@@ -105,6 +105,7 @@ class GitHubGitTests(unittest.TestCase):
         self.base = self.commit("module.py", "value = 1\n")
         # Native Git pack commands over a pipe, without a shell, daemon or network.
         pipe = "ext::git %s " + self.server.as_posix().replace("%", "%%").replace(" ", "% ")
+        self.offline_url = pipe
         git(self.local, "-c", "protocol.ext.allow=always", "push", pipe, "HEAD:refs/heads/main",
             "HEAD:refs/heads/team-state")
         self.sha = self.commit("module.py", "value = 2\n")
@@ -234,7 +235,10 @@ class GitHubGitTests(unittest.TestCase):
             if path == endpoint:
                 return pr
             if path.endswith("/git/ref/heads/main"):
-                return head
+                return {"sha": head}
+            if "/compare/" in path:
+                return {"status": "ahead" if head == "f" * 40 else "behind",
+                        "ancestor": self.sha if head == "f" * 40 else self.base}
             return real(path, fields)
 
         args = dict(repo="sol/demo", sha=self.sha, base=self.base, source_branch="main", login="sol", authorized=lambda: None)
@@ -249,10 +253,29 @@ class GitHubGitTests(unittest.TestCase):
                 github.merge_reviewed_delivery(self.local, **args)
             mutate.assert_not_called()
             pr["head"]["sha"] = self.sha
+            pending = github.merge_reviewed_delivery(self.local, **args)
+            self.assertFalse(pending["merged"])
+            self.assertTrue(pending["reported_merged"])
+            # Retrying after a lost response only re-reads the merged PR and destination.
+            pr.update(merged=True, merge_commit_sha="f" * 40)
+            head = "f" * 40
             merged_res = github.merge_reviewed_delivery(self.local, **args)
             self.assertTrue(merged_res["merged"])
+            self.assertEqual(merged_res["target_sha"], head)
             self.assertEqual(merged_res["merge_commit_sha"], "f" * 40)
             mutate.assert_called_once_with("PUT", endpoint + "/merge", {"sha": self.sha, "merge_method": "merge"})
+
+    def test_delivery_offline_does_not_confirm_remote_and_preserves_local_sha(self):
+        offline = self.server.with_name("offline.git")
+        self.server.rename(offline)
+        try:
+            with self.assertRaises(ValueError):
+                github.publish_delivery(self.local, repo="sol/demo", sha=self.sha, base=self.base,
+                                        source_branch="main", login="sol", authorized=lambda: None)
+            self.assertEqual(git(self.local, "rev-parse", "HEAD"), self.sha)
+        finally:
+            offline.rename(self.server)
+        self.assertEqual(git(self.server, "rev-parse", "main"), self.base)
 
     def test_revalidate_identity_origin_worktree_and_permissions(self):
         for changes in (dict(login="other"), dict(sha=self.base), dict(source_branch="dev"),
@@ -311,12 +334,12 @@ class GitHubGitTests(unittest.TestCase):
 
         # If remote merge commit has an unexpected tree (unreviewed extra content), refuse to fast-forward
         rogue_work = self.root / "rogue"
-        git(self.root, "clone", "-q", str(self.server), str(rogue_work))
+        git(self.root, "-c", "protocol.ext.allow=always", "clone", "-q", self.offline_url, str(rogue_work))
         (rogue_work / "rogue.txt").write_text("extra", encoding="utf-8")
         git(rogue_work, "add", "rogue.txt")
         git(rogue_work, "-c", "user.name=R", "-c", "user.email=r@x", "commit", "-qm", "Extra")
         rogue_sha = git(rogue_work, "rev-parse", "HEAD")
-        git(rogue_work, "push", "-q", str(self.server), f"{rogue_sha}:refs/heads/main")
+        git(rogue_work, "-c", "protocol.ext.allow=always", "push", "-q", self.offline_url, f"{rogue_sha}:refs/heads/main")
         bad = github.sync_merged_branch(self.local, repo="sol/demo", login="sol", branch="main",
                                         expected_sha=self.sha, merge_commit_sha=rogue_sha)
         self.assertFalse(bad["synced"])
