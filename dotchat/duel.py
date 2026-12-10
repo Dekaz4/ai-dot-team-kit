@@ -139,8 +139,8 @@ def _compile_duel_specs(room, *, base_sha, paths, prompt, agent_a, agent_b, duel
     approach_a = default_goal_a[:200]
     approach_b = default_goal_b[:200]
 
-    master_model = engine.room_master_model(room)
     try:
+        master_model = engine.room_master_model(room, hclient)
         resp = hclient.chat_completion(
             plan_run_id,
             master_model,
@@ -325,6 +325,10 @@ def run_duel(room, *, prompt="", path="", extra_paths=None, duel_offer=None, mes
                 "error": "",
             }
             try:
+                route = engine.resolve_worker_route(hclient, route)
+                record["model"] = route["primary_model"]
+                if provider_label == "nvidia":
+                    engine.bind_turn_profile(room, pclient, hclient, agent, route["primary_model"])
                 resp = hclient.chat_completion(
                     run_id,
                     route["primary_model"],

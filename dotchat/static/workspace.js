@@ -214,6 +214,7 @@ function inspectionCard(e) {
 
 function renderRoom(scrollBottom = false) {
   const r = S.room;
+  if (agentProbeScope && agentProbeScope !== agentConnectionScope()) resetAgentProbe();
   const hdr = document.getElementById("chatHeader");
   const chips = document.getElementById("agentChipsBar");
   const comp = document.getElementById("composerWrap");
@@ -2181,7 +2182,7 @@ async function pingProviderCard(pid, defModel) {
       model: defModel,
       ...(pid === "nvidia" ? { nvidia_transport: selectedNvidiaTransport(), room_id: S.room?.id } : {}),
     });
-    out.textContent = (res.ok ? "✅ " : "❌ ") + res.detail;
+    out.textContent = (res.ok ? "✅ " : "❌ ") + (res.detail || res.error || "Respuesta sin detalle.");
     out.style.color = res.ok ? "#16a34a" : "#e11d48";
   } catch (e) {
     out.textContent = "❌ " + e.message;
@@ -2231,15 +2232,70 @@ function showAgentAssignment() {
     (assignment?.deliverable ? `<div class="ag-specialty"><strong>Entrega</strong> · ${esc(assignment.deliverable)}</div>` : "");
 }
 
+let agentProbeGeneration = 0;
+let agentProbeScope = "";
+
+function agentConnectionScope() {
+  return JSON.stringify([S.room?.id, document.getElementById("agMid").value, document.getElementById("agProvider").value,
+    document.getElementById("agAlias").value.trim().toUpperCase() || "DEFAULT",
+    S.room?.paperclip?.nvidia_transport || S.prefs?.nvidia_transport || "direct"]);
+}
+
+function setAgentModelSuggestions(models) {
+  document.getElementById("agModelSuggestions").innerHTML = [...new Set(models)]
+    .map(model => `<option value="${esc(model)}"></option>`).join("");
+}
+
+function resetAgentProbe() {
+  agentProbeGeneration++;
+  agentProbeScope = "";
+  document.getElementById("agPingResult").textContent = "";
+  const provider = document.getElementById("agProvider").value;
+  setAgentModelSuggestions(S.connections.find(c => c.id === provider)?.models || []);
+}
+
+async function testAgentConnection() {
+  const out = document.getElementById("agPingResult");
+  const provider = document.getElementById("agProvider").value;
+  const modelInput = document.getElementById("agModel");
+  const model = modelInput.value.trim();
+  const scope = agentConnectionScope();
+  const generation = ++agentProbeGeneration;
+  agentProbeScope = scope;
+  const stillCurrent = () => generation === agentProbeGeneration && scope === agentConnectionScope() && model === modelInput.value.trim();
+  out.textContent = "⏳ Verificando API del agente…";
+  out.style.color = "var(--muted)";
+  try {
+    const res = await api("/api/connections/test", {
+      provider, model,
+      alias: document.getElementById("agAlias").value.trim() || "DEFAULT",
+      custom_url: provider === "nvidia" ? "" : document.getElementById("agCustomUrl").value.trim(),
+      ...(provider === "nvidia" ? {
+        room_id: S.room?.id,
+        nvidia_transport: S.room?.paperclip?.nvidia_transport || S.prefs?.nvidia_transport || "direct",
+      } : {}),
+    });
+    if (!stillCurrent()) return;
+    if (provider === "nvidia" && res.ok && Array.isArray(res.models)) {
+      setAgentModelSuggestions(["auto", ...res.models]);
+    }
+    out.textContent = (res.ok ? "✅ " : "❌ ") + (res.detail || res.error || "Respuesta sin detalle.");
+    out.style.color = res.ok ? "#16a34a" : "#e11d48";
+  } catch (e) {
+    if (!stillCurrent()) return;
+    out.textContent = "❌ " + e.message;
+    out.style.color = "#e11d48";
+  }
+}
+
 function onAgentProviderChange() {
   const pid = document.getElementById("agProvider").value;
   const conn = S.connections.find(c => c.id === pid);
-  const dl = document.getElementById("agModelSuggestions");
   const modInp = document.getElementById("agModel");
   const urlWrap = document.getElementById("agCustomUrlWrap");
 
   urlWrap.style.display = pid === "custom" ? "block" : "none";
-  dl.innerHTML = (conn?.models || []).map(m => `<option value="${esc(m)}"></option>`).join("");
+  resetAgentProbe();
   if (conn && (!modInp.value || modInp.dataset.autoSet === "1")) {
     modInp.value = conn.default_model || "auto";
     modInp.dataset.autoSet = "1";
@@ -2564,7 +2620,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnAddAgent").onclick = openNewAgent;
   document.getElementById("agProfile").onchange = showAgentAssignment;
   document.getElementById("agProvider").onchange = onAgentProviderChange;
-  document.getElementById("agModel").oninput = e => { e.target.dataset.autoSet = "0"; showAgentAssignment(); };
+  document.getElementById("agAlias").oninput = resetAgentProbe;
+  document.getElementById("agCustomUrl").oninput = resetAgentProbe;
+  document.getElementById("agModel").oninput = e => {
+    e.target.dataset.autoSet = "0";
+    agentProbeGeneration++;
+    document.getElementById("agPingResult").textContent = "";
+    showAgentAssignment();
+  };
 
   for (const button of document.querySelectorAll("[data-studio-provider]")) {
     button.onclick = () => applyGlobalStudioMode(button.dataset.studioProvider);
@@ -2600,24 +2663,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     } catch (e) { toast(e.message, true); }
   };
 
-  document.getElementById("btnTestAgentApi").onclick = async () => {
-    const out = document.getElementById("agPingResult");
-    out.textContent = "⏳ Verificando API del agente...";
-    out.style.color = "var(--muted)";
-    try {
-      const res = await api("/api/connections/test", {
-        provider: document.getElementById("agProvider").value,
-        alias: document.getElementById("agAlias").value.trim() || "DEFAULT",
-        model: document.getElementById("agModel").value.trim(),
-        custom_url: document.getElementById("agCustomUrl").value.trim(),
-      });
-      out.textContent = (res.ok ? "✅ " : "❌ ") + res.detail;
-      out.style.color = res.ok ? "#16a34a" : "#e11d48";
-    } catch (e) {
-      out.textContent = "❌ " + e.message;
-      out.style.color = "#e11d48";
-    }
-  };
+  document.getElementById("btnTestAgentApi").onclick = testAgentConnection;
 
   document.getElementById("btnSaveAgent").onclick = async () => {
     try {

@@ -15,7 +15,7 @@ import urllib.request
 
 from dotkit.validators import apply_isolated_patch, run_isolated_tests, run_smoke_checks, valid_scope_path
 from .providers import NoRedirect, validate_service_url
-from .router import NVIDIA_DEFAULT_MODEL, NVIDIA_NANO_MODEL, is_nvidia_nemotron_model
+from .router import is_nemotron_chat_model, select_nemotron_model
 
 _MODELS_CACHE = {}
 _MODELS_CACHE_TTL = 60.0
@@ -533,6 +533,7 @@ class NvidiaHermesClient(HermesClient):
         now = time.monotonic()
         if not force and getattr(self, "_inventory_expires", 0) > now:
             return self._inventory
+        self._inventory_expires = 0
         caps = self.capabilities()
         endpoints, features = caps.get("endpoints"), caps.get("features")
         endpoint = endpoints.get("model_options") if isinstance(endpoints, dict) else None
@@ -546,11 +547,10 @@ class NvidiaHermesClient(HermesClient):
                          and p.get("slug") == "nvidia" and not p.get("is_user_defined")), None)
         if not provider:
             raise HermesError("auth", "Configura NVIDIA_API_KEY en el perfil de Hermes que ejecuta el gateway.")
-        # Hermes' picker can use a capped static catalogue even for authenticated providers.
-        # The gateway accepts explicit NVIDIA IDs beyond the picker snapshot.
-        listed = provider.get("models") or []
-        names = list(dict.fromkeys([NVIDIA_DEFAULT_MODEL, NVIDIA_NANO_MODEL,
-                                    *(name for name in listed if is_nvidia_nemotron_model(name))]))
+        listed = provider.get("models")
+        if not isinstance(listed, list):
+            raise HermesError("invalid", "Hermes no devolvió el catálogo de modelos NVIDIA.")
+        names = list(dict.fromkeys(name for name in listed if is_nemotron_chat_model(name)))
         self._inventory = caps, names
         self._inventory_expires = now + _MODELS_CACHE_TTL
         return self._inventory
@@ -559,20 +559,26 @@ class NvidiaHermesClient(HermesClient):
         _, names = self._configured_inventory(force=force)
         return list(names)
 
+    def resolve_model(self, preferred_model=None, *, automatic=True, force=False):
+        names = self.models(force=force)
+        selected = select_nemotron_model(names, preferred_model, automatic=automatic)
+        if selected:
+            return selected
+        if not automatic:
+            raise HermesError("invalid", f"Hermes no anuncia el modelo NVIDIA seleccionado '{preferred_model}'.")
+        raise HermesError("invalid", "Hermes no anuncia ningún NVIDIA Nemotron apto para chat.")
+
     def _resolve_available_model(self, model):
-        if model not in self.models():
-            raise HermesError("invalid", f"El modelo '{model}' no está disponible en NVIDIA a través de Hermes.")
-        return model
+        return self.resolve_model(model, automatic=model in (None, "", "auto", "smart"))
 
     def verify(self, *, required_model=None, required_tools=None):
         health = self.health()
         caps, names = self._configured_inventory(force=True)
-        if required_model and required_model != "auto":
-            self._resolve_available_model(required_model)
+        selected = self._resolve_available_model(required_model)
         if required_tools and not set(required_tools).issubset(caps.get("tools") or []):
             raise HermesError("invalid", "Hermes no anuncia las herramientas requeridas para el turno.")
         return {"ok": True, "base_url": self.base_url, "provider": "nvidia", "transport": "hermes",
-                "health": health, "capabilities": caps, "models": list(names),
+                "health": health, "capabilities": caps, "model": selected, "models": list(names), "selected_model": selected,
                 "session_key_strategy": "run", "kanban_disabled": True}
 
     @staticmethod
@@ -586,7 +592,7 @@ class NvidiaHermesClient(HermesClient):
         provider = runtime.get("provider") or data.get("provider")
         model = runtime.get("model") or data.get("model")
         if (provider and provider != "nvidia"
-                or model and not is_nvidia_nemotron_model(model)
+                or model and not is_nemotron_chat_model(model)
                 or expected_model and model and model != expected_model
                 or "fallback" in str(data.get("kind") or "").lower()):
             raise HermesError("provider_mismatch", "Hermes informó de una ruta distinta de NVIDIA Nemotron.",

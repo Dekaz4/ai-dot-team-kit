@@ -283,10 +283,12 @@ class PaperclipAgentSyncTests(unittest.TestCase):
             self.assertEqual(paperclip_engine.room_llm_provider(first), "openrouter")
             nvidia = NvidiaNemotronClient(api_key="fixture-nvidia")
             paperclip_engine.set_room_provider(first, "nvidia", requested_model="auto")
-            paperclip_engine.apply_pending_turn_provider(first, paperclip_client=client, hermes_client=nvidia)
+            with patch.object(nvidia, "models", return_value=[NVIDIA_DEFAULT_MODEL]):
+                paperclip_engine.apply_pending_turn_provider(first, paperclip_client=client, hermes_client=nvidia)
             self.assertEqual(reviewer["adapterType"], "process")
             self.assertEqual(reviewer["adapterConfig"]["dotchatEndpoint"], NVIDIA_BASE_URL)
             self.assertEqual(reviewer["metadata"]["dotchat_requested_provider"], "nvidia")
+            self.assertEqual(reviewer["metadata"]["dotchat_model"], NVIDIA_DEFAULT_MODEL)
             self.assertEqual(reviewer["name"], "BraisDos")
             self.assertFalse(reviewer["runtimeConfig"]["heartbeat"]["wakeOnDemand"])
             self.assertNotIn("fixture-nvidia", str(reviewer))

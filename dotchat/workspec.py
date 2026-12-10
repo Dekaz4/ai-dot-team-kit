@@ -429,8 +429,8 @@ def compile_work_spec_with_master(room, *, paths, title, criteria, user_text="",
         "team_notes": [{"author": r.get("agent"), "text": (r.get("text") or "")[:260]} for r in (replies or [])[-4:]],
         "file_context": file_previews,
     }
-    master_model = engine.room_master_model(room)
     try:
+        master_model = engine.room_master_model(room, hclient)
         resp = hclient.chat_completion(
             run_id,
             master_model,

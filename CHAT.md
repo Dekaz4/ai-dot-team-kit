@@ -101,7 +101,7 @@ Para usar **NVIDIA Nemotron**, abre **Conexiones** y elige el transporte en la t
 
 Hermes conserva las alternativas de proveedor configuradas en su propio perfil. Para limitar también los fallos de servicio a NVIDIA, desactiva esas alternativas en Hermes o selecciona **API de NVIDIA**.
 
-Pulsa **Activar NVIDIA Nemotron en todos** para aplicar la selección al estudio. En automático, los mensajes breves pueden usar Nemotron Nano y las tareas técnicas y revisiones usan Nemotron Super. Paperclip registra el trabajo y los turnos ya enviados conservan su conexión para la recuperación.
+Pulsa **Activar NVIDIA Nemotron en todos** para aplicar la selección al estudio. En automático, Dot Chat consulta el catálogo del transporte elegido. Da preferencia a Nano para mensajes breves, a Super para trabajo técnico acotado y a Ultra (`nvidia/nemotron-3-ultra-550b-a55b`) para coordinación, tareas complejas y revisiones exigentes. Si el catálogo ofrece Ultra y Nano Omni, puede usar ambos aunque falte Super. Si fijas un modelo en la ficha del agente, Dot Chat respeta esa elección. Paperclip registra el modelo elegido y los turnos ya enviados conservan su conexión para la recuperación.
 
 Antes de una migración, comprueba la copia en un directorio nuevo. Desde la carpeta de la aplicación puedes ejecutar lo siguiente en Python, sustituyendo las dos rutas por las tuyas. Los recuentos se contrastan con el manifiesto y SQLite comprueba la integridad. Las credenciales protegidas por Windows dependen de la cuenta que creó la copia.
 

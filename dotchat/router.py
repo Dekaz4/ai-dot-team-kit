@@ -6,8 +6,14 @@ reasoning effort and completion limit without an extra model call.
 import re
 
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
-NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3-super-120b-a12b"
+NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+NVIDIA_SUPER_MODEL = "nvidia/nemotron-3-super-120b-a12b"
 NVIDIA_NANO_MODEL = "nvidia/nemotron-3-nano-30b-a3b"
+NVIDIA_NANO_OMNI_MODEL = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+_NVIDIA_CHAT_MODELS = (
+    NVIDIA_DEFAULT_MODEL, NVIDIA_SUPER_MODEL, NVIDIA_NANO_MODEL, NVIDIA_NANO_OMNI_MODEL,
+    "nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3.5-lightning-30b-a3b",
+)
 
 ROLE_POLICIES = {
     "frontend": {
@@ -129,9 +135,9 @@ MODEL_PRICING_PER_1M = {
 PROVIDER_TIER_MODELS = {
     "nvidia": {
         "nano": [NVIDIA_NANO_MODEL],
-        "discovery": [NVIDIA_DEFAULT_MODEL],
-        "worker": [NVIDIA_DEFAULT_MODEL],
-        "mini": [NVIDIA_DEFAULT_MODEL],
+        "discovery": [NVIDIA_SUPER_MODEL],
+        "worker": [NVIDIA_SUPER_MODEL],
+        "mini": [NVIDIA_SUPER_MODEL],
         "reasoning": [NVIDIA_DEFAULT_MODEL],
         "flagship": [NVIDIA_DEFAULT_MODEL],
     },
@@ -226,6 +232,39 @@ _TECH_CODE_RE = re.compile(
 def is_nvidia_nemotron_model(model):
     """Direct NVIDIA model IDs exclude OpenRouter variants such as :free."""
     return isinstance(model, str) and bool(re.fullmatch(r"nvidia/[a-z0-9._-]*nemotron[a-z0-9._-]*", model))
+
+
+_NVIDIA_NON_CHAT = re.compile(
+    r"(?:^|[-._/])(?:embed\w*|rerank\w*|retriev\w*|asr|tts|speech|transcrib\w*|"
+    r"diar\w*|ocr|parse\w*|reward\w*|guard\w*|safety|classif\w*|base|tokeniz\w*)(?:$|[-._])"
+)
+_NVIDIA_CHAT_LABEL = re.compile(r"(?:^|[-._/])(?:chat|instruct)(?:$|[-._])")
+
+
+def is_nemotron_chat_model(model):
+    """NVIDIA serves both chat and task-specific Nemotron models in the same inventory."""
+    if not is_nvidia_nemotron_model(model):
+        return False
+    return model in _NVIDIA_CHAT_MODELS or bool(
+        _NVIDIA_CHAT_LABEL.search(model) and not _NVIDIA_NON_CHAT.search(model)
+    )
+
+
+def select_nemotron_model(available, preferred_model=None, *, automatic=True):
+    """Resolve a fixed or automatic route strictly within the advertised chat inventory."""
+    catalog = {model for model in available if is_nemotron_chat_model(model)}
+    if preferred_model in catalog:
+        return preferred_model
+    if not automatic:
+        return None
+    if preferred_model in (NVIDIA_NANO_MODEL, NVIDIA_NANO_OMNI_MODEL):
+        ranked = (NVIDIA_NANO_MODEL, NVIDIA_NANO_OMNI_MODEL, NVIDIA_SUPER_MODEL, *_NVIDIA_CHAT_MODELS)
+    else:
+        ranked = _NVIDIA_CHAT_MODELS
+    for model in ranked:
+        if model in catalog:
+            return model
+    return min(catalog, default=None)
 
 
 def master_model_for(provider):
@@ -394,6 +433,12 @@ def select_route(
             else:
                 tier, effort, reason = "mini", "low", "Auto · comparación de mejoras"
         cap = consultation_output_cap(provider, consult_step, candidate_count)
+    elif (eff_provider == "nvidia" and phase in ("discovery", "advice", "execute", "verify")
+          and (advanced or work_spec_risk == "high")):
+        # A difficult assignment keeps its model across discovery, implementation and QA.
+        tier, effort, reason = "reasoning", "medium", "Nemotron Ultra para análisis complejo o de alto riesgo"
+        cap, hist = {"discovery": (2400, 4), "advice": (2400, 4),
+                     "execute": (4096, 8), "verify": (2400, 10)}[phase]
     elif phase == "execute":
         # A scoped first patch uses a worker. High-risk changes need a stronger first pass.
         if (has_work_spec or paperclip_worker) and is_cascade_provider:

@@ -1,11 +1,29 @@
 """NVIDIA-hosted Nemotron chat completions for Studio and its Paperclip workers."""
 from http.client import HTTPException
+import hashlib
 import json
+import threading
+import time
 import urllib.error
 import urllib.request
 
 from .hermes import HermesError, _opener, _rate_limit_details, _read_completion_stream
-from .router import NVIDIA_BASE_URL, NVIDIA_DEFAULT_MODEL, NVIDIA_NANO_MODEL, is_nvidia_nemotron_model
+from .router import (NVIDIA_BASE_URL, NVIDIA_DEFAULT_MODEL, NVIDIA_NANO_MODEL, NVIDIA_SUPER_MODEL,
+                     is_nemotron_chat_model, select_nemotron_model)
+
+
+_CATALOG_TTL = 300
+_CATALOG_LOCK = threading.Lock()
+_CATALOGS = {}
+_REJECTED_MODELS = {}
+
+
+def _chat_entry(entry):
+    if not isinstance(entry, dict) or not is_nemotron_chat_model(entry.get("id")):
+        return False
+    architecture = entry.get("architecture")
+    outputs = architecture.get("output_modalities") if isinstance(architecture, dict) else None
+    return not isinstance(outputs, list) or "text" in outputs
 
 
 class NvidiaNemotronClient:
@@ -20,6 +38,7 @@ class NvidiaNemotronClient:
         self.timeout = float(timeout)
         self.before_candidate = None
         self._runs = {}
+        self._catalog_key = (self.base_url, hashlib.sha256(self.api_key.encode()).hexdigest())
 
     def _open(self, path, *, payload=None, stream=False, run_id="", idempotency_key=None):
         if not self.api_key:
@@ -45,6 +64,11 @@ class NvidiaNemotronClient:
                 error = HermesError("quota", "NVIDIA limitó las solicitudes (HTTP 429).", run_id=run_id, status=status)
                 _, error.retry_after = _rate_limit_details(details, {})
                 raise error from None
+            if status == 404 and path == "/chat/completions" and payload:
+                # The catalogue may briefly advertise a chat deployment the key cannot use.
+                with _CATALOG_LOCK:
+                    _REJECTED_MODELS[self._catalog_key, payload["model"]] = time.monotonic() + _CATALOG_TTL
+                    _CATALOGS.pop(self._catalog_key, None)
             kind = {404: "not_found", 408: "timeout"}.get(status, "unknown" if status >= 500 else "invalid")
             raise HermesError(kind, f"NVIDIA devolvió HTTP {status}.", run_id=run_id, status=status) from None
         except (OSError, HTTPException):
@@ -61,11 +85,31 @@ class NvidiaNemotronClient:
         return data
 
     def models(self, *, force=False):
-        with self._open("/models") as response:
-            catalog = self._read_json(response).get("data")
-        if not isinstance(catalog, list):
-            raise HermesError("invalid", "El catálogo de modelos de NVIDIA no contiene una lista válida.")
-        return [entry["id"] for entry in catalog if isinstance(entry, dict) and is_nvidia_nemotron_model(entry.get("id"))]
+        with _CATALOG_LOCK:
+            expires, available = _CATALOGS.get(self._catalog_key, (0, ()))
+        if force or expires <= time.monotonic():
+            with self._open("/models") as response:
+                catalog = self._read_json(response).get("data")
+            if not isinstance(catalog, list):
+                raise HermesError("invalid", "El catálogo de modelos de NVIDIA no contiene una lista válida.")
+            available = tuple(dict.fromkeys(entry["id"] for entry in catalog if _chat_entry(entry)))
+            with _CATALOG_LOCK:
+                _CATALOGS[self._catalog_key] = (time.monotonic() + _CATALOG_TTL, available)
+        now = time.monotonic()
+        with _CATALOG_LOCK:
+            return [model for model in available if _REJECTED_MODELS.get((self._catalog_key, model), 0) <= now]
+
+    def resolve_model(self, preferred_model=None, *, automatic=True, force=False):
+        return self._select(self.models(force=force), preferred_model, automatic)
+
+    @staticmethod
+    def _select(available, preferred, automatic):
+        selected = select_nemotron_model(available, preferred, automatic=automatic)
+        if selected:
+            return selected
+        if not automatic:
+            raise HermesError("invalid", f"El modelo seleccionado ({preferred}) no está disponible en esta conexión NVIDIA.")
+        raise HermesError("invalid", "Este catálogo de NVIDIA no ofrece un Nemotron de chat disponible.")
 
     def health(self):
         self.models()
@@ -76,13 +120,12 @@ class NvidiaNemotronClient:
 
     def verify(self, *, required_model=None, required_tools=None):
         models = self.models(force=True)
-        target = NVIDIA_DEFAULT_MODEL if required_model in (None, "", "auto", "smart") else required_model
-        if target not in models:
-            raise HermesError("invalid", f"El modelo {target} no figura en el catálogo de NVIDIA.")
+        target = self._select(models, required_model, required_model in (None, "", "auto", "smart"))
         caps = self.capabilities()
         if set(required_tools or ()) - set(caps["tools"]):
             raise HermesError("invalid", "El modo NVIDIA no dispone de las herramientas solicitadas.")
-        return {"ok": True, "base_url": self.base_url, "models": models, "health": {"service": "nvidia", "status": "ok"},
+        return {"ok": True, "base_url": self.base_url, "model": target, "selected_model": target, "models": models,
+                "catalog_accessible": True, "health": {"service": "nvidia", "status": "ok"},
                 "capabilities": caps, "session_key_strategy": "run", "kanban_disabled": True}
 
     @staticmethod
@@ -106,14 +149,17 @@ class NvidiaNemotronClient:
                         idempotency_key=None, toolsets=None, on_delta=None, fallback_runs=True):
         if run_id in self._runs:
             return dict(self._runs[run_id])
-        target = NVIDIA_DEFAULT_MODEL if model in (None, "", "auto", "smart") else model
-        if not is_nvidia_nemotron_model(target):
+        target = self.resolve_model() if model in (None, "", "auto", "smart") else model
+        if not is_nemotron_chat_model(target):
             raise HermesError("invalid", "Selecciona un identificador de Nemotron del catálogo de NVIDIA.", run_id=run_id)
+        with _CATALOG_LOCK:
+            if _REJECTED_MODELS.get((self._catalog_key, target), 0) > time.monotonic():
+                raise HermesError("not_found", f"NVIDIA acaba de rechazar el modelo {target}.", run_id=run_id, status=404)
         if type(max_tokens) is not int or max_tokens < 1:
             raise HermesError("invalid", "Presupuesto de salida de NVIDIA no válido.", run_id=run_id)
         streaming = on_delta is not None
         payload = {"model": target, "messages": messages, "max_tokens": max_tokens, "stream": streaming}
-        if target in (NVIDIA_NANO_MODEL, NVIDIA_DEFAULT_MODEL) and (reasoning_effort in ("minimal", "low") or max_tokens <= 1024):
+        if target in (NVIDIA_NANO_MODEL, NVIDIA_SUPER_MODEL) and (reasoning_effort in ("minimal", "low") or max_tokens <= 1024):
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         if streaming:
             payload["stream_options"] = {"include_usage": True}

@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from dotchat import local_services, paperclip_engine, store, ui, webapp
+from dotchat.nvidia import NvidiaNemotronClient
+from dotchat.router import NVIDIA_DEFAULT_MODEL
 from dotchat.store import StoreDB
 from tests.test_paperclip_hermes import _init_git_repo
 
@@ -278,6 +280,45 @@ class LocalServiceStartup(unittest.TestCase):
             self.assertIn(events[0]["id"], [e["id"] for e in delta["updated_events"]])
             self.assertFalse(room.d["paperclip"]["service_waits"])
             backend.shutdown()
+
+    def test_nvidia_catalogue_without_super_recovers_saved_chat_once(self):
+        repo = self.home / "repo"
+        _init_git_repo(repo)
+        database = self.home / "data"
+        db = StoreDB(database)
+        try:
+            room = db.register_or_adopt(repo, engine="paperclip", attach_starter_team=False)
+            mid = room.event("MASTER", "Hola")
+            turn = f"chat:{mid}"
+            room.d["paperclip"]["service_chat_queue"] = {
+                turn: dict(text="Hola", author="MASTER", origin_channel="master",
+                           message_id=mid, request_id="saved-chat"),
+            }
+            room.service_notice(turn, "NVIDIA Nemotron", "failed", "Super no figura en el catálogo.")
+        finally:
+            db.close()
+        db = StoreDB(database)
+        self.addCleanup(db.close)
+        room = db.rooms[room.id]
+        paperclip = Mock(base_url="http://127.0.0.1:3100", api_key="", timeout=3)
+        paperclip.health.return_value = {"status": "ok"}
+        nvidia = NvidiaNemotronClient("fixture-recovery")
+        with patch.object(webapp.ChatBackend, "_maybe_autostart_services"), \
+                patch.object(webapp.ChatBackend, "_enqueue_room_job") as enqueue, \
+                patch.object(paperclip_engine, "make_clients", return_value=(paperclip, nvidia)), \
+                patch.object(nvidia, "models", return_value=[NVIDIA_DEFAULT_MODEL]), \
+                patch.object(paperclip_engine, "handle_chat_message") as dispatch:
+            backend = webapp.ChatBackend(db)
+            enqueue.assert_called_once()
+            with patch.object(backend._service_stop, "wait", side_effect=AssertionError("unexpected retry")):
+                enqueue.call_args.args[1]()
+            self.assertEqual(dispatch.call_count, 1, [e["text"] for e in room.events()])
+            self.assertEqual(dispatch.call_args.kwargs["message_id"], mid)
+            self.assertEqual(dispatch.call_args.kwargs["request_id"], "saved-chat")
+            self.assertFalse(room.d["paperclip"]["service_chat_queue"])
+            self.assertFalse(room.d["paperclip"]["service_waits"])
+            incidents = [e["service_incident"] for e in room.events() if e.get("service_incident")]
+            self.assertEqual([i["state"] for i in incidents], ["available"])
 
     def test_invalid_key_fails_until_new_credential_is_configured(self):
         from dotchat.hermes import HermesError

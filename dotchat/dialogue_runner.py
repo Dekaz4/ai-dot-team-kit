@@ -946,6 +946,7 @@ def _run_round(room, review, *, paperclip_client, hermes_client, on_progress, on
                     paperclip_worker=True,
                     **routing_context,
                 )
+                route = engine.resolve_worker_route(hclient, route, pinned_model=run.get("route_model"))
                 candidates = None
                 if discovery and isinstance(hclient, OpenRouterFreeClient):
                     candidates = hclient.discovery_candidates(route)

@@ -14,8 +14,10 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
-from dotchat import automation, backup, dot_link, hermes, paperclip, paperclip_engine, preview, providers, webapp
+from dotchat import automation, backup, dot_link, hermes, paperclip, paperclip_engine, preview, providers, runtime, webapp
 from dotchat.gitops import git
+from dotchat.nvidia import NvidiaNemotronClient
+from dotchat.router import NVIDIA_DEFAULT_MODEL, NVIDIA_SUPER_MODEL
 from dotchat.store import StoreDB
 from dotkit import cli as dotkit_cli
 from dotkit import validators
@@ -312,6 +314,59 @@ class PaperclipHermesAcceptanceTests(unittest.TestCase):
         self.db.close()
         self.db = StoreDB(self.home)
         self.room = self.db.rooms[room_id]
+
+    def test_nvidia_catalog_binds_chat_and_execution_before_dispatch(self):
+        worker = NvidiaNemotronClient("fixture")
+        self.room.set_engine("paperclip", {"base_url": self.pc_srv.url, "hermes_url": self.hermes_srv.url})
+        paperclip_engine.set_room_provider(self.room, "nvidia", requested_model="auto")
+        with patch.object(worker, "models", return_value=[NVIDIA_DEFAULT_MODEL]):
+            paperclip_engine.apply_pending_turn_provider(self.room, hermes_client=worker)
+            pc = self.room.d["paperclip"]
+            profile = next(p for p in pc["agent_map"].values() if p["role_kind"] == "execute")
+            text = f"@{profile['name']} hola"
+            message = self.room.human(text)
+
+            def answer(run_id, model, *args, **kwargs):
+                self.assertEqual(pc["chat_run"]["route_model"], model)
+                return {"run_id": run_id, "state": "completed", "model": model, "text": '{"text":"Hola."}'}
+
+            with patch.object(worker, "chat_completion", side_effect=answer) as chat:
+                paperclip_engine.handle_chat_message(self.room, text=text, message_id=message, max_hops=0,
+                                                     hermes_client=worker)
+                self.assertEqual([call.args[1] for call in chat.call_args_list], [NVIDIA_DEFAULT_MODEL])
+
+            task = paperclip_engine.submit_request(self.room, title="Saludo", criteria=["Editar saludo"],
+                                                  path="app.py", hermes_client=worker)["task"]
+            task["implementer"]["requested_model"] = NVIDIA_SUPER_MODEL
+            with patch.object(worker, "start_run", return_value={"state": "running"}) as start:
+                with self.assertRaisesRegex(hermes.HermesError, NVIDIA_SUPER_MODEL):
+                    paperclip_engine.run_next_turn(self.room, hermes_client=worker)
+                start.assert_not_called()
+                self.assertEqual((task["active_run"], task["attempts"]), (None, 0))
+                task["implementer"]["requested_model"] = "auto"
+                paperclip_engine.resume_task(self.room)
+                result = paperclip_engine.run_next_turn(self.room, hermes_client=worker)
+                self.assertTrue(result["running"])
+                self.assertEqual(start.call_args.args[1], NVIDIA_DEFAULT_MODEL)
+                self.assertEqual(task["active_run"]["route_model"], NVIDIA_DEFAULT_MODEL)
+                self.assertEqual(task["turn_history"][result["run_id"]]["route_model"], NVIDIA_DEFAULT_MODEL)
+
+    def test_local_nvidia_job_resolves_agent_alias_before_reserving(self):
+        self.db.set_api_key("nvidia", "fixture-team", alias="TEAM")
+        mid = self.db.member("LocalIA", "backend", "nvidia", "TEAM", NVIDIA_SUPER_MODEL)
+        self.room.attach(mid)
+        message = self.room.human("Hola")
+        with patch.object(NvidiaNemotronClient, "models", autospec=True, return_value=[NVIDIA_DEFAULT_MODEL]) as catalog:
+            with self.assertRaisesRegex(hermes.HermesError, NVIDIA_SUPER_MODEL):
+                runtime.proposal(self.room, mid=mid, reply=message)
+            self.assertIsNone(self.room.d["job"])
+            self.assertEqual(self.room.d["reserved"], 0)
+            self.db.members[mid]["model"] = "auto"
+            job = runtime.proposal(self.room, mid=mid, reply=message)
+            self.assertEqual((job["alias"], job["model"], job["model_candidates"]),
+                             ("TEAM", NVIDIA_DEFAULT_MODEL, [NVIDIA_DEFAULT_MODEL]))
+            self.assertNotIn("fixture-team", str(job))
+            self.assertTrue(all(call.args[0].api_key == "fixture-team" for call in catalog.call_args_list))
 
     def test_two_missing_receipts_after_restart_keep_unknown_dispatch(self):
         self._enable_paperclip()

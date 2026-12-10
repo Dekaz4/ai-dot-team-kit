@@ -10,6 +10,7 @@ import time
 from .store import check, safe, uid
 from .providers import connection
 from .gitops import source, git, apply_edits, MAX_SOURCE_BYTES
+from .nvidia import NvidiaNemotronClient
 from .router import consultation_output_cap, select_route
 from . import automation
 from . import consult
@@ -228,8 +229,14 @@ def proposal(room, mid=None, operational=False, reply=None, consultation=None, r
         limit_output=limits["output"],
     )
     retry_route = (w or {}).get("retry_route") or {}
-    if operational and (phase, t["head"]) == (retry_route.get("phase"), retry_route.get("sha")):
+    reuse_route = operational and (phase, t["head"]) == (retry_route.get("phase"), retry_route.get("sha"))
+    if reuse_route:
         route.update({key: value for key, value in retry_route.items() if key not in ("phase", "sha") and value is not None})
+    if m["provider"] == "nvidia":
+        api_key, base_url, _ = room.store.get_api_key("nvidia", m["alias"])
+        client = NvidiaNemotronClient(api_key=api_key, base_url=base_url)
+        chosen = client.resolve_model(route["primary_model"], automatic=route["auto"] and not reuse_route)
+        route.update(primary_model=chosen, candidates=[chosen])
 
     # Adaptive history pruning to save input tokens while keeping the replied message & latest clarifications
     sliced = full_chat[-route["history_limit"] :] if len(full_chat) > route["history_limit"] else full_chat

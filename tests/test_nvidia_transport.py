@@ -17,6 +17,8 @@ class NvidiaResponse(io.BytesIO):
 
 class NvidiaTransportTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("dotchat.nvidia._CATALOGS", {}))
+        self.enterContext(patch("dotchat.nvidia._REJECTED_MODELS", {}))
         self.open = self.enterContext(patch("dotchat.nvidia._opener")).return_value.open
         self.client = NvidiaNemotronClient("fixture")
         self.messages = [{"role": "user", "content": "Revisa este fragmento."}]
@@ -82,6 +84,64 @@ class NvidiaTransportTests(unittest.TestCase):
         with self.assertRaises(HermesError) as failed:
             self.client.verify(required_model=NVIDIA_DEFAULT_MODEL)
         self.assertEqual(failed.exception.kind, "invalid")
+
+    def test_generic_verify_and_lightweight_route_use_actual_chat_inventory(self):
+        omni = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        manual = "nvidia/llama-3.1-nemotron-70b-instruct"
+        lightning = "nvidia/nemotron-3.5-lightning-30b-a3b"
+        ids = ["nvidia/nemotron-3.5-embed", "nvidia/nemotron-3.5-content-safety", "nvidia/nemotron-asr",
+               lightning, omni, NVIDIA_DEFAULT_MODEL, "nvidia/nemotron-3.5-bolt", manual]
+        rows = [{"id": name} for name in ids] + [
+            {"id": "nvidia/nemotron-future-instruct", "architecture": {"output_modalities": ["image"]}}]
+        self.open.return_value = NvidiaResponse({"data": rows})
+        result = self.client.verify()
+        self.assertEqual(result["model"], NVIDIA_DEFAULT_MODEL)
+        self.assertTrue({omni, NVIDIA_DEFAULT_MODEL, manual}.issubset(result["models"]))
+        self.assertFalse(set(ids[:3] + ["nvidia/nemotron-future-instruct"]).intersection(result["models"]))
+        fresh_client = NvidiaNemotronClient("fixture")
+        self.assertEqual(fresh_client.resolve_model(NVIDIA_NANO_MODEL), omni)
+        self.assertEqual(fresh_client.resolve_model(manual, automatic=False), manual)
+        with self.assertRaises(HermesError):
+            fresh_client.resolve_model(NVIDIA_NANO_MODEL, automatic=False)
+        self.open.assert_called_once()
+
+    def test_generic_verify_does_not_require_a_particular_model(self):
+        self.open.return_value = NvidiaResponse({"data": [{"id": NVIDIA_NANO_MODEL}]})
+        self.assertEqual(self.client.verify()["model"], NVIDIA_NANO_MODEL)
+        self.open.return_value = NvidiaResponse({"data": [{"id": "nvidia/nemotron-3.5-embed"}]})
+        with self.assertRaises(HermesError):
+            self.client.verify()
+
+    def test_catalog_cache_does_not_cross_credentials_and_expires(self):
+        other_model = "nvidia/llama-3.1-nemotron-70b-instruct"
+        self.open.side_effect = [
+            NvidiaResponse({"data": [{"id": NVIDIA_NANO_MODEL}]}),
+            NvidiaResponse({"data": [{"id": other_model}]}),
+            NvidiaResponse({"data": [{"id": NVIDIA_DEFAULT_MODEL}]}),
+        ]
+        with patch("dotchat.nvidia.time.monotonic", return_value=1000):
+            self.assertEqual(self.client.resolve_model(), NVIDIA_NANO_MODEL)
+            self.assertEqual(NvidiaNemotronClient("separate-key").resolve_model(), other_model)
+        with patch("dotchat.nvidia.time.monotonic", return_value=2000):
+            self.assertEqual(self.client.resolve_model(), NVIDIA_DEFAULT_MODEL)
+        self.assertEqual(self.open.call_count, 3)
+
+    def test_retired_advertised_model_is_not_replayed_or_substituted_for_fixed_choice(self):
+        catalog = {"data": [{"id": NVIDIA_DEFAULT_MODEL}, {"id": NVIDIA_NANO_MODEL}]}
+        self.open.side_effect = [
+            NvidiaResponse(catalog), urllib.error.HTTPError(NVIDIA_BASE_URL, 404, "retired", {}, None),
+            NvidiaResponse(catalog),
+        ]
+        with self.assertRaises(HermesError) as rejected:
+            self.client.chat_completion("try", "auto", self.messages)
+        self.assertEqual(rejected.exception.status, 404)
+        fresh_client = NvidiaNemotronClient("fixture")
+        self.assertEqual(fresh_client.resolve_model(), NVIDIA_NANO_MODEL)
+        with self.assertRaises(HermesError):
+            fresh_client.resolve_model(NVIDIA_DEFAULT_MODEL, automatic=False)
+        with self.assertRaises(HermesError):
+            fresh_client.chat_completion("pin", NVIDIA_DEFAULT_MODEL, self.messages)
+        self.assertEqual([c.args[0].get_method() for c in self.open.call_args_list], ["GET", "POST", "GET"])
 
     def test_cooldown_and_transport_uncertainty_never_retry_inference(self):
         for error, kind in [

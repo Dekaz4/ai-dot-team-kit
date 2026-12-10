@@ -254,7 +254,7 @@
           <div class="mode-switch-group" role="group" aria-label="Modo global del estudio">
             <button class="btn-primary" id="btnApplyOpenAIAll" data-studio-provider="openai" aria-pressed="false" title="Reconfigura MASTER IA, salas y agentes en la cascada GPT-6 (Luna -> Sol -> Astra)"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Activar OpenAI Auto en todos los agentes</button>
             <button class="btn-free-mode" id="btnApplyOpenRouterFreeAll" data-studio-provider="openrouter" aria-pressed="false" title="Reconfigura MASTER IA, salas y agentes en modelos 100% gratuitos (:free) de OpenRouter con la misma cascada y coste $0"><svg class="ui-icon" aria-hidden="true"><use href="#i-spark"/></svg> Activar OpenRouter Gratis ($0) en todos</button>
-            <button class="btn-secondary" id="btnApplyNvidiaAll" data-studio-provider="nvidia" aria-pressed="false" title="Usa Nemotron con la API directa de NVIDIA"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Activar NVIDIA Nemotron en todos</button>
+            <button class="btn-secondary" id="btnApplyNvidiaAll" data-studio-provider="nvidia" aria-pressed="false" title="Usa los modelos Nemotron con la conexión de NVIDIA elegida"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Activar NVIDIA Nemotron en todos</button>
           </div>
         </div>
         <p style="font-size:12.6px;margin:6px 0 10px;line-height:1.45">
@@ -266,7 +266,7 @@
             <select id="prefDefaultProvider">
               <option value="openai">OpenAI Auto · Cascada GPT-6 (Luna, Sol y Astra)</option>
               <option value="openrouter">OpenRouter Gratis Auto · Cascada :free ($0)</option>
-              <option value="nvidia">NVIDIA Nemotron · API directa</option>
+              <option value="nvidia">NVIDIA Nemotron</option>
               <option value="auto">Automático (modo Gratis)</option>
               <option value="free">Gratuito por defecto (Auto-Fallback $0)</option>
               <option value="gemini">Google Gemini Smart Auto</option>

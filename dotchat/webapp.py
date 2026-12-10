@@ -1624,14 +1624,19 @@ def make_handler(backend, html_renderer):
                             saved_env = backend.db.build_provider_env({"provider": "free", "alias": "DEFAULT"})
                     if prov == "nvidia":
                         try:
-                            info = nvidia_client.verify(required_model=None if model.lower() in ("auto", "smart", "") else model)
-                            via_gateway = isinstance(nvidia_client, NvidiaHermesClient)
-                            reply = ("Hermes tiene NVIDIA configurado para este gateway." if via_gateway
-                                     else "Catálogo de NVIDIA accesible con la clave indicada.")
-                            return self._json({"ok": True, "provider": "nvidia", "models": info.get("models", []),
-                                               "reply": reply, "detail": reply})
+                            required_model = None if model.lower() in ("auto", "smart", "") else model
+                            info = nvidia_client.verify(required_model=required_model)
+                            models = info.get("models", [])
+                            selected_model = info.get("selected_model") or required_model
+                            transport = "Hermes Agent" if isinstance(nvidia_client, NvidiaHermesClient) else "API de NVIDIA"
+                            reply = f"Catálogo Nemotron disponible en {transport}."
+                            if selected_model:
+                                label = "Modelo solicitado" if required_model else "Selección automática"
+                                reply += f" {label}: {selected_model}."
+                            return self._json({"ok": True, "provider": "nvidia", "models": models,
+                                               "selected_model": selected_model, "reply": reply, "detail": reply})
                         except HermesError as exc:
-                            return self._json({"ok": False, "error": str(exc)})
+                            return self._json({"ok": False, "error": str(exc), "detail": str(exc)})
                     if prov == "openrouter":
                         client = OpenRouterFreeClient(typed_key, custom_url or "https://openrouter.ai/api/v1", timeout=6)
                         status = client.connection_status(required_model=None if model.lower() in ("auto", "smart", "") else model)

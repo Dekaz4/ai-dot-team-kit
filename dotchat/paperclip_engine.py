@@ -76,8 +76,23 @@ def room_llm_provider(room):
     return "openai"
 
 
-def room_master_model(room):
-    return master_model_for(room_llm_provider(room))
+def _worker_model(worker, preferred_model, *, automatic):
+    resolve = getattr(worker, "resolve_model", None)
+    if getattr(worker, "provider_label", None) == "nvidia" and callable(resolve):
+        return resolve(preferred_model, automatic=automatic)
+    return preferred_model
+
+
+def resolve_worker_route(worker, route, *, pinned_model=None):
+    """Choose from the worker's catalog before recording or submitting a new NVIDIA turn."""
+    if getattr(worker, "provider_label", None) != "nvidia":
+        return route
+    chosen = pinned_model or _worker_model(worker, route["primary_model"], automatic=route["auto"])
+    return {**route, "primary_model": chosen, "candidates": [chosen]}
+
+
+def room_master_model(room, worker=None):
+    return _worker_model(worker, master_model_for(room_llm_provider(room)), automatic=True)
 
 
 def room_nvidia_uses_hermes(room):
@@ -203,9 +218,9 @@ def bind_turn_profile(room, paperclip, worker, actor, model):
         profile.update(model=candidate, adapter=adapter)
         room.save()
 
-    if isinstance(worker, (OpenRouterFreeClient, NvidiaNemotronClient)):
+    if isinstance(worker, OpenRouterFreeClient):
         worker.before_candidate = update
-    elif isinstance(worker, HermesClient):
+    elif isinstance(worker, (HermesClient, NvidiaNemotronClient)):
         update(model)
 
 
@@ -467,7 +482,7 @@ def configure_coordinator(room):
         key, _, _ = room.store.get_api_key("hermes", "DEFAULT")
         gateway = {"hermes_url": _private_hermes_adapter_url(room), "hermes_key": key}
     receipt = pclient.configure_dotchat_coordinator(company_id=pc.get("company_id", ""), worker_provider=provider,
-                                                    model=room_master_model(room), worker_endpoint=worker.base_url,
+                                                    model=room_master_model(room, worker), worker_endpoint=worker.base_url,
                                                     **gateway)
     pc["coordinator"] = receipt
     room.event("MASTER IA", f"Soy el agente principal de Paperclip. {receipt['assigned']} perfiles del equipo quedaron vinculados a la coordinación.",
@@ -593,7 +608,7 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
         role_profile_id = prof.get("role_profile_id") or pid
         route = select_route(provider=room_prov, phase="advice" if role_kind == "specialist" else role_kind,
                              profile=role_profile_id, requested_model=requested_model, paperclip_worker=True)
-        model = route["primary_model"]
+        model = resolve_worker_route(hclient, route)["primary_model"]
         policy = profile_policy(role_profile_id, role_kind=role_kind)
         runtime_instructions = _agent_instructions(role, responsibility, instructions, policy)
         if room_prov in DIRECT_LLM_PROVIDERS:
@@ -876,9 +891,15 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
     room_prov = room_llm_provider(room)
     raw_lbl = getattr(hclient, "provider_label", None)
     prov_label = raw_lbl if isinstance(raw_lbl, str) and raw_lbl and raw_lbl != "hermes" else room_prov
+    requested_model = existing.get("requested_model") or "auto"
     route = select_route(provider=room_prov, phase="advice", profile=key, user_text=question,
-                         requested_model=existing.get("requested_model") or "auto",
+                         requested_model=requested_model,
                          paperclip_worker=not coordinator)
+    if coordinator and requested_model in ("auto", "smart"):
+        model = room_master_model(room, hclient)
+        route.update(primary_model=model, candidates=[model])
+    else:
+        route = resolve_worker_route(hclient, route)
     run_id = "spec-" + uid()[:12]
     mem = memory.build_context_bundle(room.store, room.id, memory_key, room_limit=10 if coordinator else 4, agent_limit=4)
     messages = [
@@ -914,8 +935,11 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
         if room_prov == "nvidia":
             pc["specialist_run"].update(nvidia_transport="hermes" if isinstance(hclient, NvidiaHermesClient) else "direct",
                                         worker_url=hclient.base_url, paperclip_url=pclient.base_url)
+            room.save()
         _notify(on_progress)
         try:
+            if room_prov == "nvidia" and existing.get("agent_id"):
+                bind_turn_profile(room, pclient, hclient, existing, route["primary_model"])
             if coordinator or visible or task_scope is False:
                 resp = hclient.chat_completion(
                     run_id,
@@ -1085,7 +1109,8 @@ def _prototype_author(room, pc, pclient, hclient):
     policy = profile_policy(profile, "execute", ["prototype.html"])
     instructions = "Implementa un prototipo interactivo y usable en un HTML autónomo. Representa las hipótesis con datos de ejemplo; no añadas dependencias."
     room_prov = room_llm_provider(room)
-    proto_model = select_route(provider=room_prov, phase="execute", profile="frontend", has_work_spec=True, paperclip_worker=True)["primary_model"]
+    route = select_route(provider=room_prov, phase="execute", profile="frontend", has_work_spec=True, paperclip_worker=True)
+    proto_model = resolve_worker_route(hclient, route)["primary_model"]
     if room_prov in DIRECT_LLM_PROVIDERS:
         adapter = recording_adapter_config(hclient.base_url, proto_model)
     else:
@@ -1904,8 +1929,7 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
         if worker_label == "hermes":
             provider = "openai"
 
-        task["attempts"] = int(task.get("attempts") or 0) + 1
-        task["active_run"] = {
+        run = {
             "run_id": run_id,
             "phase": phase,
             "actor_id": actor["agent_id"],
@@ -1918,11 +1942,10 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             "state": "preparing",
             "started_at": int(time.time()),
         }
-        if task["active_run"]["provider"] == "nvidia":
-            task["active_run"]["nvidia_transport"] = "hermes" if isinstance(hclient, NvidiaHermesClient) else "direct"
-        _note_attempt(task, task["active_run"])
-        task["state"] = "running"
-        task["last_error"] = ""
+        if provider == "nvidia":
+            run["nvidia_transport"] = "hermes" if isinstance(hclient, NvidiaHermesClient) else "direct"
+        task.update(active_run=run, attempts=int(task.get("attempts") or 0) + 1, state="running", last_error="")
+        _note_attempt(task, run)
         room.save()
 
         # Build bounded, non-duplicated prompt for Hermes with WorkSpec context slicing & filtered memory
@@ -1985,9 +2008,8 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             prompt_payload["diff"] = git(room.root, "diff", "--no-ext-diff", "--no-textconv",
                                          task["base_sha"], task["head_sha"], "--", *allowed_paths)
             prompt_payload["tests"] = task["deliveries"][-1]["tests"]
-        room_prov = task["active_run"]["provider"]
         route = select_route(
-            provider=room_prov, phase=phase, profile=actor.get("routing_profile") or actor["profile_id"],
+            provider=provider, phase=phase, profile=actor.get("routing_profile") or actor["profile_id"],
             requested_model=actor.get("requested_model") or "auto",
             user_text=task["title"], source_len=total_raw_len,
             diff_len=len(prompt_payload.get("diff") or ""),
@@ -1996,13 +2018,20 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             work_spec_risk=(wspec or {}).get("risk", "normal"),
             **_project_routing_context(room),
         )
+        try:
+            route = resolve_worker_route(hclient, route)
+        except HermesError as exc:
+            _note_attempt(task, run, state="not_sent", error_kind=exc.kind, error=str(exc))
+            task.update(active_run=None, state="blocked", attempts=task["attempts"] - 1,
+                        last_error=f"No se pudo seleccionar el modelo de NVIDIA: {exc}")
+            room.save()
+            raise
         if strategy.startswith(("minimal", "expand")):
             route["reasoning_effort"] = "low"
-        if room_prov == "openrouter":
-            task["active_run"].update(bound_free_turn(route, task.get("turn_history") or {}, phase))
+        run.update(route_model=route["primary_model"], strategy=strategy)
+        if provider == "openrouter":
+            run.update(bound_free_turn(route, task.get("turn_history") or {}, phase))
         actor["model"] = route["primary_model"]
-        task["active_run"]["route_model"] = route["primary_model"]
-        task["active_run"]["strategy"] = strategy
         room.save()
         messages = [
             {
@@ -2023,7 +2052,6 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
         if stage_prompt:
             messages[0]["content"] = f"Eres {actor['name']}. {stage_prompt}"
 
-        run = task["active_run"]
         record_only = isinstance(pclient, PaperclipClient) and pclient.record_only
         _note_attempt(task, run, budget=route["max_tokens"], reasoning_effort=route["reasoning_effort"],
                       route_model=route["primary_model"], strategy=run.get("strategy") or "standard",

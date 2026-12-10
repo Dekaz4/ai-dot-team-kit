@@ -8,6 +8,7 @@ from dotchat.router import NVIDIA_NANO_MODEL
 
 
 MODEL = "nvidia/nemotron-3-super-120b-a12b"
+ULTRA = "nvidia/nemotron-3-ultra-550b-a55b"
 OPTIONS = "/api/model/options?include_unconfigured=false&refresh=false"
 CAPS = {
     "object": "hermes.api_server.capabilities", "platform": "hermes-agent",
@@ -43,19 +44,52 @@ class NvidiaGatewayTests(unittest.TestCase):
 
     def test_inventory_preflight_reports_only_configured_nvidia_without_inference(self):
         info = self.client.verify(required_model=MODEL)
-        self.assertEqual(info["models"], [MODEL, NVIDIA_NANO_MODEL])
+        self.assertEqual(info["models"], [MODEL])
+        self.assertEqual(info["selected_model"], MODEL)
         self.assertEqual(info["transport"], "hermes")
         self.assertEqual([path for _, path, _, _ in self.calls], ["/health", "/v1/capabilities", OPTIONS])
         self.providers = []
         with self.assertRaisesRegex(HermesError, "NVIDIA_API_KEY"):
             self.client.verify(required_model=MODEL)
+        with self.assertRaisesRegex(HermesError, "NVIDIA_API_KEY"):
+            self.client.chat_completion("after-gateway-change", MODEL, self.message)
+        self.assertFalse(any(method == "POST" for method, _, _, _ in self.calls))
         with self.assertRaises(HermesError):
             NvidiaHermesClient("https://10.example.com")
 
-    def test_partial_hermes_picker_preserves_official_nano_id(self):
-        self.providers = [{"slug": "nvidia", "is_user_defined": False, "models": ["nvidia/nemotron-3-ultra-550b-a55b"]}]
-        self.client.chat_completion("nano-test", NVIDIA_NANO_MODEL, self.message)
-        self.assertEqual(self.calls[-1][2]["model"], NVIDIA_NANO_MODEL)
+    def test_auto_uses_advertised_ultra_for_health_chat_and_execution(self):
+        self.providers = [{"slug": "nvidia", "models": [ULTRA, "nvidia/llama-nemotron-embed-1b-v2", ULTRA]},
+                          {"slug": "openrouter", "models": [MODEL]}]
+        info = self.client.verify(required_model="auto")
+        self.assertEqual(info["models"], [ULTRA])
+        self.assertEqual(info["selected_model"], ULTRA)
+        self.assertTrue(all(method == "GET" for method, _, _, _ in self.calls))
+        route = self.client.resolve_model(MODEL, automatic=True)
+        self.assertEqual(route, ULTRA)
+        self.client.chat_completion("chat-auto", "auto", self.message)
+        self.client.start_run("run-auto", route, self.message, profile_policy("developer"))
+        self.assertEqual([(path, body["provider"], body["model"]) for method, path, body, _ in self.calls
+                          if method == "POST"], [("/v1/chat/completions", "nvidia", ULTRA), ("/v1/runs", "nvidia", ULTRA)])
+
+    def test_manual_pin_is_preserved_and_absence_blocks_generation(self):
+        self.providers[0]["models"] = [ULTRA, MODEL]
+        self.assertEqual(self.client.resolve_model(MODEL, automatic=False), MODEL)
+        self.providers[0]["models"] = [ULTRA]
+        with self.assertRaisesRegex(HermesError, MODEL):
+            self.client.verify(required_model=MODEL)
+        with self.assertRaisesRegex(HermesError, NVIDIA_NANO_MODEL):
+            self.client.chat_completion("pinned", NVIDIA_NANO_MODEL, self.message)
+        self.assertFalse(any(method == "POST" for method, _, _, _ in self.calls))
+
+    def test_empty_or_non_chat_inventory_cannot_be_verified(self):
+        for unavailable in ([], ["nvidia/llama-nemotron-embed-1b-v2", "openai/gpt-oss-120b"]):
+            with self.subTest(unavailable=unavailable):
+                self.providers = [{"slug": "nvidia", "models": unavailable},
+                                  {"slug": "nvidia", "is_user_defined": True, "models": [ULTRA]}]
+                with self.assertRaisesRegex(HermesError, "apto para chat"):
+                    self.client.verify()
+                self.assertEqual(self.client.models(), [])
+                self.assertFalse(any(method == "POST" for method, _, _, _ in self.calls))
 
     def test_native_run_pins_provider_and_never_uses_gateway_default(self):
         self.client.start_run("run-test", MODEL, self.message, profile_policy("developer"))

@@ -93,12 +93,14 @@ class NvidiaStudioActivationTests(unittest.TestCase):
         self.assertEqual(paperclip_engine.room_master_model(self.room), NVIDIA_DEFAULT_MODEL)
 
         with patch.object(webapp.NvidiaHermesClient, "verify", autospec=True,
-                          return_value={"models": [NVIDIA_DEFAULT_MODEL]}) as verify, patch(
+                          return_value={"models": [NVIDIA_DEFAULT_MODEL], "selected_model": NVIDIA_DEFAULT_MODEL}) as verify, patch(
                 "dotchat.nvidia._opener", side_effect=AssertionError("unexpected NVIDIA request")
         ), patch("dotchat.hermes._opener", side_effect=AssertionError("unexpected Hermes request")):
             result = self.post("/api/connections/test", {"provider": "nvidia", "nvidia_transport": "hermes",
                                                         "api_key": "fixture-direct-typed", "model": NVIDIA_DEFAULT_MODEL})
             self.assertTrue(result["ok"])
+            self.assertEqual(result["selected_model"], NVIDIA_DEFAULT_MODEL)
+            self.assertIn(f"Modelo solicitado: {NVIDIA_DEFAULT_MODEL}", result["detail"])
             verify.assert_called_once()
             gateway = verify.call_args.args[0]
             self.assertEqual(gateway.base_url, self.room.d["paperclip"]["hermes_url"])
@@ -107,12 +109,15 @@ class NvidiaStudioActivationTests(unittest.TestCase):
 
     def test_direct_connection_test_honours_the_unsaved_key(self):
         with patch.dict(os.environ, {"NVIDIA_API_KEY": "fixture-stored"}), patch.object(
-                webapp.NvidiaNemotronClient, "verify", autospec=True, return_value={"models": [NVIDIA_DEFAULT_MODEL]}
+                webapp.NvidiaNemotronClient, "verify", autospec=True,
+                return_value={"models": [NVIDIA_DEFAULT_MODEL], "selected_model": NVIDIA_DEFAULT_MODEL}
         ) as verify, patch("dotchat.nvidia._opener", side_effect=AssertionError("unexpected NVIDIA request")):
             result = self.post("/api/connections/test", {"provider": "nvidia", "nvidia_transport": "direct",
                                                        "api_key": "fixture-typed"})
             self.assertTrue(result["ok"])
             self.assertEqual(result["models"], [NVIDIA_DEFAULT_MODEL])
+            self.assertIsNone(verify.call_args.kwargs["required_model"])
+            self.assertIn(f"Selección automática: {NVIDIA_DEFAULT_MODEL}", result["detail"])
             verify.assert_called_once()
             direct = verify.call_args.args[0]
             self.assertEqual(direct.base_url, NVIDIA_BASE_URL)

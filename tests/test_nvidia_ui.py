@@ -19,6 +19,44 @@ class NvidiaStudioUI(unittest.TestCase):
         self.assertIn('<option value="nvidia">NVIDIA Nemotron', page)
 
     @unittest.skipUnless(shutil.which("node"), "La interfaz requiere Node")
+    def test_agent_probe_uses_catalogue_of_current_account_only(self):
+        self.run_ui(r"""
+const el = id => document.getElementById(id);
+const omni = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning";
+const ultra = "nvidia/nemotron-3-ultra-550b-a55b";
+S.connections = [{id:"nvidia",models:["auto",ultra]}];
+S.room = {id:"r",paperclip:{nvidia_transport:"direct"}};
+el("agMid").value = "valeria";
+el("agProvider").value = "nvidia";
+el("agModel").value = ultra;
+el("agAlias").value = "uno";
+api = async (_path, payload) => {
+  assert.equal(payload.model,ultra);
+  return {ok:true,detail:"OK",models:[omni,ultra,omni]};
+};
+await testAgentConnection();
+const suggestions = () => [...el("agModelSuggestions").innerHTML.matchAll(/value="([^"]+)"/g)].map(m=>m[1]);
+assert.deepEqual(suggestions(), ["auto",omni,ultra]);
+assert.equal(el("agModel").value,ultra);
+let complete;
+api = () => new Promise(resolve => { complete = resolve; });
+const inFlight = testAgentConnection();
+el("agAlias").value = "dos";
+resetAgentProbe();
+complete({ok:true,detail:"Respuesta del primer alias",models:[omni]});
+await inFlight;
+assert.deepEqual(suggestions(), ["auto",ultra]);
+assert.equal(el("agPingResult").textContent,"");
+const next = testAgentConnection();
+el("agMid").value = "brais";
+S.room.paperclip.nvidia_transport = "hermes";
+complete({ok:true,detail:"Respuesta de Valeria",models:[omni]});
+await next;
+assert.deepEqual(suggestions(), ["auto",ultra]);
+assert.doesNotMatch(el("agPingResult").textContent,/Valeria/);
+""")
+
+    @unittest.skipUnless(shutil.which("node"), "La interfaz requiere Node")
     def test_apply_nvidia_selects_its_badge_default_and_agent_connection(self):
         self.run_ui(r"""
 const providers = ["openai", "openrouter", "nvidia"];
@@ -87,4 +125,7 @@ assert.deepEqual(sent[0],["/api/connections/test", {
 assert.deepEqual(sent[1],["/api/agents/apply-all", {provider:"nvidia",model:"auto",nvidia_transport:"hermes"}]);
 await saveProviderKey("nvidia");
 assert.deepEqual(sent[2],["/api/connections", {provider:"nvidia",api_key:"unsaved-direct-test-key",custom_url:""}]);
+api = async () => ({ok:false,error:"El catálogo no anuncia el modelo seleccionado."});
+await pingProviderCard("nvidia","auto");
+assert.match(el("ping-nvidia").textContent, /El catálogo no anuncia/);
 """)
