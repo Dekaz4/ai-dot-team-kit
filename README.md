@@ -2,7 +2,7 @@
 
 Chat de escritorio para coordinar agentes de desarrollo y revisar cambios en Git. Los perfiles se eligen por proyecto y por tarea. Cada entrega se vincula a un commit y necesita una revisión independiente antes del cierre.
 
-**Piloto local para un usuario** · Python 3.11 o posterior con Tk · Git · SQLite · Sin dependencias de Python adicionales
+**Piloto local para un usuario.** La aplicación y la CLI utilizan Python 3.11 o posterior, Git y la biblioteca estándar (incluidos SQLite y Tk para los avisos de escritorio). La conexión con modelos, Paperclip y GitHub se configura aparte.
 
 [Guía de Dot Chat](CHAT.md) · [Ejemplo de conversación](examples/conversacion.html) · [Guía para el coordinador](DEKAZ.md)
 
@@ -13,11 +13,23 @@ Las pruebas del flujo completo usan proveedores simulados. Consulta la guía par
 ```sh
 git clone https://github.com/Dekaz4/ai-dot-team-kit.git
 cd ai-dot-team-kit
-python -B demo.py
 python -B -m dotchat
 ```
 
-La demo utiliza un repositorio temporal. Para trabajar con un repositorio propio, consulta la sección de incorporación y vincúlalo desde el chat. El motor portátil incluido es la versión 1.5.0.
+En Windows también puedes abrir **Chat.pyw**. En la sala, vincula un repositorio local con al menos un commit y elige **Revisar sin hacer cambios** para tu primera consulta. Para probar el ciclo de Git sin credenciales ni modelos, ejecuta `python -B demo.py` desde la carpeta del kit. La demo crea y elimina su propio repositorio.
+
+## Qué componente hace cada cosa
+
+| Componente | Dónde se usa | Qué controla |
+|---|---|---|
+| Dot Chat | Ventana local en `127.0.0.1` | Mensajes, participantes, conexiones y memoria por sala y agente. Guarda los datos en `~/.dotchat` por defecto. |
+| Paperclip | Salas con el motor `paperclip` | Coordina las tareas y sus asignaciones. Dot Chat registra la ejecución en la sala, valida el cambio en Git y vincula la revisión a la versión entregada. |
+| Hermes Gateway u OpenRouter Free | Turnos de esas salas | En el modo OpenAI, el cliente se conecta a Hermes Gateway. En el modo OpenRouter Gratis, utiliza directamente OpenRouter con modelos `:free`. Paperclip sigue coordinando en ambos modos. |
+| Dot Kit | Alta de proyectos, CLI portátil y salas con el motor `dotkit` | Mantiene la configuración del equipo en la rama `team-state`. En el flujo Dot Kit también registra allí los turnos, las evidencias y el cierre. |
+
+El motor y el proveedor son dos ajustes distintos. En un alta sin selección explícita, la aplicación prefiere Paperclip si ya hay una sala que lo utiliza o si hay una credencial o URL de Hermes configurada. En los demás casos elige Dot Kit. Los botones globales de OpenAI y OpenRouter cambian la configuración de modelos del estudio. Puedes consultar la selección de motor en [store.py](dotchat/store.py) y la selección del cliente en [paperclip_engine.py](dotchat/paperclip_engine.py).
+
+Si Paperclip o Hermes no responde, comprueba la URL del servicio que utiliza la sala. Los puertos locales predeterminados son `3100` para Paperclip y `8642` para Hermes. El arranque auxiliar utiliza instalaciones ya configuradas. Consulta los pasos de [conexión y recuperación](CHAT.md#fallos-consumo-y-recuperación).
 
 ## Chat de escritorio
 
@@ -33,7 +45,7 @@ Abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde la carpeta 
 
 Las consultas pueden consumir llamadas aunque todavía no hayas autorizado compartir el archivo. Consulta la [guía de conexiones, permisos, pruebas y recuperación](CHAT.md). La aplicación local no se sincroniza con una cuenta de Dots personales.
 
-**Una copia del motor sirve para todos tus repositorios Git.** Cada proyecto conserva su configuración, su mejora activa y sus decisiones en una rama independiente llamada `team-state`. Durante el piloto hay una sola mejora activa y un solo turno simultáneo por proyecto, incluidas las asesorías.
+Una instalación sirve para varios repositorios Git. La rama `team-state` contiene las vistas del equipo. En una sala Paperclip, consulta la tarea en Dot Chat y su incidencia en Paperclip. Para el piloto de la CLI Dot Kit, los siguientes apartados explican cómo consultar la única mejora activa y reclamar un turno por proyecto, incluidas las asesorías.
 
 ## Empezar con Dekaz
 
@@ -56,7 +68,7 @@ La demostración crea un repositorio temporal, prepara una mejora del importador
 
 ## Motor común
 
-Usa `python dotkit.pyz` desde cualquier directorio indicando la ruta del archivo. Para trabajar directamente con el código fuente, sustituye `dotkit.pyz` por `dot.py`. No hace falta instalar el motor en cada proyecto. Para regenerar el ejecutable portátil desde el código fuente, ejecuta `python build.py`.
+Usa `python dotkit.pyz` desde la carpeta del kit o indica la ruta absoluta al archivo. Para trabajar directamente con el código fuente, sustituye `dotkit.pyz` por `dot.py`. Para regenerar el paquete de la CLI con cambios en `dotkit/`, ejecuta `python build.py`. La interfaz y los clientes remotos se cargan desde `dotchat/`.
 
 ```powershell
 $kit = 'C:\Herramientas\ai-dot-team-kit\dotkit.pyz'
@@ -117,7 +129,7 @@ Todas las escrituras aceptan `--input archivo.json` o `--input -` para leer JSON
 | `start` | Recibe `op` y `task`. Elige participantes dentro del equipo ya disponible. |
 | `step` | Reclama un turno, entrega el resultado o registra un fallo técnico. También admite consultas de solo lectura. |
 | `changes` | Recibe `op`, `task`, `sha` y `reason` para pedir ajustes a la versión aprobada antes de integrar. Requiere margen para corregir, revisar y cerrar. Mantiene el revisor. |
-| `withdraw` | Recibe `op`, `task`, `sha`, `reason` y `stopped=true`. Archiva un bloqueo acreditado en pausa manual sin primera entrega, dictamen, turno ni límites agotados. Se registra aparte de las integraciones. |
+| `withdraw` | Recibe `op`, `task`, `sha`, `reason` y `stopped=true`. Archiva una tarea en pausa, incluso tras dos rechazos. Exige que todos sus turnos hayan terminado, que el SHA coincida con la última versión de la tarea y que el destino siga en el commit de partida. Conserva las entregas y los dictámenes. |
 | `pause` | Recibe `op` y `reason`. Invalida cualquier turno en curso. |
 | `resume` | Recibe `op`, `reason` y `stopped=true` tras constatar la detención anterior. |
 | `reconcile` | Regenera vistas, detecta vencimientos y pone el proyecto en pausa si el turno expiró. Con `revalidate=true` y `task` puede devolver una integración modificada a revisión. |
