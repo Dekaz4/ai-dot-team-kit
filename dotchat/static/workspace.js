@@ -424,6 +424,16 @@ function renderEventHtml(e, grouped = false) {
     ev.duration ? `duración: ${ev.duration}` : "",
     ev.decision || "",
   ].filter(Boolean) : [];
+  if (!isMine && ev?.finish_reason) {
+    const reason = ["length", "max_tokens"].includes(ev.finish_reason)
+      ? `Límite de salida del modelo (${ev.finish_reason})`
+      : `Motivo de finalización · ${ev.finish_reason}`;
+    evParts.push(reason);
+    if (ev.agent) evParts.push(ev.agent);
+    if (ev.model) evParts.push(ev.model);
+    if (ev.run_id) evParts.push(`Turno ${ev.run_id}`);
+    if (ev.previous_run_id) evParts.push(`Turno anterior ${ev.previous_run_id}`);
+  }
   const support = Array.isArray(e.specialist_sources) && e.specialist_sources.length ?
     `<details class="drawer-extra"><summary>Consultas del equipo (${e.specialist_sources.length})</summary>${e.specialist_sources.map(src =>
       `<p><strong>${esc(src.name)}</strong> · ${esc(src.summary)}</p>`).join("")}</details>` : "";

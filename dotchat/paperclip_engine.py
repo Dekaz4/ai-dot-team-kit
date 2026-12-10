@@ -88,12 +88,18 @@ def set_room_provider(room, provider, *, requested_model=None, previous_provider
     room.save()
 
 
+def _worker_adapter_needs_sync(profile, provider):
+    adapter = profile.get("adapter") or {}
+    if provider == "openrouter" and adapter.get("adapterType") != "process":
+        return True
+    heartbeat = (adapter.get("runtimeConfig") or {}).get("heartbeat") or {}
+    return bool(adapter) and heartbeat.get("wakeOnDemand") is not False
+
+
 def apply_pending_turn_provider(room, *, paperclip_client=None, hermes_client=None):
     pc = _pc(room)
-    migrated = room_llm_provider(room) == "openrouter" and any(
-        (profile.get("adapter") or {}).get("adapterType") != "process"
-        for profile in (pc.get("agent_map") or {}).values()
-    )
+    provider = room_llm_provider(room)
+    migrated = any(_worker_adapter_needs_sync(profile, provider) for profile in (pc.get("agent_map") or {}).values())
     if pc.get("pending_provider_sync") or migrated:
         sync_team(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
         check(not pc.get("pending_provider_sync") and pc.get("team_synced"),
@@ -405,7 +411,7 @@ def team_sync_needed(room):
             continue
         req = (p.get("requested_model") or "auto").strip().lower()
         mod = str(p.get("model") or "")
-        if cur_prov == "openrouter" and (p.get("adapter") or {}).get("adapterType") != "process":
+        if _worker_adapter_needs_sync(p, cur_prov):
             return True
         if req in ("auto", "smart") and mod:
             if cur_prov == "openrouter" and not (mod == "openrouter/free" or mod.endswith(":free")):
@@ -1054,6 +1060,8 @@ def _prototype_author(room, pc, pclient, hclient):
     synced = pclient.sync_agent(pc.get("company_id", ""), spec)
     entry = {**{k: spec[k] for k in ("profile_id", "role_profile_id", "role_kind", "name", "role", "provider", "model", "requested_model", "responsibility", "skills")},
              "agent_id": synced["agent_id"], "pinned": True, "instructions": instructions, "policy": policy,
+             "adapter": {"adapterType": spec["adapterType"], "runtimeConfig": spec["runtimeConfig"],
+                         "adapterConfig": {k: v for k, v in spec["adapterConfig"].items() if k != "apiKey"}},
              "activation": "Al encargar un prototipo web"}
     pc.setdefault("agent_map", {})[profile] = entry
     if synced.get("approval_required"):
@@ -1995,14 +2003,15 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
                           **{k: run[k] for k in ("allowed_models", "candidate_limit") if k in run}},
             )
         except (HermesError, PaperclipError) as exc:
-            if record_only and run["state"] == "preparing":
-                # This coordinator only records the issue. The provider has not been called.
-                _note_attempt(task, run, state="not_sent", error_kind=exc.kind)
+            attempts = getattr(exc, "candidate_attempts", None)
+            if record_only and (run["state"] == "preparing" or (exc.kind == "profile_sync" and not attempts)):
+                # The issue or first candidate's card failed before any inference was dispatched.
+                _note_attempt(task, run, state="not_sent", error_kind=exc.kind, http_status=exc.status,
+                              error=str(exc))
                 task.update(active_run=None, state="blocked", attempts=max(0, task["attempts"] - 1),
                             last_error=f"Fallo antes de enviar el turno al proveedor: {exc}")
                 room.save()
                 raise
-            attempts = getattr(exc, "candidate_attempts", None)
             if attempts:
                 _note_attempt(task, run, candidate_attempts=attempts)
             if exc.kind == "truncated":
@@ -2013,8 +2022,8 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
                     "candidate_attempts": attempts or [],
                 }, paperclip_client=pclient, test_command=test_command)
             status = getattr(exc, "status", 0) or 0
-            if (exc.kind in ("interrupted", "timeout", "uncertain", "connection") or status == 408
-                    or status >= 500 or (exc.kind == "unknown" and not status)):
+            if exc.kind != "profile_sync" and (exc.kind in ("interrupted", "timeout", "uncertain", "connection")
+                    or status == 408 or status >= 500 or (exc.kind == "unknown" and not status)):
                 task["state"] = "uncertain"
                 _note_attempt(task, run, state="uncertain", error_kind=exc.kind)
                 task["last_error"] = str(exc)
@@ -2273,6 +2282,8 @@ def cancel_task(room, *, reason="Cancelada por el operador", paperclip_client=No
         _queue_run_evidence(pc, task["issue_id"], f"cancel-{uid()}", {"state": "cancelled", "reason": reason})
         board = pc.get("idea_board")
         if isinstance(board, dict) and (board.get("prototype_issue") == task["issue_id"] or task.get("create_path")):
+            if board.get("prototype_issue") == task["issue_id"]:
+                board["cancelled_selection"] = board.get("selected")
             board.pop("prototype_issue", None)
             board.pop("prototype_block", None)
             board.pop("prototype_retry_pending", None)
@@ -2370,6 +2381,7 @@ def resume_task(room, *, paperclip_client=None):
                 task["state"] = "ready"
         else:
             task["state"] = "ready"
+        task["last_error"] = ""
         task.pop("pause_reason", None)
         room.save()
         room.event("Sistema", f"Mejora `{task['issue_id']}` reanudada en fase `{task['phase']}` (`{task['head_sha'][:10]}`).", engine="paperclip")
@@ -3145,7 +3157,8 @@ def status_view(room, *, config=None, files=None):
         "active_execution": active_execution,
         "proposal": {k: pc["last_proposal"].get(k) for k in ("path", "title", "criteria", "revision", "based_on", "important", "detail")}
         if pc.get("last_proposal") and pc["last_proposal"].get("revision") else None,
-        "chat_run": chat_run if (chat_run and chat_run.get("state") == "running") else None,
+        "chat_run": {k: v for k, v in chat_run.items() if k not in ("compact_prompt", "route")}
+        if (chat_run and chat_run.get("state") == "running") else None,
         "chat_recovering": bool(chat_run and chat_run.get("state") == "pending_recovery"),
         "team_history": list(pc.get("team_history") or [])[-20:],
         "memory": memory.summary_for_room(room.store, room.id),

@@ -252,11 +252,14 @@ class StoreDB:
                     room.save()
             if isinstance(pc, dict) and pc.get("chat_run"):
                 cr = pc["chat_run"]
+                if isinstance(cr, dict) and cr.get("dispatch_id") and cr.get("state") == "running":
+                    cr["state"] = "pending_recovery"
+                    cr["remote_run_id"] = cr.get("remote_run_id") or cr["dispatch_id"]
+                    room.save()
                 keep_recovery = (
                     isinstance(cr, dict)
                     and cr.get("state") == "pending_recovery"
                     and cr.get("remote_run_id")
-                    and (time.time() - float(cr.get("started_at") or 0)) < 600
                 )
                 if not keep_recovery:
                     pc["chat_run"] = None

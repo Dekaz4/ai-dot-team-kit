@@ -7,6 +7,7 @@ import socket
 import urllib.error
 from urllib.parse import quote, urlencode
 import urllib.request
+import uuid
 
 from .hermes import validate_private_hermes_url
 from .providers import NoRedirect, validate_service_url
@@ -59,7 +60,7 @@ class PaperclipError(ValueError):
 
 
 def hermes_gateway_adapter_config(hermes_url, model, policy, *, secret_ref="HERMES_API_KEY", concurrency=1,
-                                  api_key="", paperclip_url="http://127.0.0.1:3100", instructions=""):
+                                  api_key="", paperclip_url="http://127.0.0.1:3100", instructions="", direct_worker=True):
     """Build Paperclip's official hermes_gateway adapter config with per-run isolation."""
     clean_hermes = validate_private_hermes_url(hermes_url)
     if not isinstance(policy, dict):
@@ -89,11 +90,16 @@ def hermes_gateway_adapter_config(hermes_url, model, policy, *, secret_ref="HERM
     return {
         "adapterType": "hermes_gateway",
         "adapterConfig": cfg,
+        **({"runtimeConfig": direct_worker_runtime()} if direct_worker else {}),
     }
 
 
 def _opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def direct_worker_runtime():
+    return {"heartbeat": {"enabled": False, "wakeOnDemand": False, "maxConcurrentRuns": 1}}
 
 
 def recording_adapter_config(endpoint, model):
@@ -102,7 +108,7 @@ def recording_adapter_config(endpoint, model):
         "adapterType": "process",
         "adapterConfig": {"command": "node", "args": ["-e", "process.exit(0)"],
                           "model": model, "dotchatEndpoint": endpoint},
-        "runtimeConfig": {"heartbeat": {"enabled": False, "wakeOnDemand": False, "maxConcurrentRuns": 1}},
+        "runtimeConfig": direct_worker_runtime(),
     }
 
 
@@ -397,6 +403,12 @@ class PaperclipClient:
                     and meta.get("dotchat_identity") == identity and ag.get("id")):
                 agent_path = f"/api/agents/{quote(str(ag['id']), safe='')}"
                 update = {**fields, "metadata": {**meta, **metadata}}
+                if "runtimeConfig" in fields:
+                    prior = ag.get("runtimeConfig") or {}
+                    desired = fields["runtimeConfig"]
+                    update["runtimeConfig"] = {**prior, **desired}
+                    if "heartbeat" in desired:
+                        update["runtimeConfig"]["heartbeat"] = {**(prior.get("heartbeat") or {}), **desired["heartbeat"]}
                 if is_coordinator:
                     update["reportsTo"] = None
                 elif coordinator and not ag.get("reportsTo"):
@@ -451,7 +463,7 @@ class PaperclipClient:
                         **(recording_adapter_config(worker_endpoint or "https://openrouter.ai/api/v1", model)
                            if self.record_only else hermes_gateway_adapter_config(
                             hermes_url, model, {"read_only": True, "tools": ["read_only"]},
-                            api_key=hermes_key, paperclip_url=self.base_url,
+                            api_key=hermes_key, paperclip_url=self.base_url, direct_worker=False,
                             instructions=("Representas a MASTER IA en Paperclip. Explica el flujo y consulta el contexto disponible. "
                                           "Los turnos y cambios de los repositorios se coordinan desde Dot Chat; no crees tareas "
                                           "paralelas ni afirmes que se ha ejecutado trabajo."))))
@@ -579,8 +591,8 @@ class PaperclipClient:
         }
         if _is_uuid(project_id):
             native_payload["projectId"] = project_id
-        if _is_uuid(assignee_id) and not self.record_only:
-            native_payload["assigneeAgentId"] = assignee_id
+        # Native Paperclip wakes an agent assigned during creation. Assign the
+        # actual phase owner when Dot Chat claims the turn, with the wake deferred.
 
         try:
             return self._request_json(
@@ -615,8 +627,6 @@ class PaperclipClient:
 
     def update_issue(self, issue_id, payload, *, idempotency_key=""):
         body = dict(payload or {})
-        if self.record_only:
-            body["assigneeAgentId"] = None
         raw_state = str(body.get("state") or "").lower()
         if raw_state and "status" not in body and raw_state in _STATUS_MAP:
             body["status"] = _STATUS_MAP[raw_state]
@@ -628,22 +638,25 @@ class PaperclipClient:
         )
 
     def claim_issue(self, issue_id, agent_id, run_id, phase):
-        if self.record_only:
-            return self.update_issue(issue_id, {"state": "in_review" if phase == "verify" else "running"},
-                                     idempotency_key=f"claim:{issue_id}:{run_id}")
-        try:
-            return self._request_json(
-                "POST",
-                f"/api/issues/{quote(str(issue_id), safe='')}/claim",
-                {"agent_id": agent_id, "run_id": run_id, "phase": phase},
-                idempotency_key=f"claim:{issue_id}:{run_id}",
-            )
-        except PaperclipError as exc:
-            if exc.kind == "not_found":
-                # Native Paperclip tracks status directly via PATCH /api/issues/:id
-                st = "in_review" if phase == "verify" else "in_progress"
-                return self.update_issue(issue_id, {"status": st}, idempotency_key=f"claim:{issue_id}:{run_id}")
-            raise
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise PaperclipError("invalid", "El turno necesita un agente asignado en Paperclip.")
+        key = f"claim:{issue_id}:{run_id}"
+        if not self.record_only:
+            try:
+                return self._request_json(
+                    "POST", f"/api/issues/{quote(str(issue_id), safe='')}/claim",
+                    {"agent_id": agent_id, "run_id": run_id, "phase": phase},
+                    idempotency_key=key,
+                )
+            except PaperclipError as exc:
+                if exc.kind != "not_found":
+                    raise
+        # deferWakeForGoal accepts an assignment-only PATCH. An in_progress
+        # status needs an assignee, so confirm the handoff before updating status.
+        self.update_issue(issue_id, {"assigneeAgentId": agent_id, "assigneeUserId": None, "deferWakeForGoal": True},
+                          idempotency_key=f"{key}:assignee")
+        return self.update_issue(issue_id, {"state": "in_review" if phase == "verify" else "running"},
+                                 idempotency_key=f"{key}:status")
 
     def post_comment(self, issue_id, *, author, body, evidence=None, idempotency_key=""):
         ev = dict(evidence or {})
@@ -653,6 +666,9 @@ class PaperclipClient:
             if ev_tags:
                 formatted_body += f"\n\n_{ev.get('kind', 'evidencia')}: {ev_tags}_"
         payload = {"body": formatted_body, "author": author, "evidence": ev}
+        if idempotency_key:
+            # Native Paperclip deduplicates board comments by UUID in the body.
+            payload["clientRequestId"] = str(uuid.uuid5(uuid.NAMESPACE_URL, f"dotchat:{issue_id}:{idempotency_key}"))
         return self._request_json(
             "POST",
             f"/api/issues/{quote(str(issue_id), safe='')}/comments",

@@ -5,7 +5,7 @@ import time
 
 from . import chat_dialogue, ideation, ideation_flow, memory, teams, workspec
 from .gitops import git
-from .hermes import HermesError, profile_policy
+from .hermes import HermesError, OpenRouterFreeClient, profile_policy
 from .router import select_route
 from .store import check, safe, uid
 
@@ -35,10 +35,11 @@ def _role_tension_cue(agent):
 
 
 def _record_and_emit_chat_reply(room, agent_info, *, run_id, reply_to_id, origin_channel,
-                                  raw_text, model, usage, repo_files=None, internal=False, provider=None):
+                                  raw_text, model, usage, repo_files=None, internal=False, provider=None, turn=None):
     from . import paperclip_engine as engine
 
-    engine.record_run_cost(room, run_id, usage, model=model)
+    if usage is not None:
+        engine.record_run_cost(room, run_id, usage, model=model)
     parsed = chat_dialogue.parse_dialogue_response(raw_text, repo_files=repo_files)
     reply_text = parsed["text"]
     if parsed.get("memory_note"):
@@ -56,6 +57,9 @@ def _record_and_emit_chat_reply(room, agent_info, *, run_id, reply_to_id, origin
         room, agent_info["name"], agent_info.get("role") or agent_info.get("profile_id", "agente")
     )
     evidence = {"run_id": run_id, "origin_channel": origin_channel, "role": role_label}
+    if turn and turn.get("compact_retry"):
+        evidence.update(run_id=turn["dispatch_id"], previous_run_id=turn["first_dispatch_id"],
+                        compact_retry=True, revision=turn.get("revision"))
     for field in ("proposal", "stance", "incomplete_metadata"):
         if parsed.get(field):
             evidence[field] = parsed[field]
@@ -87,16 +91,77 @@ def _record_and_emit_chat_reply(room, agent_info, *, run_id, reply_to_id, origin
     return ev_id, parsed, reply_obj
 
 
-def _incomplete_reply(room, run_id, response, requested_model, reply_to, dedup_key=None):
+def _chat_completion(room, run, client, call_id, messages, *, candidates=None, on_delta=None):
+    """Pin each wire attempt before sending. A transport failure may have consumed the request."""
+    run.update(dispatch_id=call_id, remote_run_id=call_id)
+    room.save()
+    try:
+        return client.chat_completion(
+            call_id, run["route_model"], messages, max_tokens=run["max_tokens"],
+            reasoning_effort=run["reasoning_effort"], idempotency_key=call_id, toolsets=[], on_delta=on_delta,
+            **({"discovery_candidates": candidates, "discovery_json": not run.get("compact_retry")} if candidates else {}),
+        )
+    except HermesError as exc:
+        if exc.kind not in ("timeout", "connection", "uncertain", "truncated", "interrupted") or 400 <= exc.status < 500:
+            raise
+        return {"state": "running", "uncertain": True, "run_id": exc.run_id or call_id,
+                "error_kind": exc.kind, "usage": exc.partial_usage}
+
+
+def _retry_diagnostic(room, run, response, paperclip, client, agent, *, on_progress=None):
+    """A single retry is eligible only after the provider confirms a token-limited terminal result."""
+    from . import paperclip_engine as engine
+    if (str(response.get("state") or "completed").lower() not in ("completed", "done", "succeeded")
+            or str(response.get("finish_reason") or "").lower() not in ("length", "max_tokens")
+            or not run.get("compact_prompt") or run.get("compact_retry")):
+        return response
+    first_id = run["dispatch_id"]
+    first_model = engine._hermes_model(response, run["route_model"])
+    engine.record_run_cost(room, first_id, response.get("usage"), model=first_model)
+    run.update(compact_retry=True, partial_text="", first_dispatch_id=first_id)
+    retry_id = first_id + "-compact"
+    candidates = None
+    if isinstance(client, OpenRouterFreeClient):
+        previous = (response.get("candidate_attempts") or [{}])[-1].get("candidate") or first_model
+        candidates = client.discovery_candidates(run["route"], previous=previous)
+        run["route_model"] = candidates[0]
+        engine.bind_turn_profile(room, paperclip, client, agent, candidates[0])
+    room.save()
+    path = (run.get("evidence_paths") or ["el contexto disponible"])[0]
+    engine.orchestrator_announce(
+        room, f"@{run['agent']} alcanzó el límite de salida. Reintento una vez con un diagnóstico breve sobre "
+              f"`{path}`" + (f" en `{run['revision'][:10]}`." if run.get("revision") else "."),
+        reply=run.get("reply"), evidence={"kind": "compact_chat_retry", "run_id": retry_id, "previous_run_id": first_id,
+                                          "agent": run["agent"], "model": first_model, "file": path,
+                                          "finish_reason": response.get("finish_reason"), "revision": run.get("revision")},
+        key=f"pc-chat-strategy-{first_id}",
+    )
+    engine._notify(on_progress)
+    return _chat_completion(room, run, client, retry_id, run["compact_prompt"], candidates=candidates)
+
+
+def _incomplete_reply(room, run_id, response, requested_model, reply_to, dedup_key=None, *, turn=None):
     from . import paperclip_engine as engine
     state = str(response.get("state") or "completed").lower()
     finish = str(response.get("finish_reason") or "").lower()
     if state in ("completed", "done", "succeeded") and finish in ("", "stop", "end_turn", "completed"):
-        return False
+        if not chat_dialogue.parse_dialogue_response(response.get("text") or "").get("incomplete_metadata"):
+            return False
+        finish = "incomplete_metadata"
     engine.record_run_cost(room, run_id, response.get("usage"), model=engine._hermes_model(response, requested_model))
+    turn = turn or {}
+    name = turn.get("agent") or "El agente"
+    path = next(iter(turn.get("evidence_paths") or []), "")
+    where = f" sobre `{path}`" if path else ""
+    why = ("agotó el límite de salida" if finish in ("length", "max_tokens") else
+           f"terminó con el estado {finish or state}")
+    brief = " también en el diagnóstico reducido" if turn.get("compact_retry") else ""
     event_id = engine.orchestrator_announce(
-        room, "La respuesta del agente quedó incompleta. Para continuar, acota la pregunta o divídela en dos turnos.",
-        reply=reply_to, evidence={"kind": "incomplete_chat_reply", "run_id": run_id, "finish_reason": finish or state},
+        room, f"{name} {why}{brief}{where}. La revisión queda abierta sin una propuesta verificable.",
+        reply=reply_to, evidence={"kind": "incomplete_chat_reply", "run_id": run_id, "finish_reason": finish or state,
+                                 "agent": name, "model": engine._hermes_model(response, requested_model),
+                                 "revision": turn.get("revision"), "file": path, "compact_retry": bool(brief),
+                                 "max_tokens": turn.get("max_tokens"), "previous_run_id": turn.get("first_dispatch_id")},
         key=f"pc-incomplete-chat-{run_id}",
     )
     if dedup_key:
@@ -117,38 +182,49 @@ def reconcile_chat_run(room, *, hermes_client=None):
         return {"status": "idle"}
 
     run_id = chat_run.get("run_id") or ""
-    remote_rid = chat_run.get("remote_run_id") or run_id
+    remote_rid = chat_run.get("remote_run_id") or chat_run.get("dispatch_id") or run_id
     started_at = float(chat_run.get("started_at") or 0)
-    if started_at and time.time() - started_at > 600:
+    def finish_uncertain():
+        event = engine.orchestrator_announce(
+            room, f"El proveedor no ha confirmado el resultado de @{chat_run.get('agent') or 'agente'}. "
+                  f"El turno `{remote_rid}` queda pendiente de verificación.",
+            reply=chat_run.get("reply"), evidence={"kind": "uncertain_chat_reply", "run_id": remote_rid,
+                 "revision": chat_run.get("revision"), "agent": chat_run.get("agent"), "model": chat_run.get("route_model")},
+            key=f"pc-chat-uncertain-{run_id}",
+        )
+        if chat_run.get("dedup_key"):
+            pc.setdefault("chat_ledger", {})[chat_run["dedup_key"]] = {
+                "at": int(time.time()), "status": "uncertain", "replies": [event]}
         pc["chat_run"] = None
         room.save()
-        room.event(
-            "Sistema",
-            f"La consulta `{run_id}` superó el tiempo máximo de recuperación en Hermes.",
-            technical=True,
-            engine="paperclip",
-            key=f"pc-chat-exp-{run_id}",
-        )
-        return {"status": "expired", "run_id": run_id}
+        return {"status": "uncertain", "run_id": run_id}
 
-    _, hclient = engine.make_clients(room, hermes_client=hermes_client)
+    if started_at and time.time() - started_at > 600:
+        return finish_uncertain()
+
+    pclient, hclient = engine.make_clients(room, hermes_client=hermes_client)
     try:
         remote = hclient.get_run(remote_rid)
     except HermesError as exc:
         if exc.kind == "not_found":
-            pc["chat_run"] = None
-            room.save()
-            return {"status": "not_found", "run_id": run_id}
+            return finish_uncertain()
         return {"status": "uncertain", "error": str(exc), "run_id": run_id}
 
     rstate = (remote.get("state") or "").lower()
     if rstate in ("running", "queued", "started"):
         return {"status": "running", "run_id": run_id}
 
+    remote = _retry_diagnostic(room, chat_run, remote, pclient, hclient, chat_run)
+    rstate = (remote.get("state") or "completed").lower()
+    if rstate in ("running", "queued", "started"):
+        chat_run["remote_run_id"] = remote.get("run_id") or chat_run["dispatch_id"]
+        room.save()
+        return {"status": "running", "run_id": run_id}
     pc["chat_run"] = None
     if rstate in ("completed", "done", "succeeded"):
-        if _incomplete_reply(room, run_id, remote, chat_run.get("route_model"),
-                             chat_run.get("reply"), chat_run.get("dedup_key")):
+        receipt_id = chat_run.get("dispatch_id") or run_id
+        if _incomplete_reply(room, receipt_id, remote, chat_run.get("route_model"),
+                             chat_run.get("reply"), chat_run.get("dedup_key"), turn=chat_run):
             room.save()
             return {"status": "incomplete", "run_id": run_id}
         raw_text = (remote.get("text") or "").strip()
@@ -160,6 +236,7 @@ def reconcile_chat_run(room, *, hermes_client=None):
                 "profile_id": chat_run.get("profile_id") or "developer",
                 "role_kind": chat_run.get("role_kind") or "execute",
             }
+            engine.record_run_cost(room, receipt_id, remote.get("usage"), model=engine._hermes_model(remote, chat_run.get("route_model")))
             ev_id, _, _ = _record_and_emit_chat_reply(
                 room,
                 agent_info,
@@ -168,10 +245,11 @@ def reconcile_chat_run(room, *, hermes_client=None):
                 origin_channel=chat_run.get("origin_channel") or "master",
                 raw_text=raw_text,
                 model=engine._hermes_model(remote, chat_run.get("route_model") or ""),
-                usage=remote.get("usage"),
+                usage=None,
                 repo_files=engine._repo_tracked_files(room),
                 internal=bool(chat_run.get("internal_coordination")),
                 provider=chat_run.get("provider"),
+                turn=chat_run,
             )
             dedup_key = chat_run.get("dedup_key")
             if dedup_key:
@@ -201,12 +279,14 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
 
     pc = engine._pc(room)
     chat_ledger = pc.setdefault("chat_ledger", {})
-    if request_id:
-        dedup_key = f"chat-{room.id}-{str(request_id).strip()}"
-        if dedup_key in chat_ledger:
-            return {"duplicate": True, "replies": chat_ledger[dedup_key].get("replies", [])}
-    else:
-        dedup_key = None
+    dedup_key = f"chat-{room.id}-{str(request_id).strip()}" if request_id else (
+        f"chat-message-{room.id}-{message_id}" if message_id is not None else None)
+    if dedup_key and dedup_key in chat_ledger:
+        entry = chat_ledger[dedup_key]
+        return {"duplicate": True, "status": entry.get("status", "completed"), "replies": entry.get("replies", [])}
+    if pc.get("chat_run") and (pc["chat_run"].get("state") == "pending_recovery"
+                               or (dedup_key and pc["chat_run"].get("dedup_key") == dedup_key)):
+        return {"duplicate": True, "pending_recovery": True, "replies": []}
 
     tracked_files = engine._repo_tracked_files(room)
     board = pc.get("idea_board") or {}
@@ -219,6 +299,9 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
     )
     seed = None
     phase_now = ideation_flow.room_phase(room)
+    cancelled_selection = bool(board.get("selected") and board.get("cancelled_selection") == board["selected"])
+    if cancelled_selection:
+        can_advance = False
     if (max_hops != 0 and phase_now in ("idea_selected_unstarted", "prototype_retry_pending")
             and not engine._active_repo_task(room)[1] and not engine._direct_agent(room, text, message_id)
             and can_advance):
@@ -230,7 +313,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             paperclip_client=paperclip_client,
             hermes_client=hermes_client,
         )
-    if (max_hops != 0 and teams.wants_directions(text)
+    if (max_hops != 0 and not cancelled_selection and teams.wants_directions(text)
             and not engine._active_repo_task(room)[1] and not engine._direct_agent(room, text, message_id)):
         seed = engine._seed_step(room, room.state()[1]["config"], tracked_files)
         if seed and seed["kind"] != "discovery" and not ideation.requested(text):
@@ -271,6 +354,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
         return {"duplicate": False, "replies": [], "ideas": ideas}
 
     low_txt = (text or "").casefold()
+    discovery = bool(re.search(r"\bbusca(?:d)?\s+(?:(?:nuevas|posibles)\s+)?mejoras\b", low_txt))
     is_proceed = master_orchestrator.is_proceed_command(text)
     is_team_ask = bool(
         team_discussion
@@ -356,7 +440,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             "title": (h.get("title") or "")[:140],
             "sha": (h.get("integrated_sha") or h.get("head_sha") or "")[:10],
         }
-        for h in (pc.get("history") or [])[-5:]
+        for h in (pc.get("history") or [])[-5:] if h.get("state") != "cancelled"
     ]
     routing_context = engine._project_routing_context(room) if is_team_ask else {}
     objective = room.state()[1]["config"]["brief"]["objective"] if is_team_ask else ""
@@ -368,6 +452,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             inspected_paths.append(sp)
 
     replies = []
+    compact_retry_used = False
     visit_counts = {}
     per_agent_cap = 2 if (is_team_ask and effective_max_hops >= 2) else 1
     max_turns = max(1, min(6, effective_max_hops + 1)) if is_team_ask else max(1, len(targets) + effective_max_hops)
@@ -473,7 +558,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
             )
 
             run_id = f"chat-{room.id[:8]}-{uid()[:8]}"
-            pc["chat_run"] = {
+            run = {
                 "run_id": run_id,
                 "agent_id": agent.get("agent_id", ""),
                 "agent": agent["name"],
@@ -488,6 +573,7 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 "started_at": int(time.time()),
                 "internal_coordination": internal_debate,
             }
+            pc["chat_run"] = run
             room.save()
             engine._notify(on_progress)
 
@@ -499,24 +585,31 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                 for field, client in (("paperclip_url", pclient), ("worker_url", hclient)):
                     url = getattr(client, "base_url", None)
                     if isinstance(url, str):
-                        pc["chat_run"][field] = url
+                        run[field] = url
                 mem_raw = memory.build_context_bundle(room.store, room.id, agent["name"])
                 mem = workspec.filter_relevant_memories(mem_raw, inspected_paths, prompt_text, max_items=4)
                 tension_cue = _role_tension_cue(agent)
                 mid = engine._member_visuals(room, agent["name"], agent["profile_id"])[0]
                 member = room.store.members.get(mid, {})
                 route = select_route(
-                    provider=pc["chat_run"]["provider"],
-                    phase="advice" if is_team_ask else "chat",
+                    provider=run["provider"],
+                    phase="discovery" if discovery else "advice" if is_team_ask else "chat",
                     profile=agent.get("role_profile_id") or agent["profile_id"],
                     user_text=prompt_text,
                     requested_model=agent.get("requested_model") or member.get("model", "auto"),
                     paperclip_worker=True,
                     **routing_context,
                 )
-                pc["chat_run"]["route_model"] = route["primary_model"]
+                candidates = None
+                if discovery and isinstance(hclient, OpenRouterFreeClient):
+                    candidates = hclient.discovery_candidates(route)
+                selected = candidates[0] if candidates else route["primary_model"]
+                run.update(route_model=selected, route=route,
+                           max_tokens=route["max_tokens"] if discovery else min(route["max_tokens"], 700),
+                           reasoning_effort=route["reasoning_effort"] if discovery else ("low" if is_team_ask else "minimal"),
+                           revision=revision)
                 room.save()
-                engine.bind_turn_profile(room, pclient, hclient, agent, route["primary_model"])
+                engine.bind_turn_profile(room, pclient, hclient, agent, selected)
                 instructions = agent.get("instructions") or member.get("instructions", "")
                 review_cue = ""
                 if agent.get("role_kind") == "verify" and is_team_ask:
@@ -601,16 +694,15 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                             }, ensure_ascii=False),
                         },
                     ]
-                    resp = hclient.chat_completion(
-                        sub_run_id,
-                        route["primary_model"],
-                        messages,
-                        max_tokens=min(int(route["max_tokens"] or 700), 700),
-                        reasoning_effort="low" if is_team_ask else "minimal",
-                        idempotency_key=sub_run_id,
-                        toolsets=[],
-                        on_delta=on_delta,
-                    )
+                    run["evidence_paths"] = [s["path"] for s in compact_snippets if s.get("path")]
+                    if discovery and not compact_retry_used:
+                        run["compact_prompt"] = chat_dialogue.compact_diagnostic(
+                            agent["name"], prompt_text, revision, compact_snippets)
+                    resp = _chat_completion(room, run, hclient, sub_run_id, messages, candidates=candidates,
+                                            on_delta=None if discovery else on_delta)
+                    resp = _retry_diagnostic(room, run, resp, pclient, hclient, agent, on_progress=on_progress)
+                    compact_retry_used = compact_retry_used or bool(run.get("compact_retry"))
+                    sub_run_id = run["dispatch_id"]
                     remote_rid = resp.get("run_id") or sub_run_id
                     pc["chat_run"]["remote_run_id"] = remote_rid
                     if (resp.get("state") or "").lower() in ("queued", "running", "started"):
@@ -619,14 +711,16 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                         room.save()
                         room.event(
                             "Sistema",
-                            f"El proveedor aceptó el turno de @{agent['name']} (`{remote_rid}`). Recuperaré la respuesta al terminar.",
+                            (f"El envío del turno de @{agent['name']} quedó sin confirmar. Consultaré su estado."
+                             if resp.get("uncertain") else
+                             f"El proveedor aceptó el turno de @{agent['name']} (`{remote_rid}`). Recuperaré la respuesta al terminar."),
                             technical=True,
                             engine="paperclip",
                             key=f"pc-chat-wait-{run_id}",
                         )
                         return {"duplicate": False, "pending_recovery": True, "run_id": run_id, "replies": replies}
 
-                    if _incomplete_reply(room, sub_run_id, resp, route["primary_model"], reply_to_id, dedup_key):
+                    if _incomplete_reply(room, sub_run_id, resp, run["route_model"], reply_to_id, dedup_key, turn=run):
                         return {"duplicate": False, "status": "incomplete", "run_id": run_id, "replies": replies}
                     raw_text = (resp.get("text") or "").strip()
                     parsed = chat_dialogue.parse_dialogue_response(raw_text, repo_files=repo_files)
@@ -689,8 +783,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                             raw_text = json.dumps({"text": fallback, "stance": "need_file"}, ensure_ascii=False)
                     break
 
-                model = engine._hermes_model(resp, route["primary_model"])
-                engine.record_run_cost(room, run_id, resp.get("usage"), model=model)
+                model = engine._hermes_model(resp, run["route_model"])
+                engine.record_run_cost(room, sub_run_id, resp.get("usage"), model=model)
                 check(bool(raw_text), f"@{agent['name']} terminó sin respuesta.")
                 ev_id, parsed, reply_obj = _record_and_emit_chat_reply(
                     room,
@@ -703,7 +797,8 @@ def handle_chat_message(room, *, text, author="MASTER", origin_channel="master",
                     usage=None,
                     repo_files=repo_files,
                     internal=internal_debate,
-                    provider=pc["chat_run"]["provider"],
+                    provider=run["provider"],
+                    turn=run,
                 )
                 reply_text = parsed["text"]
                 if docs_round:

@@ -146,8 +146,15 @@ def _read_completion_stream(response, run_id, model, on_delta):
             if not data:
                 continue
             event = json.loads(data)
-            if not isinstance(event, dict) or event.get("error"):
-                raise HermesError("truncated", "El proveedor interrumpió la respuesta en directo.", run_id=run_id, partial_usage=usage)
+            if not isinstance(event, dict):
+                raise HermesError("truncated", "Paquete de streaming no válido.", run_id=run_id, partial_usage=usage)
+            if event.get("error"):
+                error = event["error"]
+                code = str(error.get("code") or "") if isinstance(error, dict) else ""
+                status = int(code) if code.isdigit() and len(code) <= 3 else 0
+                label = f" (HTTP {status})" if status else ""
+                raise HermesError("stream_error", f"El proveedor devolvió un error durante el streaming{label}.",
+                                  run_id=run_id, partial_usage=event.get("usage") or usage, status=status)
             model = event.get("model") or model
             if isinstance(event.get("usage"), dict):
                 usage = dict(event["usage"])
@@ -593,9 +600,13 @@ class OpenRouterFreeClient:
             raise HermesError("invalid", "El catálogo de OpenRouter no contiene una lista de modelos.")
         discovered = [row["id"] for row in catalog if isinstance(row, dict) and isinstance(row.get("id"), str)
                       and (row["id"] == "openrouter/free" or row["id"].endswith(":free"))
-                      and not row["id"].startswith("~")]
+                      and not row["id"].startswith("~")
+                      and "text" in ((row.get("architecture") or {}).get("output_modalities") or ["text"])]
         ordered = list(dict.fromkeys([m for m in _OR_BACKUP_FREE_MODELS if m in discovered] + discovered))
-        _OR_FREE_CACHE[self.base_url] = (now, ordered)
+        parameters = {row["id"]: frozenset(p for p in row["supported_parameters"] if isinstance(p, str))
+                      for row in catalog if isinstance(row, dict) and row.get("id") in ordered
+                      and isinstance(row.get("supported_parameters"), list)}
+        _OR_FREE_CACHE[self.base_url] = (now, ordered, parameters)
         return list(ordered)
 
     def connection_status(self, *, required_model=None):
@@ -628,15 +639,31 @@ class OpenRouterFreeClient:
             raise HermesError(status["kind"], status["detail"])
         return status
 
-    def _candidate_chain(self, primary_model, *, allowed=None, limit=2):
+    def discovery_candidates(self, route, *, previous=None):
+        """Prefer available text models that advertise JSON output for short reviews."""
+        available = self.models()
+        if not available:
+            raise HermesError("invalid", "El catálogo no ofrece modelos gratuitos para buscar mejoras.")
+        if not route.get("auto") and route["primary_model"] in available:
+            return [route["primary_model"]]
+        parameters = _OR_FREE_CACHE.get(self.base_url, (0, (), {}))[2]
+        ordered = dict.fromkeys([*route["candidates"], *available])
+        def rank(model):
+            advertised = parameters.get(model, ())
+            return (model == previous, not bool({"response_format", "structured_outputs"}.intersection(advertised)),
+                    "reasoning" in model.lower(), model == "openrouter/free")
+        return sorted((m for m in ordered if m in available), key=rank)
+
+    def _candidate_chain(self, primary_model, *, allowed=None, limit=2, preferred_models=None):
         first = ensure_openrouter_free_model(primary_model)
         available = self.models()
-        preferred = dict.fromkeys((first, *_OR_BACKUP_FREE_MODELS, *available))
+        preferred = dict.fromkeys(preferred_models if preferred_models is not None else (first, *_OR_BACKUP_FREE_MODELS, *available))
         return [model for model in preferred if model in available and
                 (allowed is None or model in allowed) and
                 (model.endswith(":free") or model == "openrouter/free")][:limit]
 
-    def _call_single_candidate(self, candidate, messages, *, max_tokens, reasoning_effort, run_id, idempotency_key, on_delta=None):
+    def _call_single_candidate(self, candidate, messages, *, max_tokens, reasoning_effort, run_id, idempotency_key, on_delta=None,
+                               discovery=False, discovery_json=True):
         eff_max = int(max_tokens)
         if eff_max < 1:
             raise HermesError("invalid", "Presupuesto de salida agotado.", run_id=run_id)
@@ -647,6 +674,12 @@ class OpenRouterFreeClient:
             "max_tokens": eff_max,
             "reasoning": {"effort": eff_effort},
         }
+        if discovery:
+            advertised = _OR_FREE_CACHE.get(self.base_url, (0, (), {}))[2].get(candidate, ())
+            if "reasoning" not in advertised:
+                payload.pop("reasoning")
+            if discovery_json and {"response_format", "structured_outputs"}.intersection(advertised):
+                payload["response_format"] = {"type": "json_object"}
         if on_delta:
             stream_payload = dict(payload, stream=True, stream_options={"include_usage": True})
             req = urllib.request.Request(
@@ -704,14 +737,22 @@ class OpenRouterFreeClient:
         }
 
     def chat_completion(self, run_id, model, messages, *, max_tokens=1500, reasoning_effort=None, idempotency_key=None,
-                        toolsets=None, on_delta=None, fallback_runs=True, allowed_models=None, candidate_limit=2):
+                        toolsets=None, on_delta=None, fallback_runs=True, allowed_models=None, candidate_limit=2,
+                        discovery_candidates=None, discovery_json=True):
         _ = (toolsets, fallback_runs)
         idem = str(idempotency_key or run_id)
-        chain = self._candidate_chain(model, allowed=allowed_models, limit=candidate_limit)
+        chain = self._candidate_chain(model, allowed=allowed_models, limit=candidate_limit,
+                                      preferred_models=discovery_candidates)
         attempts = []
         for idx, candidate in enumerate(chain):
             if self.before_candidate:
-                self.before_candidate(candidate)
+                try:
+                    self.before_candidate(candidate)
+                except ValueError as exc:
+                    # Card synchronization is a control-plane call before this candidate's inference.
+                    error = HermesError("profile_sync", str(exc), run_id=run_id, status=getattr(exc, "status", 0))
+                    error.candidate_attempts = list(attempts)
+                    raise error from exc
             entry = {"candidate": candidate, "model": candidate, "max_tokens": int(max_tokens)}
             attempts.append(entry)
             try:
@@ -723,6 +764,8 @@ class OpenRouterFreeClient:
                     run_id=run_id,
                     idempotency_key=f"{idem}:{idx}" if idx else idem,
                     on_delta=on_delta,
+                    discovery=discovery_candidates is not None,
+                    discovery_json=discovery_json,
                 )
                 entry.update(model=res.get("model") or candidate, status=res.get("finish_reason"), usage=dict(res.get("usage") or {}))
                 res["candidate_attempts"] = attempts
@@ -738,6 +781,8 @@ class OpenRouterFreeClient:
                 retry_header = exc.headers.get("Retry-After") if exc.headers else None
                 exc.close()
                 kind = "auth" if code in (401, 403) else "quota" if code in (402, 429) else "unknown"
+                if 500 <= code < 600:
+                    kind = "uncertain"
                 error = HermesError(kind, f"OpenRouter ({candidate}) devolvió HTTP {code}.", run_id=run_id, status=code)
                 if code == 429 and retry_header:
                     try:
@@ -751,7 +796,7 @@ class OpenRouterFreeClient:
                 error = HermesError("interrupted", f"Se perdió la respuesta de {candidate}.", run_id=run_id)
             entry.update(status=error.kind, http_status=error.status, usage=error.partial_usage)
             error.candidate_attempts = attempts
-            if (error.status not in (404, 429) or error.kind == "truncated"
+            if (error.status not in (404, 429) or error.kind in ("truncated", "stream_error")
                     or getattr(error, "retry_after", 0) > 0 or idx + 1 == len(chain)):
                 raise error from None
         raise HermesError("invalid", "No quedan modelos gratuitos disponibles dentro del presupuesto del encargo.", run_id=run_id)

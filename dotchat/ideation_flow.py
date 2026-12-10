@@ -22,6 +22,7 @@ def reconcile_idea_board(room):
     if proto_id and proto_id != active_id:
         matched = next((h for h in reversed(history) if h.get("issue_id") == proto_id), None)
         if matched and matched.get("state") == "cancelled":
+            board["cancelled_selection"] = board.get("selected")
             board.pop("prototype_issue", None)
             board.pop("prototype_block", None)
             board.pop("prototype_retry_pending", None)

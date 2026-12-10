@@ -56,9 +56,12 @@ class PaperclipAgentSyncTests(unittest.TestCase):
                                 assignee_id=COMPANY, idempotency_key="test", company_id=COMPANY)
             client.claim_issue("issue", COMPANY, "run", "execute")
             client.start_run("issue", agent_id=COMPANY, run_id="run", phase="execute", idempotency_key="turn")
-        self.assertEqual(len(requests.call_args_list), 2)
+        self.assertEqual(len(requests.call_args_list), 3)
         self.assertNotIn("assigneeAgentId", requests.call_args_list[0].args[2])
-        self.assertIsNone(requests.call_args_list[1].args[2]["assigneeAgentId"])
+        self.assertEqual(requests.call_args_list[1].args[2], {
+            "assigneeAgentId": COMPANY, "assigneeUserId": None, "deferWakeForGoal": True,
+        })
+        self.assertEqual(requests.call_args_list[2].args[2], {"state": "running", "status": "in_progress"})
         self.assertFalse(any(call.args[1].endswith(("/claim", "/runs")) for call in requests.call_args_list))
 
     def test_recovery_refuses_new_host_without_sending_the_previous_credential(self):
@@ -192,6 +195,14 @@ class PaperclipAgentSyncTests(unittest.TestCase):
             self.assertEqual(reviewer["adapterConfig"]["payloadTemplate"]["model"], "gpt-5.2")
             self.assertNotIn("apiKey", first_agents["review"]["adapter"]["adapterConfig"])
             self.assertTrue(first_agents["member-sofia"]["policy"]["read_only"])
+
+            first_agents["review"]["adapter"].pop("runtimeConfig")
+            reviewer["runtimeConfig"] = {"other": "keep", "heartbeat": {"intervalSec": 600}}
+            self.assertTrue(paperclip_engine.team_sync_needed(first))
+            paperclip_engine.apply_pending_turn_provider(first, paperclip_client=client, hermes_client=hermes)
+            self.assertFalse(reviewer["runtimeConfig"]["heartbeat"]["wakeOnDemand"])
+            self.assertEqual(reviewer["runtimeConfig"]["heartbeat"]["intervalSec"], 600)
+            self.assertEqual(reviewer["runtimeConfig"]["other"], "keep")
 
             store.members["brais"].update(name="BraisDos", instructions="", model="auto", version=2)
             self.assertTrue(paperclip_engine.team_sync_needed(first))

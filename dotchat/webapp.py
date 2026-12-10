@@ -287,7 +287,7 @@ class ChatBackend:
             chat_run = pc.get("chat_run")
             if chat_run and chat_run.get("state") == "running":
                 started = chat_run.get("started_at") or 0
-                if started and time.time() - started > 180:
+                if started and time.time() - started > 180 and not chat_run.get("dispatch_id"):
                     pc["chat_run"] = None
                     try:
                         room.save()
@@ -1241,7 +1241,10 @@ class ChatBackend:
                         pass
                 pc = room.d.get("paperclip")
                 if isinstance(pc, dict) and pc.get("chat_run") and pc["chat_run"].get("state") != "pending_recovery":
-                    pc["chat_run"] = None
+                    if pc["chat_run"].get("dispatch_id"):
+                        pc["chat_run"]["state"] = "pending_recovery"
+                    else:
+                        pc["chat_run"] = None
                     try:
                         room.save()
                     except Exception:

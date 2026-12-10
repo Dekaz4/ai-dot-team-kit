@@ -155,6 +155,12 @@ PROVIDER_TIER_MODELS = {
         "flagship": ["claude-3-7-sonnet-latest"],
     },
     "openrouter": {
+        "discovery": [
+            "google/gemma-4-31b-it:free",
+            "google/gemma-4-26b-a4b-it:free",
+            "meta/muse-ember-1.1:free",
+            "openrouter/free",
+        ],
         "nano": [
             "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
             "meta/muse-ember-1.1:free",
@@ -404,7 +410,9 @@ def select_route(
                 tier, cap, effort, hist, reason = "reasoning", 2200, "medium", 10, "Auto · auditoría QA"
             else:
                 tier, cap, effort, hist, reason = "mini", 1500, "low", 8, "Auto · revisión diff"
-    elif phase == "advice" and is_cascade_provider:
+    elif phase == "discovery" and eff_provider == "openrouter":
+        tier, cap, effort, hist, reason = "discovery", 1600, "low", 3, "Diagnóstico breve con evidencia y propuesta JSON"
+    elif phase in ("advice", "discovery") and is_cascade_provider:
         if paperclip_worker and advanced and profile in ("architecture", "security", "review"):
             tier, cap, effort, hist, reason = "reasoning", 2400, "medium", 4, "Análisis especializado de alto impacto"
         elif paperclip_worker:
