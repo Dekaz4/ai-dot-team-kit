@@ -23,6 +23,16 @@ Dot Chat abre una ventana de escritorio con una interfaz web local en `127.0.0.1
 
 En **Detalles → Actividad → Motor de esta sala** se ve qué ruta usa el proyecto.
 
+### Ejecutar una mejora con OpenCode
+
+En una sala Paperclip, abre **Detalles → Actividad → Ejecutor OpenCode**. El piloto admite una sala activa en esta instalación. Elige el modelo de NVIDIA Build por su identificador de catálogo. Puedes usar el predeterminado para varios agentes o asignarle otro a un ejecutor concreto. Windows permite guardar la clave protegida con DPAPI. También puedes iniciar Dot Chat con `NVIDIA_API_KEY` en su entorno. **Comprobar binario local** consulta la versión local. La prueba del modelo envía un archivo ficticio a NVIDIA y puede consumir cuota.
+
+Revisa los permisos antes de activar la sala. El turno incluye el encargo, sus criterios, la versión y los archivos permitidos. Puedes autorizar por separado observaciones adicionales y memoria. OpenCode también incluye metadatos de su entorno en la petición, como la ruta del directorio privado de sesión, que puede contener el nombre de la cuenta del sistema. Elige material adecuado para el endpoint de prueba de NVIDIA.
+
+Al empezar la implementación, Dot Chat abre OpenCode 1.19.x en segundo plano. Le proporciona el contenido de los archivos como datos y recibe el texto propuesto, con las herramientas del agente desactivadas. Python valida y prueba el candidato. Ante un fallo, la sala conserva un diagnóstico breve para el siguiente intento. Un dictamen del revisor aparece después de que exista un commit entregado. Puedes pulsar **Pausar** mientras se ejecuta una prueba local. Desde ese momento, el turno pierde el permiso de publicar. Espera a que termine el trabajador antes de reanudar.
+
+**¿Cómo va?** consulta la tarea registrada en la sala. **Sigue** retoma el encargo pendiente según su fase. Dot Chat guarda la memoria por sala y agente, y asocia la sesión de OpenCode con una tarea, un modelo y unos permisos concretos. Al corregir un cambio, reutiliza la sesión compatible o reconstruye el encargo a partir del estado local. La comprobación de salud y los ensayos con servicios simulados se describen en el [plan del piloto](docs/piloto-opencode.md).
+
 | Motor de la sala | Cómo se prepara | Dónde seguir el encargo |
 | --- | --- | --- |
 | **DotKit local** | El alta inicial puede elegirlo si no hay otra sala de Paperclip ni una conexión a Hermes configurada. Configura el proveedor de los participantes para obtener respuestas. | La mejora y sus turnos se registran en la rama `team-state`. |

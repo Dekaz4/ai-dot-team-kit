@@ -1,4 +1,5 @@
 """Private Hermes Agent Gateway client with strict per-run isolation and local DotKit validation."""
+import ast
 import hashlib
 from http.client import HTTPException
 import json
@@ -25,6 +26,46 @@ class HermesError(ValueError):
         self.run_id = run_id
         self.status = status
         self.partial_usage = partial_usage or {}
+
+
+class CandidateTestFailure(ValueError):
+    """Keep useful facts from test output without relaying arbitrary repository logs to a model."""
+
+    def __init__(self, stage, result, path):
+        output = str(result.get("stdout", ""))[-2400:]
+        test = re.search(r"(?m)^(?:FAIL|ERROR): (test[\w.]{0,140})\b", output)
+        if not test:
+            test = re.search(r"(?m)^(?:FAILED|ERROR) [\w./-]+::(?:\w+::)*(test\w{0,140})\b", output)
+        self.stage = stage
+        self.test_name = test.group(1) if test else path
+        exception = re.search(r"(?m)^([A-Za-z][A-Za-z0-9_]{0,70}(?:Error|Exception))(?:: ([^\r\n]*))?$", output)
+        if exception:
+            kind, message = exception.groups()
+            self.detail = kind
+            # Report actual vs expected scalars. A test is free to print credentials,
+            # absolute paths, customer input or instructions in any other message.
+            scalar = r"(?:-?\d{1,12}(?:\.\d{1,8})?|True|False|None)"
+            if re.fullmatch(scalar + r" (?:!=|==|>|<|>=|<=) " + scalar, message or ""):
+                self.detail += ": " + message
+            elif kind == "AssertionError" and message and len(message) < 400 and " != " in message:
+                # Identify a string mismatch without copying either value (test data
+                # can contain private text). Only simple string literals are useful.
+                try:
+                    left, right = (ast.literal_eval(x) for x in message.split(" != ", 1))
+                except (ValueError, SyntaxError):
+                    pass
+                else:
+                    if isinstance(left, str) and isinstance(right, str):
+                        pos = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
+                                   min(len(left), len(right)))
+                        self.detail += f": cadenas de {len(left)} y {len(right)} caracteres; primera diferencia en el índice {pos}."
+        elif result.get("exit_code") == 124:
+            self.detail = "Se agotó el tiempo de la prueba."
+        elif isinstance(result.get("exit_code"), int):
+            self.detail = f"El proceso de pruebas terminó con código {result['exit_code']}."
+        else:
+            self.detail = "Falló la comprobación local del candidato."
+        super().__init__(f"Falló la prueba {self.test_name} ({self.stage}). {self.detail}")
 
 
 def validate_private_hermes_url(url):
@@ -852,7 +893,7 @@ def _normalize_patch_changes(changes, *, base_text_by_path=None):
 
 def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, policy, *,
                           branch_ref=None, expected_head=None, test_command=None, commit_message="hermes isolated patch",
-                          create=False, focal_tests=None):
+                          create=False, focal_tests=None, test_runner=None):
     """Validate profile policy, apply patch via DotKit validators without host writes, and optionally run isolated tests."""
     norm_path = _normalize_scope_path(path)
     allowed_norm = [_normalize_scope_path(p) for p in (allowed_paths or [norm_path])]
@@ -898,15 +939,16 @@ def execute_patch_locally(repo, base_sha, path, patch_payload, allowed_paths, po
     changes = _normalize_patch_changes(raw_changes, base_text_by_path=base_text_by_path)
 
     def validate(applied):
-        smoke = run_smoke_checks(repo, applied["sha"], applied["paths"], focal_tests=None if test_command else focal_tests)
+        smoke = run_smoke_checks(repo, applied["sha"], applied["paths"], focal_tests=None if test_command else focal_tests,
+                                 test_runner=test_runner)
         applied["smoke"] = smoke
         if not smoke["ok"]:
-            detail = f" ({smoke['stdout'][-280:]})" if smoke.get("stdout") else ""
-            raise ValueError(smoke["summary"] + detail)
+            stage = "unit" if "unitario focal" in smoke["summary"] else "smoke"
+            raise CandidateTestFailure(stage, smoke, norm_path)
         if test_command:
-            tests = run_isolated_tests(repo, applied["sha"], test_command)
+            tests = run_isolated_tests(repo, applied["sha"], test_command, test_runner=test_runner)
             if not tests["ok"]:
-                raise ValueError(tests["summary"])
+                raise CandidateTestFailure("unit", tests, norm_path)
             applied["tests"] = tests
         else:
             applied["tests"] = smoke

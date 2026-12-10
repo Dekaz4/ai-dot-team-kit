@@ -16,6 +16,18 @@ from tests.test_paperclip_hermes import MockHermesServer, MockPaperclipServer, _
 
 
 class MasterOrchestrationFlowTests(unittest.TestCase):
+    def test_short_status_question_uses_persisted_task_without_model(self):
+        task = {"issue_id": "DEMO-2", "title": "Corregir el saludo", "phase": "execute",
+                "implementer": {"name": "Vega"}, "state": "retry_pending"}
+        self.room.d["paperclip"]["active_task"] = task
+        message = self.room.human("¿Cómo va?")
+        with patch.object(engine, "make_clients", side_effect=AssertionError("unexpected external call")):
+            result = engine.orchestrate_from_chat(self.room, text="¿Cómo va?", message_id=message)
+        self.assertEqual(result["action"], "status")
+        status = next(e for e in self.room.events(10) if e["id"] == result["event_id"])
+        self.assertIn("Vega", status["text"])
+        self.assertIn("pendiente de reintento", status["text"])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)

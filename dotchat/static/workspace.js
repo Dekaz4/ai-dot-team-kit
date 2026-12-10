@@ -214,6 +214,7 @@ function inspectionCard(e) {
 
 function renderRoom(scrollBottom = false) {
   const r = S.room;
+  if (S.openCodeView && S.openCodeView.roomId !== r?.id) closeModal("modalOpenCode");
   const hdr = document.getElementById("chatHeader");
   const chips = document.getElementById("agentChipsBar");
   const comp = document.getElementById("composerWrap");
@@ -1419,7 +1420,7 @@ function renderDrawer(r) {
         <button class="icon-pill" onclick="createLocalBackup()">💾 Respaldo</button>
         <button class="icon-pill" onclick="paperclipAction('health')">🩺 Salud</button>
         <button class="icon-pill" onclick="paperclipAction('sync')">${r.engine === "paperclip" ? "Sincronizar equipo" : "Activar Paperclip + Hermes"}</button>
-        ${r.engine === "paperclip" ? `<button class="icon-pill" onclick="paperclipAction('coordinator')">${pc.coordinator?.primary ? 'Volver a seleccionar MASTER IA' : 'Hacer a MASTER IA principal en Paperclip'}</button>` : ''}
+        ${r.engine === "paperclip" ? `<button class="icon-pill" onclick="openCodeSettings()">Ejecutor OpenCode</button><button class="icon-pill" onclick="paperclipAction('coordinator')">${pc.coordinator?.primary ? 'Volver a seleccionar MASTER IA' : 'Hacer a MASTER IA principal en Paperclip'}</button>` : ''}
         ${(pc.pending_approvals || []).length ? `<button class="icon-pill" onclick="paperclipAction('approve-onboarding')">✅ Aprobar alta</button>` : ""}
         ${pcExec && ["paused", "blocked", "retry_pending"].includes(pcExec.state) ? `<button class="icon-pill" onclick="paperclipAction('resume')">▶ Reanudar</button>` : ""}
         ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>` : ""}
@@ -1850,7 +1851,104 @@ async function openRepoFile(path) {
 
 /* Modals Management */
 function openModal(id) { document.getElementById(id).classList.add("open"); }
-function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+function closeModal(id) {
+  document.getElementById(id).classList.remove("open");
+  if (id === "modalOpenCode") {
+    S.openCodeView = null;
+    document.getElementById("ocKey").value = "";
+  }
+}
+
+const ocElement = id => document.getElementById(id);
+function activeOpenCodeView(view) {
+  return view && S.openCodeView === view && S.room?.id === view.roomId;
+}
+
+async function openCodeSettings() {
+  const room = S.room;
+  if (room?.engine !== "paperclip") return;
+  const view = S.openCodeView = {roomId: room.id};
+  try {
+    const {settings} = await api("/api/paperclip/opencode", {room_id: room.id, action: "get"});
+    if (!activeOpenCodeView(view)) return;
+    closeModal("modalConnections");
+    const form = ocElement("openCodeForm");
+    form.reset();
+    ocElement("ocRoom").textContent = room.name || room.project || "Sala Paperclip";
+    ocElement("ocRepo").textContent = room.root;
+    ocElement("ocEnabled").checked = settings.enabled;
+    ocElement("ocBinary").value = settings.binary_path;
+    ocElement("ocModel").value = settings.model;
+    ocElement("ocTimeout").value = settings.timeout_seconds;
+    ocElement("ocApproved").checked = settings.consent.approved;
+    for (const [field, scope] of [["ocCode", "code"], ["ocMessages", "messages"], ["ocMemory", "memory"]]) {
+      ocElement(field).checked = settings.consent.data_scope[scope] === true;
+    }
+    ocElement("ocKeyStatus").textContent = settings.has_key ? "Clave disponible. Deja el campo vacío para conservarla." :
+      "Puedes usar NVIDIA_API_KEY en el entorno. En Windows también puedes guardar la clave en este equipo.";
+    ocElement("ocResult").textContent = "";
+    const agents = (room.paperclip?.available_profiles || []).filter(p => p.agent_id && p.role_kind === "execute");
+    const list = ocElement("ocAgents");
+    list.replaceChildren();
+    if (!agents.length) list.textContent = "Sincroniza el equipo para asignar un modelo a un agente. Mientras tanto se usa el modelo de la sala.";
+    for (const agent of agents) {
+      const label = document.createElement("label");
+      label.className = "field";
+      label.textContent = agent.name || agent.profile_id;
+      const input = document.createElement("input");
+      input.type = "text";
+      input.spellcheck = false;
+      input.dataset.agent = agent.agent_id;
+      input.placeholder = "Usar el modelo de la sala";
+      input.value = settings.agent_models[agent.agent_id] || "";
+      label.append(input);
+      list.append(label);
+    }
+    for (const id of ["ocSave", "ocHealth", "ocProbe"]) ocElement(id).disabled = false;
+    openModal("modalOpenCode");
+    ocElement("ocEnabled").focus();
+  } catch (e) {
+    if (activeOpenCodeView(view)) toast(e.message, true);
+  }
+}
+
+async function openCodeAction(action) {
+  const view = S.openCodeView;
+  if (!activeOpenCodeView(view)) return;
+  const buttons = ["ocSave", "ocHealth", "ocProbe"].map(ocElement);
+  if (buttons.some(button => button.disabled)) return;
+  const body = {room_id: view.roomId, action, binary_path: ocElement("ocBinary").value.trim()};
+  if (action !== "health") {
+    body.model = ocElement("ocModel").value.trim();
+    const key = ocElement("ocKey").value.trim();
+    if (key) body.api_key = key;
+  }
+  if (action === "save") {
+    body.enabled = ocElement("ocEnabled").checked;
+    body.timeout_seconds = Number(ocElement("ocTimeout").value);
+    body.agent_models = Object.fromEntries([...ocElement("ocAgents").querySelectorAll("input[data-agent]")]
+      .filter(el => el.value.trim()).map(el => [el.dataset.agent, el.value.trim()]));
+    body.consent = {approved: ocElement("ocApproved").checked, data_scope: {
+      code: ocElement("ocCode").checked, messages: ocElement("ocMessages").checked, memory: ocElement("ocMemory").checked
+    }};
+  }
+  buttons.forEach(button => { button.disabled = true; });
+  ocElement("ocResult").textContent = action === "save" ? "Guardando…" : "Comprobando…";
+  try {
+    const result = await api("/api/paperclip/opencode", body);
+    if (!activeOpenCodeView(view)) return;
+    if (action === "save") {
+      closeModal("modalOpenCode");
+      toast(result.settings.enabled ? "OpenCode activado en esta sala." : "Configuración guardada. OpenCode desactivado.");
+    } else {
+      ocElement("ocResult").textContent = result.detail;
+    }
+  } catch (e) {
+    if (activeOpenCodeView(view)) ocElement("ocResult").textContent = e.message;
+  } finally {
+    if (activeOpenCodeView(view)) buttons.forEach(button => { button.disabled = false; });
+  }
+}
 
 function limitsUnavailable(room) {
   return !room || !!(room.pending || room.live?.active || room.automation?.confirm_stop);
@@ -1917,6 +2015,7 @@ function updateStudioModeBadge() {
 }
 
 async function openConnectionsModal() {
+  ocElement("openCodeConnection").hidden = S.room?.engine !== "paperclip";
   openModal("modalConnections");
   try {
     const data = await api("/api/connections");
@@ -2309,6 +2408,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.querySelectorAll("[data-close]").forEach(btn => {
     btn.onclick = () => closeModal(btn.dataset.close);
   });
+  ocElement("openCodeConnection").onclick = openCodeSettings;
+  ocElement("openCodeForm").onsubmit = e => { e.preventDefault(); openCodeAction("save"); };
+  ocElement("ocHealth").onclick = () => openCodeAction("health");
+  ocElement("ocProbe").onclick = () => openCodeAction("probe");
 
   document.getElementById("btnTheme").onclick = async () => {
     const next = THEMES[(THEMES.indexOf(S.prefs.theme) + 1) % THEMES.length];

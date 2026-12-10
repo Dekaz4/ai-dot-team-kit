@@ -364,7 +364,7 @@ class ChatBackend:
 
     def _drive_paperclip_async(self, room, *, mode="step"):
         with self._pc_worker_lock:
-            if room.id in self._pc_workers:
+            if not self.running or room.id in self._pc_workers:
                 return
             self._pc_workers.add(room.id)
 
@@ -1031,7 +1031,8 @@ class ChatBackend:
                         if isinstance(pc_chat, dict) and pc_chat.get("state") == "pending_recovery":
                             self._drive_paperclip_async(room, mode="poll_chat")
                         pc_task = pc_block.get("active_task")
-                        if pc_task and pc_task.get("state") == "running" and pc_task.get("active_run"):
+                        if pc_task and (pc_task.get("opencode_handoff") or
+                                        pc_task.get("state") == "running" and pc_task.get("active_run")):
                             self._drive_paperclip_async(room, mode="poll")
                         elif pc_task and pc_task.get("state") == "approved" and pc_task.get("phase") == "close":
                             self._drive_paperclip_async(room, mode="close")
@@ -1074,6 +1075,12 @@ class ChatBackend:
             self._session_file.unlink(missing_ok=True)
         except OSError:
             pass
+        # A local executor can still be validating its candidate in another
+        # request thread. Let it discard the result before closing SQLite.
+        from .opencode_pilot import stop_local_workers
+        for room in list(self.db.rooms.values()):
+            if room.engine() == "paperclip":
+                stop_local_workers(room)
         with self.lock:
             for channel in self.dot_channels.values():
                 channel.close()
@@ -1278,6 +1285,27 @@ def make_handler(backend, html_renderer):
                 body = self._body()
                 if parsed.path == "/api/heartbeat":
                     return self._json({"ok": True})
+
+                if parsed.path == "/api/paperclip/opencode":
+                    from . import opencode_api
+                    with backend.lock:
+                        room = backend.db.rooms[body["room_id"]]
+                        check(room.engine() == "paperclip", "Selecciona una sala de Paperclip.")
+                    result = opencode_api.handle(room, body)
+                    if body.get("action") == "save":
+                        backend.broadcast("room_update", {"room_id": room.id})
+                    return self._json(result)
+
+                if parsed.path == "/api/paperclip/step":
+                    with backend.lock:
+                        room = backend.db.rooms[body["room_id"]]
+                        check(room.engine() == "paperclip", "Selecciona una sala de Paperclip.")
+                    # A second HTTP request can pause while the model or tests run.
+                    result = paperclip_engine.run_next_turn(room, test_command=body.get("test_command"))
+                    backend.broadcast("room_update", {"room_id": room.id})
+                    with backend.lock:
+                        return self._json({"result": result, "room": backend.serialize_room(room),
+                                           "budget": backend.db.get_budget_summary()})
 
                 if parsed.path.startswith("/api/github/"):
                     return self._json(backend.github_request(parsed.path.removeprefix("/api/github/"), body))
@@ -1750,11 +1778,6 @@ def make_handler(backend, html_renderer):
                         )
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})
-                    elif p == "/api/paperclip/step":
-                        res = paperclip_engine.run_next_turn(room, test_command=body.get("test_command"))
-                        backend.broadcast("room_update", {"room_id": room.id})
-                        return self._json({"result": res, "room": backend.serialize_room(room),
-                                           "budget": backend.db.get_budget_summary()})
                     elif p == "/api/paperclip/reconcile":
                         res = paperclip_engine.reconcile(room)
                         backend.broadcast("room_update", {"room_id": room.id})

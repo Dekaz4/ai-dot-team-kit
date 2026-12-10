@@ -6,6 +6,8 @@ Chat de escritorio para coordinar agentes de desarrollo y revisar cambios en Git
 
 [Guía de Dot Chat](CHAT.md) · [Ejemplo de conversación](examples/conversacion.html) · [Guía para el coordinador](DEKAZ.md)
 
+[Plan de desarrollo y criterios de aceptación del piloto OpenCode](docs/piloto-opencode.md)
+
 Las pruebas del flujo completo usan proveedores simulados. Consulta la guía para configurar las conexiones de tu equipo.
 
 ## Inicio rápido

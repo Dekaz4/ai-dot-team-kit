@@ -325,7 +325,20 @@ def apply_isolated_patch(
     return result
 
 
-def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None):
+def _test_env():
+    keys = {"SYSTEMROOT", "WINDIR", "PATH", "LANG", "TEMP", "TMP", "HOME", "USERPROFILE", "PATHEXT"}
+    return {**{k: v for k, v in os.environ.items() if k.upper() in keys}, "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def _test_command(command, cwd, timeout, runner):
+    env = _test_env()
+    if runner is not None:
+        return runner(command, cwd=str(cwd), timeout=timeout, env=env)
+    return subprocess.run(command, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None, test_runner=None):
     check(isinstance(sha, str) and bool(SHA.fullmatch(sha)), "SHA invalido para smoke checks")
     paths = [str(p).strip().replace("\\", "/") for p in (paths or []) if str(p).strip()]
     if not paths:
@@ -342,8 +355,7 @@ def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None):
                     return dict(ok=False, tested=True, summary=f"Smoke check fallo: falta {path} en el worktree.")
                 suffix = Path(path).suffix.lower()
                 if suffix in (".py", ".pyw"):
-                    proc = subprocess.run([sys.executable, "-m", "py_compile", path], cwd=str(wt), capture_output=True, timeout=timeout,
-                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    proc = _test_command([sys.executable, "-I", "-m", "py_compile", path], wt, timeout, test_runner)
                     if proc.returncode != 0:
                         err = ((proc.stdout or b"") + b"\n" + (proc.stderr or b"")).decode("utf-8", "replace").strip()[-800:]
                         return dict(ok=False, tested=True, summary=f"Smoke check Python fallo en {path}.", stdout=err)
@@ -358,8 +370,7 @@ def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None):
                     if not node:
                         results.append(f"node-skip:{path}")
                         continue
-                    proc = subprocess.run([node, "--check", path], cwd=str(wt), capture_output=True, timeout=timeout,
-                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    proc = _test_command([node, "--check", path], wt, timeout, test_runner)
                     if proc.returncode != 0:
                         out = ((proc.stdout or b"") + b"\n" + (proc.stderr or b"")).decode("utf-8", "replace").strip()[-800:]
                         return dict(ok=False, tested=True, summary=f"Smoke check JS falló en {path}.", stdout=out)
@@ -375,14 +386,7 @@ def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None):
                     results.append(f"utf8:{path}")
             for tpath in [str(tp).strip().replace("\\", "/") for tp in (focal_tests or []) if str(tp).strip()][:2]:
                 if valid_scope_path(tpath) and (wt / tpath).is_file():
-                    env = {
-                        k: v for k, v in os.environ.items()
-                        if k.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "LANG", "TEMP", "TMP", "HOME", "USERPROFILE", "PATHEXT"}
-                    }
-                    env["PYTHONDONTWRITEBYTECODE"] = "1"
-                    proc = subprocess.run([sys.executable, "-m", "unittest", tpath], cwd=str(wt), env=env,
-                                          stdin=subprocess.DEVNULL, capture_output=True, timeout=min(timeout, 12),
-                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    proc = _test_command([sys.executable, "-m", "unittest", tpath], wt, min(timeout, 12), test_runner)
                     if proc.returncode != 0:
                         out = ((proc.stdout or b"") + b"\n" + (proc.stderr or b"")).decode("utf-8", "replace").strip()[-1200:]
                         return dict(ok=False, tested=True, summary=f"Test unitario focal falló ({tpath}): corrígelo antes de revisión.", stdout=out)
@@ -397,7 +401,7 @@ def run_smoke_checks(repo, sha, paths, *, timeout=20, focal_tests=None):
     return dict(ok=True, tested=True, summary="Smoke checks OK" + (": " + ", ".join(results) if results else "."), checks=results)
 
 
-def run_isolated_tests(repo, sha, command=None, *, timeout=60):
+def run_isolated_tests(repo, sha, command=None, *, timeout=60, test_runner=None):
     """Run an explicit allowlisted test command inside a detached temporary worktree without secrets."""
     check(isinstance(sha, str) and bool(SHA.fullmatch(sha)), "SHA inválido para pruebas aisladas")
     if not command:
@@ -410,21 +414,8 @@ def run_isolated_tests(repo, sha, command=None, *, timeout=60):
         wt = Path(tmp) / "worktree"
         try:
             run_git(repo, "worktree", "add", "--detach", str(wt), sha)
-            env = {
-                k: v for k, v in os.environ.items()
-                if k.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "LANG", "TEMP", "TMP", "HOME", "USERPROFILE", "PATHEXT"}
-            }
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
             try:
-                proc = subprocess.run(
-                    list(command),
-                    cwd=str(wt),
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=timeout,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
+                proc = _test_command(list(command), wt, timeout, test_runner)
                 duration_ms = int((time.monotonic() - t0) * 1000)
                 combined = ((proc.stdout or b"") + b"\n" + (proc.stderr or b"")).decode("utf-8", "replace").strip()
                 excerpt = combined[-2400:] if len(combined) > 2400 else combined

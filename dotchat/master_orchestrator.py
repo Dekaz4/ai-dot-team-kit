@@ -382,10 +382,31 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
                           request_id=None, on_progress=None, on_delta=None, paperclip_client=None, hermes_client=None):
     """Local MASTER IA orchestrator: detects execution orders ('sigue', 'dale', 'hazlo', 'MASTER IA ...') and launches/retries tasks."""
     from . import paperclip_engine as engine
-    from .automation import delegated
+    from .automation import delegated, is_progress_query
 
     pc = engine._pc(room)
     clean = (text or "").strip()
+    if is_progress_query(clean):
+        task = pc.get("active_task")
+        if task:
+            phase = task.get("phase")
+            phase_name = {"execute": "implementación", "verify": "revisión", "close": "integración"}.get(phase, phase)
+            actor = task.get({"execute": "implementer", "verify": "reviewer"}.get(phase)) or {}
+            info = f"{task['title']} · {phase_name}"
+            if actor.get("name"):
+                info += f" · @{actor['name']}"
+            state = {"ready": "pendiente de turno", "retry_pending": "pendiente de reintento",
+                     "running": "en curso", "paused": "en pausa", "blocked": "bloqueada",
+                     "review_stop": "espera decisión", "awaiting_master_approval": "espera tu aprobación",
+                     "approved": "revisión aprobada"}.get(task["state"], task["state"])
+            info += f". Estado: {state}."
+            if task.get("last_error"):
+                info += " " + str(task["last_error"])[:220]
+        else:
+            info = "La sala está en pausa." if room.d.get("blocked") else "No hay una mejora activa en esta sala."
+        ev = engine.orchestrator_announce(room, info, reply=message_id,
+                                          evidence={"kind": "task_status", "issue_id": (task or {}).get("issue_id")})
+        return {"orchestrated": True, "action": "status", "event_id": ev}
     if _DUEL_CMD_RE.search(clean):
         from . import duel
         goal_txt = re.sub(r"(?i)^@?master[\s_-]*ia[,:\s]*", "", clean).strip()
