@@ -930,6 +930,8 @@ def _run_round(room, review, *, paperclip_client, hermes_client, on_progress, on
                     url = getattr(client, "base_url", None)
                     if isinstance(url, str):
                         run[field] = url
+                if run["provider"] == "nvidia":
+                    run["nvidia_transport"] = "hermes" if engine.room_nvidia_uses_hermes(room) else "direct"
                 mem_raw = memory.build_context_bundle(room.store, room.id, agent["name"])
                 mem = workspec.filter_relevant_memories(mem_raw, inspected_paths, prompt_text, max_items=4)
                 tension_cue = _role_tension_cue(agent)

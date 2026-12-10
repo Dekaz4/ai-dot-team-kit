@@ -15,6 +15,10 @@ from email.utils import parsedate_to_datetime
 
 if __package__:
     from .router import (
+        NVIDIA_BASE_URL,
+        NVIDIA_DEFAULT_MODEL,
+        NVIDIA_NANO_MODEL,
+        is_nvidia_nemotron_model,
         TOKEN_SAVING_RULES,
         estimate_cost_usd,
         role_policy,
@@ -25,6 +29,10 @@ if __package__:
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from router import (
+        NVIDIA_BASE_URL,
+        NVIDIA_DEFAULT_MODEL,
+        NVIDIA_NANO_MODEL,
+        is_nvidia_nemotron_model,
         TOKEN_SAVING_RULES,
         estimate_cost_usd,
         role_policy,
@@ -34,6 +42,7 @@ else:
     )
 
 URLS = {
+    "nvidia": NVIDIA_BASE_URL + "/chat/completions",
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     "groq": "https://api.groq.com/openai/v1/chat/completions",
@@ -47,6 +56,15 @@ URLS = {
 }
 
 PROVIDER_CATALOG = {
+    "nvidia": {
+        "label": "NVIDIA Nemotron",
+        "free": False,
+        "needs_key": True,
+        "default_model": "auto",
+        "models": ["auto", NVIDIA_NANO_MODEL, NVIDIA_DEFAULT_MODEL],
+        "help_url": "https://build.nvidia.com/nvidia/nemotron-3-super-120b-a12b",
+        "note": "Puedes usar la API de NVIDIA directamente o a través de Hermes Agent.",
+    },
     "free": {
         "label": "Gratuito por defecto (Auto-Fallback)",
         "free": True,
@@ -886,6 +904,8 @@ def _request(job, env=None):
             candidates = [raw_model]
             if provider == "openrouter" and raw_model.endswith(":free") and raw_model != "openrouter/free":
                 candidates.append("openrouter/free")
+    if provider == "nvidia" and not all(is_nvidia_nemotron_model(m) for m in candidates):
+        raise ProviderFailure("model", "Elige un modelo Nemotron de la API de NVIDIA.")
 
     effort = job.get("reasoning_effort")
     if job.get("compact_retry") and job.get("phase") in ("execute", "verify") and effort in ("medium", "high"):

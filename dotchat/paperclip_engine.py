@@ -18,6 +18,7 @@ from .gitops import git, list_tracked_files, source
 from .hermes import (
     HermesClient,
     HermesError,
+    NvidiaHermesClient,
     OpenRouterFreeClient,
     assert_profile_permissions,
     execute_patch_locally,
@@ -25,6 +26,7 @@ from .hermes import (
     validate_private_hermes_url,
 )
 from .paperclip import MASTER_MODEL, PaperclipClient, PaperclipError, hermes_gateway_adapter_config, recording_adapter_config
+from .nvidia import NVIDIA_BASE_URL, NvidiaNemotronClient
 from .router import bound_free_turn, estimate_cost_usd, master_model_for, select_route
 from .store import check, default_paperclip_state, safe, uid
 from . import chat_dialogue, ideation, memory, teams, workspec
@@ -34,6 +36,7 @@ _REPO_LOCKS = {}
 _CHAT_RUN_POLL_INTERVAL = 0.5
 _CHAT_RUN_WAIT_SECONDS = 120
 _SPECIALIST_RUN_WAIT_SECONDS = 120
+DIRECT_LLM_PROVIDERS = ("openrouter", "nvidia")
 
 
 def _repo_lock(common_key):
@@ -57,22 +60,39 @@ def _pc(room):
 
 
 def room_llm_provider(room):
-    """Resolve active Studio LLM mode for this room ('openai' GPT-6 cascade or 'openrouter' $0 :free cascade)."""
+    """Keep accepted runs on their original Studio provider until their outcome is known."""
     pc = _pc(room)
     for run in ((pc.get("active_task") or {}).get("active_run"), pc.get("chat_run"), pc.get("specialist_run")):
-        if run and run.get("provider") in ("openrouter", "openai", "hermes"):
+        if run and run.get("provider") in (*DIRECT_LLM_PROVIDERS, "openai", "hermes"):
             return "openai" if run["provider"] == "hermes" else run["provider"]
     explicit = (pc.get("llm_provider") or "").strip().lower()
-    if explicit in ("openrouter", "openai"):
+    if explicit in (*DIRECT_LLM_PROVIDERS, "openai"):
         return explicit
     pref = (room.store.preferred_agent_provider() or "openai").strip().lower()
-    if pref == "openrouter" or (pref == "free" and room.store.get_prefs().get("free_primary", "openrouter") == "openrouter"):
+    if pref in DIRECT_LLM_PROVIDERS:
+        return pref
+    if pref == "free" and room.store.get_prefs().get("free_primary", "openrouter") == "openrouter":
         return "openrouter"
     return "openai"
 
 
 def room_master_model(room):
     return master_model_for(room_llm_provider(room))
+
+
+def room_nvidia_uses_hermes(room):
+    """Keep an accepted NVIDIA turn on its original transport across Studio changes."""
+    pc = _pc(room)
+    for run in ((pc.get("active_task") or {}).get("active_run"), pc.get("chat_run"), pc.get("specialist_run")):
+        if not run or run.get("provider") != "nvidia":
+            continue
+        if run.get("nvidia_transport") in ("direct", "hermes"):
+            return run["nvidia_transport"] == "hermes"
+        previous = run.get("worker_url")
+        if previous:
+            return previous != NVIDIA_BASE_URL and previous == _private_hermes_adapter_url(room)
+    prefs = getattr(room.store, "get_prefs", None)
+    return bool(prefs and prefs().get("nvidia_transport") == "hermes")
 
 
 def set_room_provider(room, provider, *, requested_model=None, previous_provider=None):
@@ -90,7 +110,9 @@ def set_room_provider(room, provider, *, requested_model=None, previous_provider
 
 def _worker_adapter_needs_sync(profile, provider):
     adapter = profile.get("adapter") or {}
-    if provider == "openrouter" and adapter.get("adapterType") != "process":
+    if provider in DIRECT_LLM_PROVIDERS and adapter.get("adapterType") != "process":
+        return True
+    if adapter and profile.get("provider") and profile["provider"] != provider:
         return True
     heartbeat = (adapter.get("runtimeConfig") or {}).get("heartbeat") or {}
     return bool(adapter) and heartbeat.get("wakeOnDemand") is not False
@@ -119,24 +141,28 @@ def _private_hermes_adapter_url(room):
 def _paperclip_client(room):
     pk, purl, _ = room.store.get_api_key("paperclip", "DEFAULT")
     base_url = _pc(room).get("base_url") or purl or "http://127.0.0.1:3100"
-    return PaperclipClient(base_url=base_url, api_key=pk, record_only=room_llm_provider(room) == "openrouter")
+    return PaperclipClient(base_url=base_url, api_key=pk, record_only=room_llm_provider(room) in DIRECT_LLM_PROVIDERS)
 
 
 def make_clients(room, *, paperclip_client=None, hermes_client=None):
     pc = _pc(room)
-    recording = room_llm_provider(room) == "openrouter"
+    provider = room_llm_provider(room)
     if paperclip_client is None:
         paperclip_client = _paperclip_client(room)
     elif isinstance(paperclip_client, PaperclipClient):
-        paperclip_client.record_only = recording
+        paperclip_client.record_only = provider in DIRECT_LLM_PROVIDERS
     if hermes_client is None:
-        if recording:
+        if provider == "openrouter":
             orkey, orurl, _ = room.store.get_api_key("openrouter", "DEFAULT")
             hermes_client = OpenRouterFreeClient(api_key=orkey, base_url=orurl or "https://openrouter.ai/api/v1")
+        elif provider == "nvidia" and not room_nvidia_uses_hermes(room):
+            nvidia_key, nvidia_url, _ = room.store.get_api_key("nvidia", "DEFAULT")
+            hermes_client = NvidiaNemotronClient(api_key=nvidia_key, base_url=nvidia_url or NVIDIA_BASE_URL)
         else:
             hk, hurl, _ = room.store.get_api_key("hermes", "DEFAULT")
             h_base = pc.get("hermes_url") or hurl or "http://127.0.0.1:8642"
-            hermes_client = HermesClient(base_url=h_base, api_key=hk)
+            client_type = NvidiaHermesClient if provider == "nvidia" else HermesClient
+            hermes_client = client_type(base_url=h_base, api_key=hk)
     for run in ((pc.get("active_task") or {}).get("active_run"), pc.get("chat_run"), pc.get("specialist_run")):
         if not run:
             continue
@@ -159,7 +185,7 @@ def bind_turn_profile(room, paperclip, worker, actor, model):
     def update(candidate):
         current = profile.get("adapter") or {}
         config = current.get("adapterConfig") or {}
-        if isinstance(worker, OpenRouterFreeClient):
+        if isinstance(worker, (OpenRouterFreeClient, NvidiaNemotronClient, NvidiaHermesClient)):
             adapter = recording_adapter_config(worker.base_url, candidate)
         else:
             if current.get("adapterType") != "hermes_gateway":
@@ -168,7 +194,7 @@ def bind_turn_profile(room, paperclip, worker, actor, model):
         if adapter == current and profile.get("model") == candidate:
             return
         wire = {**adapter, "adapterConfig": dict(adapter["adapterConfig"])}
-        if isinstance(worker, HermesClient) and worker.api_key:
+        if wire["adapterType"] == "hermes_gateway" and isinstance(worker, HermesClient) and worker.api_key:
             wire["adapterConfig"]["apiKey"] = worker.api_key
         spec = {**profile, **wire, "model": candidate, "room_id": room.id, "project_id": pc.get("project_id")}
         result = paperclip.sync_agent(pc.get("company_id"), spec)
@@ -177,7 +203,7 @@ def bind_turn_profile(room, paperclip, worker, actor, model):
         profile.update(model=candidate, adapter=adapter)
         room.save()
 
-    if isinstance(worker, OpenRouterFreeClient):
+    if isinstance(worker, (OpenRouterFreeClient, NvidiaNemotronClient)):
         worker.before_candidate = update
     elif isinstance(worker, HermesClient):
         update(model)
@@ -297,7 +323,8 @@ def record_run_cost(room, run_id, usage=None, *, model=""):
 def check_health(room, *, paperclip_client=None, hermes_client=None, required_model=None):
     pc = _pc(room)
     pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
-    result = {"paperclip": None, "hermes": None, "ok": False, "checked_at": int(time.time())}
+    result = {"paperclip": None, "hermes": None, "provider": room_llm_provider(room),
+              "ok": False, "checked_at": int(time.time())}
     try:
         result["paperclip"] = {"ok": True, "url": pclient.base_url, "data": pclient.health()}
     except PaperclipError as exc:
@@ -434,10 +461,14 @@ def configure_coordinator(room):
     check(room.engine() == "paperclip", "Selecciona una sala de Paperclip + Hermes.")
     pc = _pc(room)
     pclient, worker = make_clients(room)
-    hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
-    receipt = pclient.configure_dotchat_coordinator(company_id=pc.get("company_id", ""),
-                                                      hermes_url=_private_hermes_adapter_url(room), hermes_key=hk,
-                                                      model=room_master_model(room), worker_endpoint=worker.base_url)
+    provider = room_llm_provider(room)
+    gateway = {}
+    if provider not in DIRECT_LLM_PROVIDERS:
+        key, _, _ = room.store.get_api_key("hermes", "DEFAULT")
+        gateway = {"hermes_url": _private_hermes_adapter_url(room), "hermes_key": key}
+    receipt = pclient.configure_dotchat_coordinator(company_id=pc.get("company_id", ""), worker_provider=provider,
+                                                    model=room_master_model(room), worker_endpoint=worker.base_url,
+                                                    **gateway)
     pc["coordinator"] = receipt
     room.event("MASTER IA", f"Soy el agente principal de Paperclip. {receipt['assigned']} perfiles del equipo quedaron vinculados a la coordinación.",
                coordination=True, engine="paperclip")
@@ -565,11 +596,11 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
         model = route["primary_model"]
         policy = profile_policy(role_profile_id, role_kind=role_kind)
         runtime_instructions = _agent_instructions(role, responsibility, instructions, policy)
-        adapter_url = _private_hermes_adapter_url(room)
-        hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
-        if room_prov == "openrouter":
+        if room_prov in DIRECT_LLM_PROVIDERS:
             adapter_wire = recording_adapter_config(hclient.base_url, model)
         else:
+            adapter_url = _private_hermes_adapter_url(room)
+            hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
             adapter_wire = hermes_gateway_adapter_config(
                 adapter_url, model, policy, api_key=hk, paperclip_url=pclient.base_url,
                 instructions=runtime_instructions,
@@ -880,6 +911,9 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
         pc["specialist_run"] = {"name": name, "role": skill, "model": route["primary_model"], "provider": prov_label, "coordinator": coordinator,
                                 "reply": reply_to, "run_id": run_id, "avatar": avatar, "color": color,
                                 "member": existing.get("member_id")}
+        if room_prov == "nvidia":
+            pc["specialist_run"].update(nvidia_transport="hermes" if isinstance(hclient, NvidiaHermesClient) else "direct",
+                                        worker_url=hclient.base_url, paperclip_url=pclient.base_url)
         _notify(on_progress)
         try:
             if coordinator or visible or task_scope is False:
@@ -1043,7 +1077,6 @@ def _resolve_roles(pc, *, path="", goal=""):
 
 
 def _prototype_author(room, pc, pclient, hclient):
-    _ = hclient
     profiles = pc.get("agent_map") or {}
     for entry in profiles.values():
         if entry.get("role_kind") == "execute" and (entry.get("role_profile_id") or entry.get("profile_id")) in ("frontend", "prototype-web"):
@@ -1053,13 +1086,15 @@ def _prototype_author(room, pc, pclient, hclient):
     instructions = "Implementa un prototipo interactivo y usable en un HTML autónomo. Representa las hipótesis con datos de ejemplo; no añadas dependencias."
     room_prov = room_llm_provider(room)
     proto_model = select_route(provider=room_prov, phase="execute", profile="frontend", has_work_spec=True, paperclip_worker=True)["primary_model"]
-    hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
+    if room_prov in DIRECT_LLM_PROVIDERS:
+        adapter = recording_adapter_config(hclient.base_url, proto_model)
+    else:
+        key, _, _ = room.store.get_api_key("hermes", "DEFAULT")
+        adapter = hermes_gateway_adapter_config(_private_hermes_adapter_url(room), proto_model, policy,
+                                                api_key=key, paperclip_url=pclient.base_url, instructions=instructions)
     spec = dict(profile_id=profile, role_profile_id="frontend", name="Vega Web", role="Prototipado web", role_kind="execute",
                 room_id=room.id, project_id=pc["project_id"], provider=room_prov, model=proto_model, requested_model="auto",
-                responsibility=instructions, skills=["frontend"],
-                **(recording_adapter_config(hclient.base_url, proto_model) if room_prov == "openrouter" else
-                   hermes_gateway_adapter_config(_private_hermes_adapter_url(room), proto_model, policy,
-                                                 api_key=hk, paperclip_url=pclient.base_url, instructions=instructions)))
+                responsibility=instructions, skills=["frontend"], **adapter)
     synced = pclient.sync_agent(pc.get("company_id", ""), spec)
     entry = {**{k: spec[k] for k in ("profile_id", "role_profile_id", "role_kind", "name", "role", "provider", "model", "requested_model", "responsibility", "skills")},
              "agent_id": synced["agent_id"], "pinned": True, "instructions": instructions, "policy": policy,
@@ -1864,6 +1899,10 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
         policy = profile_policy(actor["profile_id"], phase, allowed_paths=task["allowed_paths"])
         run_id = f"run-{task['issue_id']}-{phase}-{uid()[:8]}"
         idem_key = f"turn:{run_id}"
+        worker_label = getattr(hclient, "provider_label", None)
+        provider = worker_label if worker_label in DIRECT_LLM_PROVIDERS else room_llm_provider(room)
+        if worker_label == "hermes":
+            provider = "openai"
 
         task["attempts"] = int(task.get("attempts") or 0) + 1
         task["active_run"] = {
@@ -1873,13 +1912,14 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             "actor_name": actor["name"],
             "sha": task["head_sha"],
             "idempotency_key": idem_key,
-            "provider": ("openrouter" if isinstance(hclient, OpenRouterFreeClient)
-                         else "openai" if isinstance(hclient, HermesClient) else room_llm_provider(room)),
+            "provider": provider,
             "worker_url": getattr(hclient, "base_url", ""),
             "paperclip_url": getattr(pclient, "base_url", ""),
             "state": "preparing",
             "started_at": int(time.time()),
         }
+        if task["active_run"]["provider"] == "nvidia":
+            task["active_run"]["nvidia_transport"] = "hermes" if isinstance(hclient, NvidiaHermesClient) else "direct"
         _note_attempt(task, task["active_run"])
         task["state"] = "running"
         task["last_error"] = ""
@@ -3144,6 +3184,7 @@ def status_view(room, *, config=None, files=None):
     return {
         "engine": room.engine(),
         "llm_provider": room_llm_provider(room),
+        "nvidia_transport": "hermes" if room_nvidia_uses_hermes(room) else "direct",
         "can_switch_engine": ok_switch,
         "switch_block_reason": switch_reason,
         "base_url": pc.get("base_url", "http://127.0.0.1:3100"),

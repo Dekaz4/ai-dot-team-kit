@@ -131,10 +131,15 @@ def _local_port(url, default_port):
     return None
 
 
-def _launch(name, args, home, log_dir):
+def _launch(name, args, home, log_dir, *, nvidia_api_key=None):
     log_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     flags = ({"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
              if os.name == "nt" else {"start_new_session": True})
+    if name == "hermes" and nvidia_api_key:
+        flags["env"] = {**os.environ, "NVIDIA_API_KEY": nvidia_api_key}
+    elif name == "paperclip" and "NVIDIA_API_KEY" in os.environ:
+        flags["env"] = os.environ.copy()
+        del flags["env"]["NVIDIA_API_KEY"]
     with (log_dir / (name + ".log")).open("ab") as log:
         log.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Dot Chat inicia {name}\n".encode())
         log.flush()
@@ -142,7 +147,7 @@ def _launch(name, args, home, log_dir):
                                 close_fds=True, **flags)
 
 
-def _launch_once(name, port, args, home, logs, *, child_exited):
+def _launch_once(name, port, args, home, logs, *, child_exited, nvidia_api_key=None):
     """Coordinate separate desktop and --services-only processes during cold startup."""
     logs.mkdir(parents=True, mode=0o700, exist_ok=True)
     with (logs / f"{name}-{port}.startup").open("a+b") as lease:
@@ -165,7 +170,8 @@ def _launch_once(name, port, args, home, logs, *, child_exited):
                 last_start = 0
             if 0 <= time.time() - last_start < 180:
                 return None
-        child = _launch(name, args, home, logs)
+        options = {"nvidia_api_key": nvidia_api_key} if nvidia_api_key else {}
+        child = _launch(name, args, home, logs, **options)
         lease.seek(0)
         lease.truncate()
         lease.write(str(time.time()).encode("ascii"))
@@ -182,7 +188,8 @@ def _note(log_dir, service, detail):
         pass
 
 
-def ensure_local_services(paperclip_url="http://127.0.0.1:3100", hermes_url="http://127.0.0.1:8642", *, log_dir=None):
+def ensure_local_services(paperclip_url="http://127.0.0.1:3100", hermes_url="http://127.0.0.1:8642",
+                          *, log_dir=None, nvidia_api_key=None):
     """Start configured loopback services. Never replace a running instance."""
     home = Path.home()
     logs = Path(log_dir) if log_dir is not None else home / ".dotchat" / "services"
@@ -227,7 +234,8 @@ def ensure_local_services(paperclip_url="http://127.0.0.1:3100", hermes_url="htt
                 _note(logs, name, "No se encontró el ejecutable instalado.")
                 continue
             try:
-                launched = _launch_once(name, port, args, home, logs, child_exited=child is not None)
+                options = {"nvidia_api_key": nvidia_api_key} if name == "hermes" and nvidia_api_key else {}
+                launched = _launch_once(name, port, args, home, logs, child_exited=child is not None, **options)
                 if launched is not None:
                     _STARTING[endpoint] = launched
                     started.append(name)

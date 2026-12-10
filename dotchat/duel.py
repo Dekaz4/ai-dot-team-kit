@@ -254,6 +254,9 @@ def run_duel(room, *, prompt="", path="", extra_paths=None, duel_offer=None, mes
                 file_blocks.append(workspec.slice_file_for_executor(ap, raw_c, work_spec=spec, query_text=opt["approach"]))
 
             room_prov = engine.room_llm_provider(room)
+            provider_label = getattr(hclient, "provider_label", None)
+            if not isinstance(provider_label, str) or not provider_label:
+                provider_label = "hermes" if room_prov == "openai" else room_prov
             route = select_route(
                 provider=room_prov,
                 phase="execute",
@@ -384,7 +387,7 @@ def run_duel(room, *, prompt="", path="", extra_paths=None, duel_offer=None, mes
                     avatar=av,
                     color=col,
                     profile=role_label,
-                    provider=(getattr(hclient, "provider_label", None) if isinstance(getattr(hclient, "provider_label", None), str) else ("openrouter" if room_prov == "openrouter" else "hermes")),
+                    provider=provider_label,
                     model=model_used,
                     revision=applied["sha"],
                 )

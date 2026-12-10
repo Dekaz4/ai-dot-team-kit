@@ -5,6 +5,10 @@ reasoning effort and completion limit without an extra model call.
 """
 import re
 
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3-super-120b-a12b"
+NVIDIA_NANO_MODEL = "nvidia/nemotron-3-nano-30b-a3b"
+
 ROLE_POLICIES = {
     "frontend": {
         "title": "Frontend & UX",
@@ -123,6 +127,14 @@ MODEL_PRICING_PER_1M = {
 
 # Ordered fallbacks for accounts that lack access to a preferred model.
 PROVIDER_TIER_MODELS = {
+    "nvidia": {
+        "nano": [NVIDIA_NANO_MODEL],
+        "discovery": [NVIDIA_DEFAULT_MODEL],
+        "worker": [NVIDIA_DEFAULT_MODEL],
+        "mini": [NVIDIA_DEFAULT_MODEL],
+        "reasoning": [NVIDIA_DEFAULT_MODEL],
+        "flagship": [NVIDIA_DEFAULT_MODEL],
+    },
     "openai": {
         "nano": ["gpt-6-luna", "gpt-5-nano", "gpt-5-mini"],
         "worker": ["gpt-6-luna", "gpt-5-mini", "gpt-6.2-sol"],
@@ -211,6 +223,11 @@ _TECH_CODE_RE = re.compile(
 )
 
 
+def is_nvidia_nemotron_model(model):
+    """Direct NVIDIA model IDs exclude OpenRouter variants such as :free."""
+    return isinstance(model, str) and bool(re.fullmatch(r"nvidia/[a-z0-9._-]*nemotron[a-z0-9._-]*", model))
+
+
 def master_model_for(provider):
     """Return the flagship architect model for MASTER IA in the selected studio mode."""
     p = (provider or "openai").strip().lower()
@@ -269,9 +286,9 @@ def role_policy(profile):
 
 
 def consultation_output_cap(provider, step, candidate_count=0):
-    if provider == "openai" and candidate_count > 1:
+    if provider in ("openai", "nvidia") and candidate_count > 1:
         return (1050, 2000, 1200)[min(2, step)]
-    caps = (430, 2000, 850) if provider == "openai" else (320, 650, 400)
+    caps = (430, 2000, 850) if provider in ("openai", "nvidia") else (320, 650, 400)
     return caps[min(2, step)]
 
 
@@ -351,11 +368,13 @@ def select_route(
     eff_provider = "openrouter" if provider == "free" else provider
     requested = str(requested_model or "").strip().lower()
     free_model = requested.endswith(":free") or requested == "openrouter/free"
-    if paperclip_worker and ((eff_provider == "openai" and free_model) or
-                             (eff_provider == "openrouter" and not free_model)):
+    direct_nemotron = is_nvidia_nemotron_model(requested)
+    if ((eff_provider == "nvidia" and not direct_nemotron)
+            or paperclip_worker and ((eff_provider == "openai" and (free_model or direct_nemotron)) or
+                                     (eff_provider == "openrouter" and not free_model))):
         is_auto = True
-    is_openai = eff_provider == "openai"
-    is_cascade_provider = eff_provider in ("openai", "openrouter")
+    is_cascade_provider = eff_provider in ("openai", "openrouter", "nvidia")
+    project_aware = eff_provider in ("openai", "nvidia")
 
     # 1. Determine functional tier & token budget
     if consult_step is not None:
@@ -369,7 +388,7 @@ def select_route(
             tier, effort, hist, reason = ("mini", "low", 5, "Auto · síntesis del análisis") if (
                 is_cascade_provider and advanced
             ) else ("nano", "minimal", 5, "Auto · síntesis breve")
-        if is_openai and candidate_count > 1:
+        if project_aware and candidate_count > 1:
             if consult_step == 1 and (advanced or project_risk == "high" or project_complexity == "high"):
                 tier, effort, reason = "reasoning", "medium", "Auto · revisión de prioridades y riesgos"
             else:
@@ -387,7 +406,7 @@ def select_route(
             else:
                 tier, cap, effort, hist, reason = "flagship", 4096, "medium", 12, "Cascada · rescate flagship tras 2 fallos"
         else:
-            complex_edit = advanced if is_openai else rejections > 0 or source_len > 16000
+            complex_edit = advanced if project_aware else rejections > 0 or source_len > 16000
             if complex_edit:
                 tier, cap, effort, hist, reason = "flagship", 4096, "medium", 14, "Auto · entrega compleja"
             else:
@@ -405,12 +424,12 @@ def select_route(
             else:
                 tier, cap, effort, hist, reason = "worker", 1500, "low", 6, "Semáforo QA · riesgo normal"
         else:
-            complex_review = advanced if is_openai else diff_len > 2800 or rejections > 0 or profile in ("security", "architecture")
+            complex_review = advanced if project_aware else diff_len > 2800 or rejections > 0 or profile in ("security", "architecture")
             if complex_review:
                 tier, cap, effort, hist, reason = "reasoning", 2200, "medium", 10, "Auto · auditoría QA"
             else:
                 tier, cap, effort, hist, reason = "mini", 1500, "low", 8, "Auto · revisión diff"
-    elif phase == "discovery" and eff_provider == "openrouter":
+    elif phase == "discovery" and eff_provider in ("openrouter", "nvidia"):
         tier, cap, effort, hist, reason = "discovery", 1600, "low", 3, "Diagnóstico breve con evidencia y propuesta JSON"
     elif phase in ("advice", "discovery") and is_cascade_provider:
         if paperclip_worker and advanced and profile in ("architecture", "security", "review"):
@@ -439,7 +458,7 @@ def select_route(
                 tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_cascade_provider) else "mini"), 1100, "low", 10, "Auto · tarea técnica"
         else:
             # Short, conversational, greeting, status check, or coordination
-            tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and is_cascade_provider) else "nano"), 550, "minimal", 6, "Auto · charla ligera"
+            tier, cap, effort, hist, reason = ("worker" if (paperclip_worker and eff_provider in ("openai", "openrouter")) else "nano"), 550, "minimal", 6, "Auto · charla ligera"
 
     # Reasoning and visible text share the response allowance. Leave room for
     # the patch on small budgets instead of raising the user's output ceiling.

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from dotchat import local_services, paperclip_engine, ui, webapp
+from dotchat import local_services, paperclip_engine, store, ui, webapp
 from dotchat.store import StoreDB
 from tests.test_paperclip_hermes import _init_git_repo
 
@@ -102,6 +102,37 @@ class LocalServiceStartup(unittest.TestCase):
             self.assertEqual(log, self.log_dir / f"{name}.log")
             self.assertIn(b"mock service output", log.read_bytes())
 
+    def test_nvidia_key_is_only_in_new_local_hermes_environment(self):
+        stored = "test-nvidia-stored"
+        inherited = "test-nvidia-inherited"
+        seen = {}
+
+        def capture(argv, **kwargs):
+            name = "paperclip" if Path(argv[0]) == self.node else "hermes"
+            seen[name] = kwargs.get("env", os.environ).get("NVIDIA_API_KEY")
+            self.assertNotIn(stored, " ".join(argv))
+            return Mock(poll=Mock(return_value=None))
+
+        with patch.dict(os.environ, {"NVIDIA_API_KEY": inherited}), \
+                patch.object(local_services, "_port_open", return_value=False), \
+                patch.object(local_services.subprocess, "Popen", side_effect=capture):
+            result = local_services.ensure_local_services(log_dir=self.log_dir, nvidia_api_key=stored)
+            self.assertCountEqual(result, ["paperclip", "hermes"])
+            self.assertEqual(os.environ["NVIDIA_API_KEY"], inherited)
+            self.assertEqual(seen, {"paperclip": None, "hermes": stored})
+            self.assertEqual(local_services.ensure_local_services(log_dir=self.log_dir, nvidia_api_key="new-key"), [])
+        for path in self.log_dir.iterdir():
+            contents = path.read_bytes()
+            self.assertNotIn(stored.encode(), contents)
+            self.assertNotIn(inherited.encode(), contents)
+        with patch.dict(local_services._STARTING, clear=True), \
+                patch.object(local_services, "_port_open", return_value=True), \
+                patch.object(local_services.subprocess, "Popen") as start:
+            for url in ("http://127.0.0.1:8642", "https://gateway.example"):
+                self.assertEqual(local_services.ensure_local_services(
+                    paperclip_url="", hermes_url=url, log_dir=self.log_dir, nvidia_api_key=stored), [])
+            start.assert_not_called()
+
     def test_waits_for_windows_refusal_instead_of_giving_up_in_400_ms(self):
         def delayed_refusal(address, *, timeout):
             self.assertEqual(address, ("127.0.0.1", 8642))
@@ -159,6 +190,28 @@ class LocalServiceStartup(unittest.TestCase):
         start.assert_called_once_with(log_dir=data_dir / "services")
         open_chat.assert_not_called()
         show_error.assert_not_called()
+
+    def test_headless_launcher_reads_only_the_selected_nvidia_gateway_key(self):
+        data_dir = self.home / "chat data"
+        db = StoreDB(data_dir)
+        self.addCleanup(db.close)
+        db.set_api_key("nvidia", "stored-gateway-key")
+        db.set_api_key("openai", "unrelated-key")
+        argv = ["--services-only", "--data", str(data_dir)]
+        for provider, transport in (("nvidia", "direct"), ("openai", "hermes"), ("nvidia", "hermes")):
+            with self.subTest(provider=provider, transport=transport):
+                db.set_prefs(default_provider=provider, nvidia_transport=transport)
+                with patch.object(local_services, "ensure_local_services") as start, \
+                        patch.object(ui, "StoreDB") as desktop, \
+                        patch.object(store, "unprotect_text", wraps=store.unprotect_text) as decrypt:
+                    self.assertEqual(ui.main(argv), 0)
+                    desktop.assert_not_called()
+                    if provider == "nvidia" and transport == "hermes":
+                        start.assert_called_once_with(log_dir=data_dir / "services", nvidia_api_key="stored-gateway-key")
+                        decrypt.assert_called_once()
+                    else:
+                        start.assert_called_once_with(log_dir=data_dir / "services")
+                        decrypt.assert_not_called()
 
     def test_second_launcher_reuses_child_before_it_binds_the_port(self):
         with patch.object(local_services, "_port_open", return_value=False), \

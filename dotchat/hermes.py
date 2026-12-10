@@ -1,5 +1,6 @@
 """Private Hermes Agent Gateway client with strict per-run isolation and local DotKit validation."""
 import hashlib
+import ipaddress
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 import json
@@ -14,6 +15,7 @@ import urllib.request
 
 from dotkit.validators import apply_isolated_patch, run_isolated_tests, run_smoke_checks, valid_scope_path
 from .providers import NoRedirect, validate_service_url
+from .router import NVIDIA_DEFAULT_MODEL, NVIDIA_NANO_MODEL, is_nvidia_nemotron_model
 
 _MODELS_CACHE = {}
 _MODELS_CACHE_TTL = 60.0
@@ -34,14 +36,16 @@ def validate_private_hermes_url(url):
     """Hermes must remain private (loopback or private RFC1918/container network)."""
     clean = validate_service_url(url, allow_private_http=True)
     host = (urlparse(clean).hostname or "").lower()
-    is_private = (
-        host in ("127.0.0.1", "localhost", "::1")
-        or host.startswith("10.")
-        or host.startswith("192.168.")
-        or bool(re.fullmatch(r"172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+", host))
-        or host.endswith(".internal")
-        or host.endswith(".local")
-    )
+    is_private = host == "localhost" or host.endswith((".internal", ".local"))
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        is_private = address.is_loopback or any(
+            address in ipaddress.ip_network(block)
+            for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+        )
     if not is_private:
         raise HermesError("invalid", "Hermes Gateway debe permanecer en red privada o localhost, nunca expuesto en Internet.")
     return clean
@@ -134,7 +138,7 @@ def _opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
-def _read_completion_stream(response, run_id, model, on_delta):
+def _read_completion_stream(response, run_id, model, on_delta, *, check_event=None):
     parts, usage = [], {}
     finish = None
     try:
@@ -150,6 +154,8 @@ def _read_completion_stream(response, run_id, model, on_delta):
             event = json.loads(data)
             if not isinstance(event, dict):
                 raise HermesError("truncated", "Paquete de streaming no válido.", run_id=run_id, partial_usage=usage)
+            if check_event:
+                check_event(event, run_id, model)
             if event.get("error"):
                 error = event["error"]
                 code = str(error.get("code") or "") if isinstance(error, dict) else ""
@@ -188,6 +194,7 @@ def _read_completion_stream(response, run_id, model, on_delta):
 class HermesClient:
     """HTTP client for Hermes Agent API server (health, capabilities, models, per-run executions)."""
     provider_label = "hermes"
+    requested_provider = ""
 
     def __init__(self, base_url="http://127.0.0.1:8642", api_key="", timeout=30.0):
         self.base_url = validate_private_hermes_url(base_url)
@@ -325,6 +332,9 @@ class HermesClient:
             pass
         return effective
 
+    def _model_fields(self, model):
+        return {"model": model, "provider": self.requested_provider} if self.requested_provider else {"model": model}
+
     def start_run(self, run_id, model, messages, policy, *, max_tokens=1500, idempotency_key=None, reasoning_effort=None, metadata=None):
         """Launch an isolated per-run execution on Hermes Gateway (native /v1/runs + chat/completions fallback)."""
         if not isinstance(policy, dict) or policy.get("session_key_strategy") != "run":
@@ -342,7 +352,7 @@ class HermesClient:
 
         payload = {
             "run_id": run_id,
-            "model": effective_model,
+            **self._model_fields(effective_model),
             "input": combined_input,
             "messages": messages,
             "max_tokens": int(max_tokens),
@@ -375,7 +385,7 @@ class HermesClient:
         idem = str(idempotency_key or run_id)
         model = self._resolve_available_model(model)
         payload = {
-            "model": model,
+            **self._model_fields(model),
             "messages": messages,
             "max_tokens": int(max_tokens),
         }
@@ -398,7 +408,7 @@ class HermesClient:
             # Compat fallback for servers without /v1/chat/completions.
             run_payload = {
                 "run_id": run_id,
-                "model": model,
+                **self._model_fields(model),
                 "input": "\n\n".join(f"[{str((m or {}).get('role','user')).upper()}]\n{(m or {}).get('content','')}" for m in (messages or [])).strip(),
                 "messages": messages,
                 "max_tokens": int(max_tokens),
@@ -448,17 +458,18 @@ class HermesClient:
         req = urllib.request.Request(self.base_url + "/v1/chat/completions", data=json.dumps(stream_payload).encode("utf-8"), method="POST")
         req.add_header("Content-Type", "application/json")
         req.add_header("Accept", "text/event-stream")
-        req.add_header("Idempotency-Key", str(idempotency_key))
-        if self.api_key:
-            req.add_header("Authorization", f"Bearer {self.api_key}")
+        for key, value in self._headers(run_id=run_id, idempotency_key=idempotency_key).items():
+            if key != "Accept":
+                req.add_header(key, value)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _opener().open(req, timeout=self.timeout) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "text/event-stream" not in ctype:
                     raw = resp.read().decode("utf-8", "replace")
                     data = json.loads(raw) if raw.strip() else {}
                     return self._normalize_chat_response(data, run_id, fallback_model)
-                return _read_completion_stream(resp, run_id, fallback_model, on_delta)
+                return _read_completion_stream(resp, run_id, fallback_model, on_delta,
+                                               check_event=getattr(self, "_check_runtime", None))
         except urllib.error.HTTPError as exc:
             code = exc.code
             try:
@@ -510,6 +521,84 @@ class HermesClient:
             idempotency_key=f"cancel:{run_id}",
         )
         return self._normalize_run_response(resp, fallback_run_id=run_id)
+
+
+class NvidiaHermesClient(HermesClient):
+    """Route Nemotron turns through a private Hermes Agent using its NVIDIA credentials."""
+
+    provider_label = "nvidia"
+    requested_provider = "nvidia"
+
+    def _configured_inventory(self, *, force=False):
+        now = time.monotonic()
+        if not force and getattr(self, "_inventory_expires", 0) > now:
+            return self._inventory
+        caps = self.capabilities()
+        endpoints, features = caps.get("endpoints"), caps.get("features")
+        endpoint = endpoints.get("model_options") if isinstance(endpoints, dict) else None
+        if (caps.get("object") != "hermes.api_server.capabilities" or caps.get("platform") != "hermes-agent"
+                or not isinstance(features, dict) or features.get("model_options") is not True
+                or not isinstance(endpoint, dict)
+                or endpoint.get("method") != "GET" or endpoint.get("path") != "/api/model/options"):
+            raise HermesError("invalid", "El gateway no anuncia el catálogo de proveedores de Hermes Agent.")
+        data = self._request_json("GET", "/api/model/options?include_unconfigured=false&refresh=false")
+        provider = next((p for p in (data.get("providers") or []) if isinstance(p, dict)
+                         and p.get("slug") == "nvidia" and not p.get("is_user_defined")), None)
+        if not provider:
+            raise HermesError("auth", "Configura NVIDIA_API_KEY en el perfil de Hermes que ejecuta el gateway.")
+        # Hermes' picker can use a capped static catalogue even for authenticated providers.
+        # The gateway accepts explicit NVIDIA IDs beyond the picker snapshot.
+        listed = provider.get("models") or []
+        names = list(dict.fromkeys([NVIDIA_DEFAULT_MODEL, NVIDIA_NANO_MODEL,
+                                    *(name for name in listed if is_nvidia_nemotron_model(name))]))
+        self._inventory = caps, names
+        self._inventory_expires = now + _MODELS_CACHE_TTL
+        return self._inventory
+
+    def models(self, *, force=False):
+        _, names = self._configured_inventory(force=force)
+        return list(names)
+
+    def _resolve_available_model(self, model):
+        if model not in self.models():
+            raise HermesError("invalid", f"El modelo '{model}' no está disponible en NVIDIA a través de Hermes.")
+        return model
+
+    def verify(self, *, required_model=None, required_tools=None):
+        health = self.health()
+        caps, names = self._configured_inventory(force=True)
+        if required_model and required_model != "auto":
+            self._resolve_available_model(required_model)
+        if required_tools and not set(required_tools).issubset(caps.get("tools") or []):
+            raise HermesError("invalid", "Hermes no anuncia las herramientas requeridas para el turno.")
+        return {"ok": True, "base_url": self.base_url, "provider": "nvidia", "transport": "hermes",
+                "health": health, "capabilities": caps, "models": list(names),
+                "session_key_strategy": "run", "kanban_disabled": True}
+
+    @staticmethod
+    def _check_runtime(data, run_id, expected_model=""):
+        runtime = data.get("runtime") or {}
+        if not isinstance(runtime, dict):
+            raise HermesError("invalid", "Hermes devolvió un identificador de proveedor ilegible.", run_id=run_id)
+        requested = runtime.get("requested") or {}
+        if not expected_model and isinstance(requested, dict):
+            expected_model = requested.get("model")
+        provider = runtime.get("provider") or data.get("provider")
+        model = runtime.get("model") or data.get("model")
+        if (provider and provider != "nvidia"
+                or model and not is_nvidia_nemotron_model(model)
+                or expected_model and model and model != expected_model
+                or "fallback" in str(data.get("kind") or "").lower()):
+            raise HermesError("provider_mismatch", "Hermes informó de una ruta distinta de NVIDIA Nemotron.",
+                              run_id=run_id)
+
+    def _normalize_run_response(self, resp, fallback_run_id="", fallback_model=""):
+        self._check_runtime(resp, fallback_run_id, fallback_model)
+        return super()._normalize_run_response(resp, fallback_run_id, fallback_model)
+
+    def _normalize_chat_response(self, resp, run_id, model):
+        self._check_runtime(resp, run_id, model)
+        return super()._normalize_chat_response(resp, run_id, model)
 
 
 _OR_FREE_CACHE = {}

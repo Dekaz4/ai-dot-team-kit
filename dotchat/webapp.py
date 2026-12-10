@@ -22,7 +22,8 @@ from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
 from .store import AGENT_TEMPLATES, StoreDB, check, safe
 from . import automation, backup, chat_dialogue, dialogue_runner, dot_link, github, local_services, paperclip_engine, personal_dot, preview, teams
-from .hermes import HermesClient, HermesError, OpenRouterFreeClient
+from .hermes import HermesClient, HermesError, NvidiaHermesClient, OpenRouterFreeClient
+from .nvidia import NvidiaNemotronClient, NVIDIA_BASE_URL
 from .paperclip import PaperclipClient, PaperclipError
 from .web_assets import static_resource
 
@@ -184,15 +185,28 @@ class ChatBackend:
         hkey, hurl, _ = self.db.get_api_key("hermes", "DEFAULT")
         purl = configured_paperclip_url or "http://127.0.0.1:3100"
         hurl = hurl or "http://127.0.0.1:8642"
-        endpoints = {(pc.get("base_url") or purl,
-                      (pc.get("hermes_url") or hurl) if paperclip_engine.room_llm_provider(room) != "openrouter" else "")
-                     for room in self.db.rooms.values() if room.engine() == "paperclip"
-                     for pc in (room.d.get("paperclip") or {},)}
+        endpoints = set()
+        nvidia_gateways = set()
+        for room in self.db.rooms.values():
+            if room.engine() != "paperclip":
+                continue
+            pc = room.d.get("paperclip") or {}
+            mode = paperclip_engine.room_llm_provider(room)
+            nvidia_gateway = mode == "nvidia" and paperclip_engine.room_nvidia_uses_hermes(room)
+            gateway_url = (pc.get("hermes_url") or hurl) if mode == "openai" or nvidia_gateway else ""
+            if nvidia_gateway:
+                nvidia_gateways.add(gateway_url)
+            endpoints.add((pc.get("base_url") or purl, gateway_url))
         if not endpoints and (configured_paperclip_url or hkey):
             endpoints.add((purl, hurl))
         for pair in endpoints:
+            options = {"log_dir": self.db.home / "services"}
+            if pair[1] in nvidia_gateways:
+                key, _, _ = self.db.get_api_key("nvidia", "DEFAULT")
+                if key:
+                    options["nvidia_api_key"] = key
             threading.Thread(target=local_services.ensure_local_services, args=pair,
-                             kwargs={"log_dir": self.db.home / "services"}, daemon=True).start()
+                             kwargs=options, daemon=True).start()
 
     def _service_turn(self, room, mode):
         pc = room.d.get("paperclip") or {}
@@ -247,13 +261,17 @@ class ChatBackend:
                         self._close_unused_service_waits(room, turn)
                         return True  # Reconciliation records the mismatch without sending credentials.
                     raise
-                worker_name = "OpenRouter" if worker.provider_label == "openrouter" else "Hermes"
-                local_recovery = mode == "poll" and (worker_name == "OpenRouter" or run.get("state") == "preparing")
+                worker_names = {"openrouter": "OpenRouter", "nvidia": "NVIDIA Nemotron"}
+                worker_name = worker_names.get(worker.provider_label, "Hermes")
+                local_recovery = mode == "poll" and (worker.provider_label == "openrouter"
+                                                     or isinstance(worker, NvidiaNemotronClient)
+                                                     or run.get("state") == "preparing")
                 services = [("Paperclip", paperclip, paperclip.health)]
                 if mode != "sync" and not local_recovery:
                     services.append((worker_name, worker, worker.verify))
                 summary = self._service_status.setdefault(room.id, {})
-                summary.pop("Hermes" if worker_name == "OpenRouter" else "OpenRouter", None)
+                for other in {"Hermes", *worker_names.values()} - {worker_name}:
+                    summary.pop(other, None)
             for name, client, probe in services:
                 client.timeout = min(client.timeout, 5)
                 result, delay = self._service_readiness.probe(name, client, probe)
@@ -1587,7 +1605,15 @@ def make_handler(backend, html_renderer):
                     model = (body.get("model") or "").strip()
                     saved_env = {}
                     with backend.lock:
-                        if prov == "openrouter":
+                        if prov == "nvidia" and body.get("nvidia_transport", backend.db.get_prefs().get("nvidia_transport", "direct")) == "hermes":
+                            hk, hurl, _ = backend.db.get_api_key("hermes", "DEFAULT")
+                            selected = backend.db.rooms.get(body.get("room_id") or backend.active_room_id)
+                            pc = (selected.d.get("paperclip") or {}) if selected else {}
+                            nvidia_client = NvidiaHermesClient(pc.get("hermes_url") or hurl or "http://127.0.0.1:8642", hk, timeout=6)
+                        elif prov == "nvidia":
+                            saved_key, _, _ = backend.db.get_api_key(prov, alias)
+                            nvidia_client = NvidiaNemotronClient(typed_key or saved_key, custom_url or NVIDIA_BASE_URL, timeout=6)
+                        elif prov == "openrouter":
                             saved_key, saved_url, key_source = backend.db.get_api_key(prov, alias)
                             typed_key = typed_key or saved_key
                             custom_url = custom_url or saved_url
@@ -1596,6 +1622,16 @@ def make_handler(backend, html_renderer):
                             custom_url = custom_url or saved_url
                         elif prov == "free":
                             saved_env = backend.db.build_provider_env({"provider": "free", "alias": "DEFAULT"})
+                    if prov == "nvidia":
+                        try:
+                            info = nvidia_client.verify(required_model=None if model.lower() in ("auto", "smart", "") else model)
+                            via_gateway = isinstance(nvidia_client, NvidiaHermesClient)
+                            reply = ("Hermes tiene NVIDIA configurado para este gateway." if via_gateway
+                                     else "Catálogo de NVIDIA accesible con la clave indicada.")
+                            return self._json({"ok": True, "provider": "nvidia", "models": info.get("models", []),
+                                               "reply": reply, "detail": reply})
+                        except HermesError as exc:
+                            return self._json({"ok": False, "error": str(exc)})
                     if prov == "openrouter":
                         client = OpenRouterFreeClient(typed_key, custom_url or "https://openrouter.ai/api/v1", timeout=6)
                         status = client.connection_status(required_model=None if model.lower() in ("auto", "smart", "") else model)
@@ -1644,19 +1680,24 @@ def make_handler(backend, html_renderer):
                         return self._json(backend.bootstrap(room.id))
 
                     if p == "/api/prefs":
-                        was_delegated = backend.db.get_prefs().get("delegated") is True
+                        old_prefs = backend.db.get_prefs()
+                        was_delegated = old_prefs.get("delegated") is True
                         previous_modes = {rm.id: paperclip_engine.room_llm_provider(rm) for rm in backend.db.rooms.values()
-                                          if "default_provider" in body and rm.engine() == "paperclip"}
+                                          if rm.engine() == "paperclip"}
                         prefs = backend.db.set_prefs(**body)
-                        if "default_provider" in body and prefs.get("default_provider") in ("openai", "openrouter", "free"):
-                            target_llm = "openrouter" if prefs["default_provider"] in ("openrouter", "free") else "openai"
-                            for rm in backend.db.rooms.values():
-                                if rm.engine() == "paperclip":
-                                    pc_rm = rm.d.setdefault("paperclip", {})
-                                    if pc_rm.get("llm_provider") != target_llm:
-                                        paperclip_engine.set_room_provider(rm, target_llm, previous_provider=previous_modes[rm.id])
-                                        if rm.engine_idle_check()[0]:
-                                            backend._drive_paperclip_async(rm, mode="sync")
+                        transport_changed = old_prefs.get("nvidia_transport", "direct") != prefs.get("nvidia_transport", "direct")
+                        new_default = prefs.get("default_provider") if "default_provider" in body else None
+                        change_all = new_default in ("openai", "openrouter", "free", "nvidia")
+                        for rid, previous in previous_modes.items():
+                            rm = backend.db.rooms[rid]
+                            configured = (rm.d.get("paperclip") or {}).get("llm_provider") or previous
+                            target = ("openrouter" if new_default == "free" else new_default) if change_all else configured
+                            if configured != target or (target == "nvidia" and transport_changed):
+                                paperclip_engine.set_room_provider(rm, target, previous_provider=previous)
+                                if rm.engine_idle_check()[0]:
+                                    backend._drive_paperclip_async(rm, mode="sync")
+                        if transport_changed and prefs.get("nvidia_transport") == "hermes":
+                            backend._maybe_autostart_services()
                         current = backend.db.rooms.get(body.get("room_id"))
                         if current and not was_delegated and prefs["delegated"] is True:
                             automation.accept_pending(current)
@@ -1672,28 +1713,39 @@ def make_handler(backend, html_renderer):
                     if p == "/api/agents/apply-all":
                         prov = (body.get("provider") or "openai").strip().lower()
                         mod = (body.get("model") or "auto").strip() or "auto"
+                        nvidia_transport = body.get("nvidia_transport", backend.db.get_prefs().get("nvidia_transport", "direct"))
                         previous_modes = {rm.id: paperclip_engine.room_llm_provider(rm) for rm in backend.db.rooms.values()
                                           if rm.engine() == "paperclip"}
                         if prov in ("openrouter", "free"):
                             orkey, _, _ = backend.db.get_api_key("openrouter", "DEFAULT")
                             check(bool(orkey), "Guarda primero tu clave gratuita de OpenRouter más abajo (es gratis, sin tarjeta) y vuelve a pulsar el botón.")
                             target_prov = "openrouter"
+                        elif prov == "nvidia":
+                            check(nvidia_transport in ("direct", "hermes"), "Elige la API de NVIDIA o Hermes Agent.")
+                            if nvidia_transport == "direct":
+                                check(bool(backend.db.get_api_key("nvidia", "DEFAULT")[0]),
+                                      "Guarda la clave de NVIDIA en Conexiones o elige Hermes Agent si ya la tienes configurada allí.")
+                            target_prov = "nvidia"
                         else:
                             target_prov = prov
                         count = backend.db.apply_provider_to_all(target_prov, mod)
                         if target_prov == "openrouter":
                             backend.db.set_prefs(default_provider="openrouter", free_primary="openrouter")
+                        elif target_prov == "nvidia":
+                            backend.db.set_prefs(default_provider="nvidia", nvidia_transport=nvidia_transport)
                         elif target_prov == "openai":
                             backend.db.set_prefs(default_provider="openai")
                         reconfigured_rooms = 0
                         for r_id, rm in backend.db.rooms.items():
                             if rm.engine() == "paperclip":
-                                paperclip_engine.set_room_provider(rm, "openrouter" if target_prov == "openrouter" else "openai",
+                                paperclip_engine.set_room_provider(rm, target_prov if target_prov in ("nvidia", "openrouter") else "openai",
                                                                   requested_model=mod, previous_provider=previous_modes[r_id])
                                 reconfigured_rooms += 1
                                 if rm.engine_idle_check()[0]:
                                     backend._drive_paperclip_async(rm, mode="sync")
                             backend.broadcast("room_update", {"room_id": r_id})
+                        if target_prov == "nvidia" and nvidia_transport == "hermes":
+                            backend._maybe_autostart_services()
                         data = backend.bootstrap(backend.active_room_id)
                         data["updated_agents"] = count
                         data["updated_rooms"] = reconfigured_rooms

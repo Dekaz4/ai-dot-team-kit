@@ -1048,7 +1048,7 @@ function roleLabel(role, team = S.room?.team) {
 }
 
 function agentConnection(provider, model) {
-  const known = {openai:"OpenAI", free:"Gratis", openrouter:"OpenRouter", gemini:"Gemini", groq:"Groq", ollama:"Ollama", deepseek:"DeepSeek", hermes:"Hermes", paperclip:"Paperclip"};
+  const known = {openai:"OpenAI", free:"Gratis", openrouter:"OpenRouter", nvidia:"NVIDIA Nemotron", gemini:"Gemini", groq:"Groq", ollama:"Ollama", deepseek:"DeepSeek", hermes:"Hermes", paperclip:"Paperclip"};
   const name = known[provider] || S.connections.find(c => c.id === provider)?.label?.split(" (")[0] || provider;
   return [name, /^(auto|smart)$/i.test(model) ? "Auto" : model].filter(Boolean).join(" · ");
 }
@@ -2018,18 +2018,64 @@ async function saveRoundLimits() {
 }
 
 /* Connections & Free Models Modal */
+const STUDIO_MODE_LABELS = {
+  openai: "OpenAI GPT-6 Auto",
+  openrouter: "OpenRouter Gratis ($0)",
+  nvidia: "NVIDIA Nemotron",
+};
+
+function selectedNvidiaTransport() {
+  return document.getElementById("nvidiaTransport")?.value || S.prefs?.nvidia_transport || "direct";
+}
+
 function updateStudioModeBadge() {
   const badge = document.getElementById("activeStudioModeBadge");
-  const btnOai = document.getElementById("btnApplyOpenAIAll");
-  const btnOr = document.getElementById("btnApplyOpenRouterFreeAll");
   if (!badge) return;
   const dp = (S.room?.paperclip?.llm_provider || S.prefs?.default_provider || "openai").toLowerCase();
-  const isFree = dp === "openrouter" || dp === "free" || dp === "auto";
+  const provider = ["auto", "free"].includes(dp) ? "openrouter" : dp;
   const pending = (S.rooms || []).filter(r => r.pending_provider_sync).map(r => r.name);
-  const mode = isFree ? "OpenRouter Gratis ($0)" : "OpenAI GPT-6 Auto";
+  let mode = STUDIO_MODE_LABELS[provider] || agentConnection(provider);
+  if (provider === "nvidia") {
+    const transport = S.room?.paperclip?.nvidia_transport || S.prefs?.nvidia_transport || "direct";
+    mode += transport === "hermes" ? " · Hermes Agent" : " · API de NVIDIA";
+  }
   badge.textContent = "Modo de la sala: " + mode + (pending.length ? " · Pendientes de sincronizar: " + pending.join(", ") : "");
-  if (btnOai) btnOai.classList[isFree ? "remove" : "add"]("mode-btn-active");
-  if (btnOr) btnOr.classList[isFree ? "add" : "remove"]("mode-btn-active");
+  for (const button of document.querySelectorAll("[data-studio-provider]")) {
+    const active = button.dataset.studioProvider === provider;
+    button.classList.toggle("mode-btn-active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+}
+
+async function applyGlobalStudioMode(provider) {
+  const buttons = document.querySelectorAll("[data-studio-provider]");
+  for (const button of buttons) button.disabled = true;
+  try {
+    const choice = { provider, model: "auto" };
+    if (provider === "nvidia") choice.nvidia_transport = selectedNvidiaTransport();
+    const data = await api("/api/agents/apply-all", choice);
+    S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
+    if (data.prefs) S.prefs = data.prefs;
+    if (data.preferred_provider) S.preferred_provider = data.preferred_provider;
+    if (data.budget) S.budget = data.budget;
+    const sel = document.getElementById("prefDefaultProvider");
+    if (sel && S.prefs?.default_provider) sel.value = S.prefs.default_provider;
+    updateStudioModeBadge();
+    renderSidebar(); renderRoom(false);
+    const mode = STUDIO_MODE_LABELS[provider];
+    const pending = (data.rooms || []).filter(r => r.pending_provider_sync).map(r => r.name);
+    toast(`Configuración guardada en ${mode} para ${data.updated_agents} agentes.` +
+          (pending.length ? " Pendientes de sincronizar: " + pending.join(", ") : " Fichas sincronizadas."));
+  } catch (e) {
+    toast(e.message, true);
+    if (!S.connections.find(c => c.id === provider)?.configured) {
+      const field = provider === "nvidia" && selectedNvidiaTransport() === "hermes" ? "nvidiaTransport" : `key-${provider}`;
+      const keyInput = document.getElementById(field);
+      if (keyInput) { keyInput.scrollIntoView({ behavior: "smooth", block: "center" }); keyInput.focus(); }
+    }
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
 }
 
 async function openConnectionsModal() {
@@ -2050,20 +2096,32 @@ async function openConnectionsModal() {
   } catch (e) { toast(e.message, true); }
 }
 
-function renderConnectionsList() {
+function renderConnectionsList(nvidiaTransport = S.prefs?.nvidia_transport || "direct") {
   const box = document.getElementById("connectionsList");
   box.innerHTML = S.connections.filter(c => !["free", "bridge"].includes(c.id)).map(c => `
-    <div class="provider-card">
+    <div class="provider-card" ${c.id === "nvidia" ? `data-nvidia-transport="${esc(nvidiaTransport)}"` : ""}>
       <div class="provider-head">
         <div class="provider-title">
           <span>${esc(c.label)}</span>
           <span class="${c.free ? 'badge-free' : 'badge-paid'}">${c.free ? 'Gratis $0' : 'Pago / Custom'}</span>
         </div>
-        <span style="font-size:12px;font-weight:700;color:${c.configured ? '#16a34a' : 'var(--muted)'}">
+        <span class="connection-key-status" style="font-size:12px;font-weight:700;color:${c.configured ? '#16a34a' : 'var(--muted)'}">
           ${c.configured ? `✅ Activa (${esc(c.masked)})` : '⚪ Sin clave'}
         </span>
       </div>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+      ${c.id === "nvidia" ? `<div class="field">
+        <label for="nvidiaTransport">Conexión de NVIDIA Nemotron</label>
+        <select id="nvidiaTransport" onchange="this.closest('.provider-card').dataset.nvidiaTransport=this.value; document.getElementById('ping-nvidia').textContent=''">
+          <option value="direct" ${nvidiaTransport === "direct" ? "selected" : ""}>API de NVIDIA</option>
+          <option value="hermes" ${nvidiaTransport === "hermes" ? "selected" : ""}>Hermes Agent</option>
+        </select>
+        <small class="nvidia-gateway-note">Hermes usa NVIDIA_API_KEY. Si el gateway ya está abierto y has cambiado la clave, reinícialo para cargarla.</small>
+        <details class="nvidia-gateway-note" ontoggle="this.closest('.provider-card').classList.toggle('show-nvidia-key', this.open)">
+          <summary aria-controls="key-nvidia">Configurar clave de la API de NVIDIA</summary>
+          <small>Dot Chat pasa la clave guardada a Hermes al iniciar el gateway local. En un gateway externo, configúrala allí.</small>
+        </details>
+      </div>` : ""}
+      <div class="connection-key-help" style="font-size:12px;color:var(--muted);margin-bottom:8px">
         ${esc(c.note)}
         ${c.help_url ? ` · <a href="${esc(c.help_url)}" target="_blank" style="color:var(--accent);font-weight:700;white-space:nowrap">Obtener API Key&nbsp;↗</a>` : ""}
       </div>
@@ -2071,13 +2129,13 @@ function renderConnectionsList() {
         <div style="margin-bottom:7px">
           <input type="text" id="url-${c.id}" value="${esc(c.custom_url || '')}" placeholder="URL Base: ej. http://127.0.0.1:1234/v1/chat/completions" style="width:100%;padding:7px 10px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);color:var(--ink);font-size:12.5px">
         </div>` : ""}
-      <div style="display:flex;gap:7px;align-items:center">
+      <div class="connection-controls" style="display:flex;gap:7px;align-items:center">
         ${c.needs_key || c.custom_url_supported ? `
-          <input type="password" id="key-${c.id}" placeholder="${c.configured ? 'Pegar nueva API key para actualizar…' : 'Pega aquí tu API key (se cifra con DPAPI)…'}" style="flex:1;padding:8px 11px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);color:var(--ink);font-size:12.5px">
+          <input type="password" id="key-${c.id}" aria-label="Clave de la API de ${esc(c.label)}" placeholder="${c.configured ? 'Pegar nueva API key para actualizar…' : 'Pega aquí tu API key (se cifra con DPAPI)…'}" style="flex:1;padding:8px 11px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);color:var(--ink);font-size:12.5px">
           <button class="btn-primary" onclick="saveProviderKey('${c.id}')">Guardar</button>
           ${c.configured && c.source === 'vault' ? `<button class="btn-secondary" onclick="clearProviderKey('${c.id}')">Borrar</button>` : ""}
         ` : `<div style="flex:1;font-size:12px;color:var(--muted)">Detectado automáticamente en local (${esc(c.masked)})</div>`}
-        <button class="btn-secondary" onclick="pingProviderCard('${c.id}', '${esc(c.default_model)}')">⚡ Probar</button>
+        <button class="btn-secondary connection-test" onclick="pingProviderCard('${c.id}', '${esc(c.default_model)}')">⚡ Probar</button>
       </div>
       <div id="ping-${c.id}" style="font-size:12px;margin-top:6px"></div>
     </div>
@@ -2092,7 +2150,7 @@ async function saveProviderKey(pid) {
   try {
     const data = await api("/api/connections", { provider: pid, api_key, custom_url });
     S.connections = data.connections;
-    renderConnectionsList();
+    renderConnectionsList(selectedNvidiaTransport());
     renderSidebar();
     toast("Conexión guardada y cifrada con DPAPI");
   } catch (e) { toast(e.message, true); }
@@ -2102,7 +2160,7 @@ async function clearProviderKey(pid) {
   try {
     const data = await api("/api/connections", { provider: pid, clear: true });
     S.connections = data.connections;
-    renderConnectionsList();
+    renderConnectionsList(selectedNvidiaTransport());
     renderSidebar();
     toast("Clave eliminada");
   } catch (e) { toast(e.message, true); }
@@ -2115,11 +2173,13 @@ async function pingProviderCard(pid, defModel) {
   out.textContent = "⏳ Probando conexión...";
   out.style.color = "var(--muted)";
   try {
+    const gateway = pid === "nvidia" && selectedNvidiaTransport() === "hermes";
     const res = await api("/api/connections/test", {
       provider: pid,
-      api_key: keyEl ? keyEl.value.trim() : "",
-      custom_url: urlEl ? urlEl.value.trim() : "",
+      api_key: keyEl && !gateway ? keyEl.value.trim() : "",
+      custom_url: urlEl && !gateway ? urlEl.value.trim() : "",
       model: defModel,
+      ...(pid === "nvidia" ? { nvidia_transport: selectedNvidiaTransport(), room_id: S.room?.id } : {}),
     });
     out.textContent = (res.ok ? "✅ " : "❌ ") + res.detail;
     out.style.color = res.ok ? "#16a34a" : "#e11d48";
@@ -2506,36 +2566,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("agProvider").onchange = onAgentProviderChange;
   document.getElementById("agModel").oninput = e => { e.target.dataset.autoSet = "0"; showAgentAssignment(); };
 
-  async function applyGlobalStudioMode(provider, btnEl) {
-    if (btnEl) btnEl.disabled = true;
-    try {
-      const data = await api("/api/agents/apply-all", { provider, model: "auto" });
-      S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
-      if (data.prefs) S.prefs = data.prefs;
-      if (data.preferred_provider) S.preferred_provider = data.preferred_provider;
-      if (data.budget) S.budget = data.budget;
-      const sel = document.getElementById("prefDefaultProvider");
-      if (sel && S.prefs?.default_provider) sel.value = S.prefs.default_provider;
-      updateStudioModeBadge();
-      renderSidebar(); renderRoom(false);
-      const mode = provider === "openrouter" ? "OpenRouter Gratis ($0)" : "OpenAI GPT-6 Auto";
-      const pending = (data.rooms || []).filter(r => r.pending_provider_sync).map(r => r.name);
-      toast(`Configuración guardada en ${mode} para ${data.updated_agents} agentes.` +
-            (pending.length ? " Pendientes de sincronizar: " + pending.join(", ") : " Fichas sincronizadas."));
-    } catch (e) {
-      toast(e.message, true);
-      if (provider === "openrouter") {
-        const keyInput = document.getElementById("key-openrouter");
-        if (keyInput) { keyInput.scrollIntoView({ behavior: "smooth", block: "center" }); keyInput.focus(); }
-      }
-    } finally {
-      if (btnEl) btnEl.disabled = false;
-    }
+  for (const button of document.querySelectorAll("[data-studio-provider]")) {
+    button.onclick = () => applyGlobalStudioMode(button.dataset.studioProvider);
   }
-
-  document.getElementById("btnApplyOpenAIAll").onclick = e => applyGlobalStudioMode("openai", e.currentTarget);
-  const btnOrFree = document.getElementById("btnApplyOpenRouterFreeAll");
-  if (btnOrFree) btnOrFree.onclick = e => applyGlobalStudioMode("openrouter", e.currentTarget);
 
   document.getElementById("btnSavePrefs").onclick = async () => {
     try {
@@ -2546,6 +2579,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const auto_work = document.getElementById("prefAutoWork").checked;
       const delegated = document.getElementById("prefDelegated").checked;
       const data = await api("/api/prefs", { default_provider, free_primary, max_hops, autonomous_cycles, auto_handoff: max_hops > 0,
+        nvidia_transport: selectedNvidiaTransport(),
         auto_work, delegated, room_id:S.room?.id });
       S.prefs = data.prefs;
       S.preferred_provider = data.preferred_provider;

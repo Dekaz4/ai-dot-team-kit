@@ -249,15 +249,16 @@
         <div class="provider-head" style="flex-wrap:wrap;gap:8px">
           <div class="provider-title">
             <span>Modo global del estudio</span>
-            <span class="chip-api-tag" id="activeStudioModeBadge">OpenAI Auto</span>
+            <span class="chip-api-tag" id="activeStudioModeBadge" aria-live="polite"></span>
           </div>
-          <div class="mode-switch-group">
-            <button class="btn-primary" id="btnApplyOpenAIAll" title="Reconfigura MASTER IA, salas y agentes en la cascada GPT-6 (Luna -> Sol -> Astra)"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Activar OpenAI Auto en todos los agentes</button>
-            <button class="btn-free-mode" id="btnApplyOpenRouterFreeAll" title="Reconfigura MASTER IA, salas y agentes en modelos 100% gratuitos (:free) de OpenRouter con la misma cascada y coste $0"><svg class="ui-icon" aria-hidden="true"><use href="#i-spark"/></svg> Activar OpenRouter Gratis ($0) en todos</button>
+          <div class="mode-switch-group" role="group" aria-label="Modo global del estudio">
+            <button class="btn-primary" id="btnApplyOpenAIAll" data-studio-provider="openai" aria-pressed="false" title="Reconfigura MASTER IA, salas y agentes en la cascada GPT-6 (Luna -> Sol -> Astra)"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Activar OpenAI Auto en todos los agentes</button>
+            <button class="btn-free-mode" id="btnApplyOpenRouterFreeAll" data-studio-provider="openrouter" aria-pressed="false" title="Reconfigura MASTER IA, salas y agentes en modelos 100% gratuitos (:free) de OpenRouter con la misma cascada y coste $0"><svg class="ui-icon" aria-hidden="true"><use href="#i-spark"/></svg> Activar OpenRouter Gratis ($0) en todos</button>
+            <button class="btn-secondary" id="btnApplyNvidiaAll" data-studio-provider="nvidia" aria-pressed="false" title="Usa Nemotron con la API directa de NVIDIA"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Activar NVIDIA Nemotron en todos</button>
           </div>
         </div>
         <p style="font-size:12.6px;margin:6px 0 10px;line-height:1.45">
-          Un clic reconfigura <strong>MASTER IA, todas las salas y todos los agentes</strong> manteniendo la misma arquitectura (WorkSpec + cascada rápida + semáforo de riesgo QA + failover automático).
+          El modo elegido se aplica a <strong>MASTER IA, todas las salas y todos los agentes</strong>.
         </p>
         <div style="margin-bottom:10px">
           <div class="field" style="margin:0">
@@ -265,6 +266,7 @@
             <select id="prefDefaultProvider">
               <option value="openai">OpenAI Auto · Cascada GPT-6 (Luna, Sol y Astra)</option>
               <option value="openrouter">OpenRouter Gratis Auto · Cascada :free ($0)</option>
+              <option value="nvidia">NVIDIA Nemotron · API directa</option>
               <option value="auto">Automático (modo Gratis)</option>
               <option value="free">Gratuito por defecto (Auto-Fallback $0)</option>
               <option value="gemini">Google Gemini Smart Auto</option>
@@ -368,7 +370,7 @@
       <div class="grid-2">
         <div class="field">
           <label for="agModel">Modelo</label>
-          <input type="text" id="agModel" list="agModelSuggestions" placeholder="auto / openrouter/free">
+          <input type="text" id="agModel" list="agModelSuggestions" placeholder="auto">
           <datalist id="agModelSuggestions"></datalist>
           <small id="agProviderHint">Por defecto usa el modelo gratuito activo con auto-fallback.</small>
         </div>

@@ -116,6 +116,7 @@ AGENT_TEMPLATES = [
 
 DEFAULT_PREFS = {
     "default_provider": "openai",
+    "nvidia_transport": "direct",
     "free_primary": "openrouter",
     "free_model": "openrouter/free",
     "theme": "pastel",
@@ -126,6 +127,43 @@ DEFAULT_PREFS = {
     "max_hops": 3,
     "autonomous_cycles": -1,
 }
+
+
+def _read_api_key(db, provider, alias):
+    if provider in ("free", "bridge", "ollama"):
+        return "", "", ""
+    row = db.execute("select value from settings where key=?", (f"cred:{provider}:{alias}",)).fetchone()
+    custom_url = ""
+    if row:
+        try:
+            data = json.loads(row[0])
+            custom_url = data.get("custom_url", "")
+            dec = unprotect_text(data.get("secret", ""))
+            if dec:
+                return dec, custom_url, "vault"
+        except Exception:
+            pass
+    env_val = os.getenv(connection(provider, alias), "").strip()
+    return env_val, custom_url, "env" if env_val else ""
+
+
+def nvidia_key_for_service_start(data_dir):
+    """Read the selected local gateway credential without opening or recovering a desktop session."""
+    path = (Path(data_dir).expanduser() / "chat.sqlite").resolve()
+    if not path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.execute("BEGIN")
+            row = db.execute("select value from settings where key='prefs'").fetchone()
+            prefs = json.loads(row[0]) if row else {}
+            if (isinstance(prefs, dict) and prefs.get("default_provider") == "nvidia"
+                    and prefs.get("nvidia_transport") == "hermes"):
+                key, _, _ = _read_api_key(db, "nvidia", "DEFAULT")
+                return key or None
+    except (sqlite3.Error, ValueError):
+        pass
+    return None
 
 
 def uid():
@@ -140,7 +178,7 @@ def check(ok, error):
 def safe(value, max_len=24000):
     check(isinstance(value, str) and value.strip() and len(value) <= max_len, "Texto vacío o demasiado largo")
     check(
-        not re.search(r"(?i)(?:(?<![a-z0-9])sk-[a-z0-9_-]{12,}|-----BEGIN .*PRIVATE KEY|Bearer\s+\S{12,})", value),
+        not re.search(r"(?i)(?:(?<![a-z0-9])(?:sk|nvapi)-[a-z0-9_-]{12,}|-----BEGIN .*PRIVATE KEY|Bearer\s+\S{12,})", value),
         "Posible credencial. Omite los secretos.",
     )
     for name, val in os.environ.items():
@@ -278,8 +316,11 @@ class StoreDB:
         if any(k in updates and updates[k] != prefs.get(k) for k in ("free_primary", "free_model")):
             check(not any(self.members[mid]["provider"] == "free" for mid in self.assigned_members()),
                   "Cambia la conexión gratuita cuando termine la tarea que la usa.")
-        if "default_provider" in updates and updates["default_provider"] in ("auto", "openai", "openrouter", "free", "gemini", "groq", "deepseek", "anthropic", "ollama"):
+        if "default_provider" in updates and updates["default_provider"] in ("auto", "openai", "openrouter", "nvidia", "free", "gemini", "groq", "deepseek", "anthropic", "ollama"):
             prefs["default_provider"] = updates["default_provider"]
+        if "nvidia_transport" in updates:
+            check(updates["nvidia_transport"] in ("direct", "hermes"), "Elige la API directa de NVIDIA o Hermes.")
+            prefs["nvidia_transport"] = updates["nvidia_transport"]
         if "free_primary" in updates and updates["free_primary"] in ("openrouter", "gemini", "groq", "ollama"):
             prefs["free_primary"] = updates["free_primary"]
         if "free_model" in updates and isinstance(updates["free_model"], str):
@@ -425,6 +466,7 @@ class StoreDB:
 
     def set_api_key(self, provider, api_key="", alias="DEFAULT", custom_url=""):
         connection(provider, alias)
+        check(provider != "nvidia" or not custom_url, "NVIDIA Nemotron utiliza la dirección oficial de la API de NVIDIA.")
         if custom_url:
             if provider in ("paperclip", "hermes"):
                 custom_url = validate_service_url(custom_url)
@@ -455,25 +497,7 @@ class StoreDB:
             self.db.execute("delete from settings where key=?", (f"cred:{provider}:{alias}",))
 
     def get_api_key(self, provider, alias="DEFAULT"):
-        if provider in ("free", "bridge", "ollama"):
-            return "", "", ""
-        skey = f"cred:{provider}:{alias}"
-        row = self.db.execute("select value from settings where key=?", (skey,)).fetchone()
-        custom_url = ""
-        if row:
-            try:
-                data = json.loads(row[0])
-                custom_url = data.get("custom_url", "")
-                dec = unprotect_text(data.get("secret", ""))
-                if dec:
-                    return dec, custom_url, "vault"
-            except Exception:
-                pass
-        env_name = connection(provider, alias)
-        env_val = os.getenv(env_name, "").strip()
-        if env_val:
-            return env_val, custom_url, "env"
-        return "", custom_url, ""
+        return _read_api_key(self.db, provider, alias)
 
     def has_credential(self, provider, alias="DEFAULT", custom_url=""):
         if provider in ("bridge", "ollama", "free"):
@@ -563,7 +587,7 @@ class StoreDB:
 
     def preferred_workflow_engine(self):
         """Use the configured workflow for newly linked projects."""
-        if any(room.engine() == "paperclip" for room in self.rooms.values()):
+        if self.preferred_agent_provider() == "nvidia" or any(room.engine() == "paperclip" for room in self.rooms.values()):
             return "paperclip"
         credential, url, _ = self.get_api_key("hermes")
         return "paperclip" if credential or url else "dotkit"

@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from dotchat import paperclip_engine
 from dotchat.paperclip import PaperclipClient
-from dotchat.hermes import HermesError, OpenRouterFreeClient
+from dotchat.hermes import HermesError, NvidiaHermesClient, OpenRouterFreeClient
+from dotchat.nvidia import NVIDIA_BASE_URL, NVIDIA_DEFAULT_MODEL, NvidiaNemotronClient
 
 
 COMPANY = "00000000-0000-4000-8000-000000000001"
@@ -16,6 +17,54 @@ AGENTS = f"/api/companies/{COMPANY}/agents"
 
 
 class PaperclipAgentSyncTests(unittest.TestCase):
+    def test_nvidia_run_keeps_its_transport_when_studio_is_switched(self):
+        lookups = []
+
+        def credentials(provider, alias):
+            lookups.append((provider, alias))
+            return ({"nvidia": "fixture-nvidia", "paperclip": "fixture-pc"}[provider], "", "fixture")
+
+        room = SimpleNamespace(
+            id="room", d={"paperclip": {"llm_provider": "nvidia", "chat_run": {"run_id": "chat"}}},
+            save=lambda: None, store=SimpleNamespace(get_api_key=credentials),
+        )
+        paperclip_engine.set_room_provider(room, "openai", requested_model="auto")
+        self.assertEqual(paperclip_engine.room_llm_provider(room), "nvidia")
+        coordinator, worker = paperclip_engine.make_clients(room)
+        self.assertIsInstance(worker, NvidiaNemotronClient)
+        self.assertEqual(worker.base_url, NVIDIA_BASE_URL)
+        self.assertTrue(coordinator.record_only)
+        self.assertEqual(lookups, [("paperclip", "DEFAULT"), ("nvidia", "DEFAULT")])
+        room.d["paperclip"]["chat_run"] = None
+        self.assertEqual(paperclip_engine.room_llm_provider(room), "openai")
+
+    def test_nvidia_gateway_run_is_pinned_without_sending_the_nvidia_key_to_hermes(self):
+        lookups = []
+        prefs = {"nvidia_transport": "hermes"}
+        gateway_url = "http://127.0.0.1:8642"
+
+        def credentials(provider, alias):
+            lookups.append(provider)
+            return ({"hermes": "fixture-local", "paperclip": "fixture-pc"}[provider], "", "fixture")
+
+        pc = {"llm_provider": "nvidia", "hermes_url": gateway_url}
+        room = SimpleNamespace(d={"paperclip": pc}, store=SimpleNamespace(get_api_key=credentials, get_prefs=lambda: prefs))
+        coordinator, worker = paperclip_engine.make_clients(room)
+        self.assertIsInstance(worker, NvidiaHermesClient)
+        self.assertEqual(worker.api_key, "fixture-local")
+        self.assertTrue(coordinator.record_only)
+        pc["active_task"] = {"active_run": {"run_id": "issue", "provider": "nvidia", "worker_url": gateway_url,
+                                           "nvidia_transport": "hermes"}}
+        prefs["nvidia_transport"] = "direct"
+        _, pinned = paperclip_engine.make_clients(room)
+        self.assertIsInstance(pinned, NvidiaHermesClient)
+        self.assertEqual(pinned.base_url, gateway_url)
+        pc["hermes_url"] = "http://127.0.0.1:8643"
+        with self.assertRaises(HermesError) as changed:
+            paperclip_engine.make_clients(room)
+        self.assertEqual(changed.exception.kind, "endpoint_changed")
+        self.assertNotIn("nvidia", lookups)
+
     def test_free_connection_checks_catalog_and_key_independently_without_inference(self):
         client = OpenRouterFreeClient("fixture", "http://127.0.0.1:13182")
         key_status, catalog_online, calls = 401, True, []
@@ -232,6 +281,21 @@ class PaperclipAgentSyncTests(unittest.TestCase):
             self.assertEqual(reviewer["metadata"]["dotchat_requested_provider"], "openrouter")
             self.assertTrue(reviewer["metadata"]["dotchat_model"].endswith(":free"))
             self.assertEqual(paperclip_engine.room_llm_provider(first), "openrouter")
+            nvidia = NvidiaNemotronClient(api_key="fixture-nvidia")
+            paperclip_engine.set_room_provider(first, "nvidia", requested_model="auto")
+            paperclip_engine.apply_pending_turn_provider(first, paperclip_client=client, hermes_client=nvidia)
+            self.assertEqual(reviewer["adapterType"], "process")
+            self.assertEqual(reviewer["adapterConfig"]["dotchatEndpoint"], NVIDIA_BASE_URL)
+            self.assertEqual(reviewer["metadata"]["dotchat_requested_provider"], "nvidia")
+            self.assertEqual(reviewer["name"], "BraisDos")
+            self.assertFalse(reviewer["runtimeConfig"]["heartbeat"]["wakeOnDemand"])
+            self.assertNotIn("fixture-nvidia", str(reviewer))
+            self.assertEqual(paperclip_engine.room_master_model(first), NVIDIA_DEFAULT_MODEL)
+            gateway = NvidiaHermesClient(base_url="http://127.0.0.1:8642", api_key="fixture-private-gateway")
+            paperclip_engine.bind_turn_profile(first, client, gateway, first_agents["review"], NVIDIA_DEFAULT_MODEL)
+            self.assertEqual(reviewer["adapterType"], "process")
+            self.assertEqual(reviewer["adapterConfig"]["dotchatEndpoint"], gateway.base_url)
+            self.assertNotIn("fixture-private-gateway", str(reviewer))
             for room in (first, second):
                 paperclip_engine.set_room_provider(room, "openai", requested_model="auto")
                 paperclip_engine.apply_pending_turn_provider(room, paperclip_client=client, hermes_client=hermes)

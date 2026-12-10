@@ -97,6 +97,12 @@ La integración local actualiza la rama de destino del repositorio de la sala. E
 
 El selector **OpenRouter Gratis ($0)** de Studio usa la conexión OpenRouter `DEFAULT` o su variable `OPENROUTER_API_KEY`. La prueba de conexión comprueba por separado la clave y el catálogo, sin pedir una respuesta al modelo. Al sincronizar la sala o preparar el siguiente turno se actualizan las fichas antiguas. Los alias por agente y los proveedores alternativos del modo genérico **Gratis** pertenecen a la configuración de conexiones.
 
+Para usar **NVIDIA Nemotron**, abre **Conexiones** y elige el transporte en la tarjeta NVIDIA. **API de NVIDIA** usa la clave de esa tarjeta o `NVIDIA_API_KEY` y conecta con `https://integrate.api.nvidia.com/v1`. **Hermes Agent** pide el proveedor NVIDIA al gateway de la sala en cada turno. Si Dot Chat inicia Hermes localmente, puedes guardar la clave en **Configurar clave de la API de NVIDIA**. Hermes la carga al arrancar. Si usas un gateway externo, configura la clave en ese gateway. El botón **Probar** consulta el catálogo o la configuración de Hermes sin generar texto.
+
+Hermes conserva las alternativas de proveedor configuradas en su propio perfil. Para limitar también los fallos de servicio a NVIDIA, desactiva esas alternativas en Hermes o selecciona **API de NVIDIA**.
+
+Pulsa **Activar NVIDIA Nemotron en todos** para aplicar la selección al estudio. En automático, los mensajes breves pueden usar Nemotron Nano y las tareas técnicas y revisiones usan Nemotron Super. Paperclip registra el trabajo y los turnos ya enviados conservan su conexión para la recuperación.
+
 Antes de una migración, comprueba la copia en un directorio nuevo. Desde la carpeta de la aplicación puedes ejecutar lo siguiente en Python, sustituyendo las dos rutas por las tuyas. Los recuentos se contrastan con el manifiesto y SQLite comprueba la integridad. Las credenciales protegidas por Windows dependen de la cuenta que creó la copia.
 
 ```python

@@ -443,7 +443,7 @@ class PaperclipClient:
         return self._synced_agent(agent, created)
 
     def configure_dotchat_coordinator(self, *, company_id="", hermes_url="http://127.0.0.1:8642", hermes_key="",
-                                      model=MASTER_MODEL, worker_endpoint=None):
+                                      model=MASTER_MODEL, worker_endpoint=None, worker_provider=None):
         """Represent the local coordinator in native Paperclip and select it for the current board user."""
         cid = self.ensure_company(company_id)
         if not _is_uuid(cid):
@@ -454,12 +454,15 @@ class PaperclipClient:
         agents = listed.get("items") if isinstance(listed.get("items"), list) else listed.get("agents", [])
         coordinator = _company_coordinator(agents, cid)
         adapter_type = "process" if self.record_only else "hermes_gateway"
+        provider = worker_provider or ("openrouter" if self.record_only else "openai")
+        config = (coordinator or {}).get("adapterConfig") or {}
         if (not coordinator or coordinator.get("adapterType") != adapter_type
-                or (coordinator.get("adapterConfig") or {}).get("model") != model):
+                or config.get("model") != model
+                or (self.record_only and worker_endpoint and config.get("dotchatEndpoint") != worker_endpoint)):
             spec = dict(profile_id="master-ia", room_id=f"dotchat-company:{cid}", name="MASTER IA",
                         role_kind="coordinator", role="Coordinación de Dot Chat",
                         responsibility="Coordina las asignaciones, consultas y relevos. Los revisores conservan su dictamen independiente.",
-                        provider="openrouter" if self.record_only else "openai", model=model,
+                        provider=provider, model=model,
                         **(recording_adapter_config(worker_endpoint or "https://openrouter.ai/api/v1", model)
                            if self.record_only else hermes_gateway_adapter_config(
                             hermes_url, model, {"read_only": True, "tools": ["read_only"]},

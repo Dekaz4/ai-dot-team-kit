@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 from urllib.parse import parse_qs, urlparse
 import urllib.request
-from .store import StoreDB
+from .store import StoreDB, nvidia_key_for_service_start
 
 
 def show_startup_error(msg):
@@ -73,7 +73,9 @@ def main(argv=None):
 
     if args.services_only:
         from .local_services import ensure_local_services
-        ensure_local_services(log_dir=args.data / "services")
+        nvidia_key = nvidia_key_for_service_start(args.data)
+        options = {"nvidia_api_key": nvidia_key} if nvidia_key else {}
+        ensure_local_services(log_dir=args.data / "services", **options)
         return 0
 
     from .webapp import launch_desktop_window, serve_desktop

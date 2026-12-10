@@ -947,6 +947,11 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 }
 .btn-free-mode:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.06); }
 .mode-btn-active { outline: 2px solid var(--ink); outline-offset: 2px; }
+.provider-card[data-nvidia-transport="direct"] .nvidia-gateway-note,
+.provider-card[data-nvidia-transport="hermes"] .connection-key-status,
+.provider-card[data-nvidia-transport="hermes"]:not(.show-nvidia-key) .connection-key-help,
+.provider-card[data-nvidia-transport="hermes"]:not(.show-nvidia-key) .connection-controls > :not(.connection-test) { display: none; }
+.nvidia-gateway-note summary { cursor: pointer; color: var(--accent); }
 .badge-free { font-size: 10px; font-weight: 750; padding: 2px 8px; border-radius: 999px; background: rgba(16, 185, 129, 0.14); color: #059669; }
 .badge-paid { font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
 .template-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-bottom: 13px; }
