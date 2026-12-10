@@ -4,8 +4,11 @@ import json
 import threading
 import unittest
 import uuid
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from dotchat.paperclip import PaperclipClient, PaperclipError, hermes_gateway_adapter_config, recording_adapter_config
+from dotchat import paperclip_engine
 
 
 COMPANY = "00000000-0000-4000-8000-000000000001"
@@ -19,6 +22,7 @@ class NativeClaimTests(unittest.TestCase):
         state = self.issue = {"id": ISSUE, "status": "todo", "assigneeUserId": "previous-board-owner"}
         self.calls, self.wakeups = [], []
         self.agents, self.comments, self.skipped_wakeups = {}, {}, []
+        self.fail_wake_migration = False
         test = self
 
         class IssueHandler(BaseHTTPRequestHandler):
@@ -39,6 +43,12 @@ class NativeClaimTests(unittest.TestCase):
                 return data
 
             def do_GET(self):
+                if self.path == f"/api/issues/{ISSUE}":
+                    test.calls.append(("GET", self.path, {}, None))
+                    return self.reply(200, state)
+                if self.path == f"/api/agents/{IMPLEMENTER}":
+                    test.calls.append(("GET", self.path, {}, None))
+                    return self.reply(200, test.agents[IMPLEMENTER])
                 if self.path == f"/api/companies/{COMPANY}/agents":
                     return self.reply(200, {"items": list(test.agents.values())})
                 self.reply(404, {"error": "Not found"})
@@ -72,6 +82,11 @@ class NativeClaimTests(unittest.TestCase):
 
             def do_PATCH(self):
                 body = self.payload()
+                if self.path == f"/api/agents/{IMPLEMENTER}":
+                    if test.fail_wake_migration:
+                        return self.reply(503, {"error": "temporarily unavailable"})
+                    test.agents[IMPLEMENTER].update(body)
+                    return self.reply(200, test.agents[IMPLEMENTER])
                 if self.path != f"/api/issues/{ISSUE}":
                     return self.reply(404, {"error": "Issue not found"})
                 if body.get("deferWakeForGoal") and set(body) != {"assigneeAgentId", "assigneeUserId", "deferWakeForGoal"}:
@@ -146,3 +161,47 @@ class NativeClaimTests(unittest.TestCase):
                 self.assertEqual(len(self.comments), 1)
                 self.assertEqual(self.skipped_wakeups, [("issue_commented", IMPLEMENTER)])
                 self.assertEqual(self.wakeups, [])
+
+    def test_both_recovery_paths_migrate_legacy_assignee_before_flushing_the_outbox(self):
+        self.issue.update(status="in_progress", assigneeAgentId=IMPLEMENTER, assigneeUserId=None)
+        agent = self.agents[IMPLEMENTER] = {
+            "id": IMPLEMENTER, "adapterType": "hermes_gateway", "adapterConfig": {"model": "existing-model"},
+            "runtimeConfig": {"heartbeat": {"intervalSec": 600}}, "metadata": {"source": "dotchat", "dotchat_room_id": "room"},
+        }
+        run = {"run_id": "old-run", "state": "running", "provider": "openai", "worker_url": self.url, "paperclip_url": self.url}
+        task = {"issue_id": ISSUE, "phase": "execute", "state": "running", "active_run": run}
+        pending = {"provider": "openrouter", "requested_model": "auto"}
+        entries = [{"issue_id": ISSUE, "destination": self.url, "key": "upd:prior", "fields": {"state": "in_review"}},
+                   {"issue_id": ISSUE, "destination": self.url, "key": "cmt:prior",
+                    "comment": {"author": "Brais", "body": "Evidencia guardada."}}]
+        pc = dict(base_url=self.url, llm_provider="openrouter", pending_provider_sync=pending, active_task=task, run_outbox=entries)
+        room = SimpleNamespace(id="room", d={"common": "legacy", "paperclip": pc}, save=Mock(), event=Mock())
+        worker = Mock(base_url=self.url)
+        worker.get_run.return_value = {"state": "running"}
+        client = PaperclipClient(self.url)
+        self.fail_wake_migration = True
+        result = paperclip_engine.run_next_turn(room, paperclip_client=client, hermes_client=worker)
+        self.assertEqual(result["reason"], "paperclip_sync")
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(self.issue["status"], "in_progress")
+        self.assertEqual(self.comments, {})
+
+        self.fail_wake_migration = False
+        with patch("dotchat.paperclip_engine.time.time", return_value=entries[0]["retry_at"] + 1):
+            recovered = paperclip_engine.reconcile(room, paperclip_client=client, hermes_client=worker)
+        self.assertEqual(recovered["status"], "running")
+        self.assertEqual(len(entries), 0)
+        self.assertEqual(len(self.comments), 1)
+        self.assertEqual(self.wakeups, [])
+        self.assertEqual(agent["runtimeConfig"]["heartbeat"], {"intervalSec": 600, "wakeOnDemand": False})
+        self.assertEqual(agent["adapterConfig"], {"model": "existing-model"})
+        self.assertEqual(run["provider"], "openai")
+        self.assertEqual(pc["pending_provider_sync"], pending)
+        worker.start_run.assert_not_called()
+
+        # An entry queued by synchronized room workers incurs no migration reads.
+        pc.update(team_synced=True, agent_map={"dev": {"adapter": {"runtimeConfig": agent["runtimeConfig"]}}})
+        paperclip_engine._queue_run_evidence(pc, ISSUE, "new", {"state": "in_review"})
+        self.calls.clear()
+        self.assertTrue(paperclip_engine._flush_run_evidence(room, client))
+        self.assertEqual([(m, path) for m, path, _, _ in self.calls], [("PATCH", f"/api/issues/{ISSUE}")])

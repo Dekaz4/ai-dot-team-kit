@@ -625,6 +625,31 @@ class PaperclipClient:
     def get_issue(self, issue_id):
         return self._request_json("GET", f"/api/issues/{quote(str(issue_id), safe='')}")
 
+    def prepare_legacy_evidence(self, issue_id, room_id):
+        """Stop a native issue update or board comment from waking a pre-migration worker."""
+        if not _is_uuid(issue_id):
+            return
+        issue = self.get_issue(issue_id)
+        assignee = issue.get("assigneeAgentId")
+        if not assignee:
+            return
+        path = f"/api/agents/{quote(str(assignee), safe='')}"
+        agent = self._request_json("GET", path)
+        runtime = agent.get("runtimeConfig") or {}
+        heartbeat = runtime.get("heartbeat") or {}
+        if heartbeat.get("wakeOnDemand") is False:
+            return
+        metadata = agent.get("metadata") or {}
+        if (agent.get("id") != assignee or metadata.get("source") != "dotchat"
+                or metadata.get("dotchat_room_id") != room_id or metadata.get("role_kind") == "coordinator"):
+            raise PaperclipError("conflict", "El responsable de la incidencia no es un trabajador de esta sala.")
+        changed = self._request_json("PATCH", path, {
+            "runtimeConfig": {**runtime, "heartbeat": {**heartbeat, "wakeOnDemand": False}},
+        })
+        if (changed.get("id") != assignee or
+                ((changed.get("runtimeConfig") or {}).get("heartbeat") or {}).get("wakeOnDemand") is not False):
+            raise PaperclipError("uncertain", "Paperclip no confirmó la protección de la ficha heredada.")
+
     def update_issue(self, issue_id, payload, *, idempotency_key=""):
         body = dict(payload or {})
         raw_state = str(body.get("state") or "").lower()

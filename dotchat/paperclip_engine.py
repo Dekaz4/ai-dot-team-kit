@@ -116,13 +116,17 @@ def _private_hermes_adapter_url(room):
         return "http://127.0.0.1:8642"
 
 
+def _paperclip_client(room):
+    pk, purl, _ = room.store.get_api_key("paperclip", "DEFAULT")
+    base_url = _pc(room).get("base_url") or purl or "http://127.0.0.1:3100"
+    return PaperclipClient(base_url=base_url, api_key=pk, record_only=room_llm_provider(room) == "openrouter")
+
+
 def make_clients(room, *, paperclip_client=None, hermes_client=None):
     pc = _pc(room)
     recording = room_llm_provider(room) == "openrouter"
     if paperclip_client is None:
-        pk, purl, _ = room.store.get_api_key("paperclip", "DEFAULT")
-        base_url = pc.get("base_url") or purl or "http://127.0.0.1:3100"
-        paperclip_client = PaperclipClient(base_url=base_url, api_key=pk, record_only=recording)
+        paperclip_client = _paperclip_client(room)
     elif isinstance(paperclip_client, PaperclipClient):
         paperclip_client.record_only = recording
     if hermes_client is None:
@@ -985,13 +989,10 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
             "status": "deferred_until_between_tasks",
         })
     if active:
-        pclient.post_comment(
-            active["issue_id"],
-            author=name,
-            body=text[:2000],
-            evidence={"kind": "specialist_advice", "run_id": run_id, "skill": skill, "read_only": True},
-            idempotency_key=f"comment:{run_id}",
-        )
+        _queue_run_evidence(pc, active["issue_id"], run_id, None, {
+            "author": name, "body": text[:2000],
+            "evidence": {"kind": "specialist_advice", "run_id": run_id, "skill": skill, "read_only": True},
+        })
     record["event_id"] = emit_evidence_message(
         room, name, text,
         kind="master_answer" if coordinator else "specialist_advice",
@@ -1025,6 +1026,8 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
         memory.remember_agent(room.store, room.id, memory_key, text[:740], kind="previous_advice", ref=revision or run_id)
     if not visible:
         room.save()
+    if active:
+        _flush_run_evidence(room, pclient)
     _notify(on_progress)
     return record
 
@@ -1340,9 +1343,16 @@ def _queue_run_evidence(pc, issue_id, run_id, fields, comment=None):
     outbox = pc.setdefault("run_outbox", [])
     record = ((pc.get("active_task") or {}).get("turn_history") or {}).get(run_id) or {}
     destination = record.get("paperclip_url") or pc.get("base_url")
-    outbox.append({"issue_id": issue_id, "destination": destination, "key": f"upd:{run_id}", "fields": fields})
+    profiles = (pc.get("agent_map") or {}).values()
+    protected = bool(pc.get("team_synced") and pc.get("agent_map")) and all(
+        (((p.get("adapter") or {}).get("runtimeConfig") or {}).get("heartbeat") or {}).get("wakeOnDemand") is False
+        for p in profiles
+    )
+    target = {"issue_id": issue_id, "destination": destination, "direct_workers_synced": protected}
+    if fields is not None:
+        outbox.append({**target, "key": f"upd:{run_id}", "fields": fields})
     if comment:
-        outbox.append({"issue_id": issue_id, "destination": destination, "key": f"cmt:{run_id}", "comment": comment})
+        outbox.append({**target, "key": f"cmt:{run_id}", "comment": comment})
 
 
 def _flush_run_evidence(room, pclient):
@@ -1352,19 +1362,21 @@ def _flush_run_evidence(room, pclient):
         if entry.get("retry_at", 0) > time.time():
             return False
         if pclient is None:
-            pclient, _ = make_clients(room)
+            pclient = _paperclip_client(room)
         if isinstance(pclient, PaperclipClient) and entry.get("destination") and pclient.base_url.rstrip("/") != entry["destination"].rstrip("/"):
             room.event("Sistema", "La evidencia espera a que se restablezca el destino original de Paperclip.",
                        engine="paperclip", key=f"pc-outbox-host-{entry['key']}")
             return False
         try:
+            if isinstance(pclient, PaperclipClient) and not entry.get("direct_workers_synced"):
+                pclient.prepare_legacy_evidence(entry["issue_id"], room.id)
             if "fields" in entry:
                 pclient.update_issue(entry["issue_id"], entry["fields"], idempotency_key=entry["key"])
             else:
                 pclient.post_comment(entry["issue_id"], **entry["comment"], idempotency_key=entry["key"])
-        except PaperclipError:
+        except PaperclipError as exc:
             retries = min(entry.get("retries", 0) + 1, 5)
-            entry.update(retries=retries, retry_at=time.time() + 2 ** retries)
+            entry.update(retries=retries, retry_at=time.time() + 2 ** retries, last_error=str(exc))
             room.save()
             room.event("Sistema", "La evidencia está guardada. Paperclip tiene una actualización pendiente de sincronización.",
                        engine="paperclip", technical=True, key=f"pc-outbox-{entry['key']}")
@@ -1829,8 +1841,7 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
         check(task and task.get("state") not in ("closed", "cancelled", "idle"), "No hay una mejora activa.")
         _finish_saved_receipt(room, pc, task)
         if pc.get("run_outbox"):
-            pclient, _ = make_clients(room, paperclip_client=paperclip_client)
-            if not _flush_run_evidence(room, pclient):
+            if not _flush_run_evidence(room, paperclip_client):
                 return {"waiting": True, "reason": "paperclip_sync", "task": task}
         if cursor != (task.get("issue_id"), task.get("phase"), task.get("head_sha"), task.get("attempts")):
             return {"duplicate": True, "task": task}
@@ -2125,8 +2136,7 @@ def reconcile(room, *, paperclip_client=None, hermes_client=None, test_command=N
         pc = _pc(room)
         task = pc.get("active_task")
         if pc.get("run_outbox"):
-            pclient, _ = make_clients(room, paperclip_client=paperclip_client)
-            if not _flush_run_evidence(room, pclient):
+            if not _flush_run_evidence(room, paperclip_client):
                 return {"status": "paperclip_sync_pending", "task": task}
         if not task:
             return {"status": "idle"}
