@@ -20,7 +20,7 @@ from .gitops import list_tracked_files, source, git
 from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
 from .store import AGENT_TEMPLATES, StoreDB, check, safe
-from . import automation, backup, chat_dialogue, dot_link, github, local_services, paperclip_engine, personal_dot, preview, teams
+from . import automation, backup, chat_dialogue, dot_link, github, local_services, master_orchestrator, paperclip_engine, personal_dot, preview, teams
 from .hermes import HermesClient, HermesError
 from .paperclip import PaperclipClient, PaperclipError
 from .web_assets import static_resource
@@ -1571,7 +1571,8 @@ def make_handler(backend, html_renderer):
                                 origin_channel="master",
                                 message_id=msg_id,
                                 request_id=req_id,
-                                allow_auto_execute=automation.delegated(room),
+                                allow_auto_execute=(not master_orchestrator.forbids_commit(text)
+                                                    and (automation.delegated(room) or master_orchestrator.requests_commit(text))),
                                 try_orchestrate=True,
                             )
                         else:

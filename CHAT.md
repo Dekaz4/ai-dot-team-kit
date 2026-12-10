@@ -25,6 +25,8 @@ En **Detalles → Actividad → Motor de esta sala** se ve qué ruta usa el proy
 
 ### Ejecutar una mejora con OpenCode
 
+Desde el chat de MASTER puedes pedir «@equipo, buscad una mejora en este proyecto y haced un commit». El equipo necesita concretar el archivo, el cambio y su prueba antes de abrir la tarea de implementación. Puedes seguir la entrega en la rama de la tarea. Los permisos de integración y publicación en GitHub se gestionan por separado.
+
 En una sala Paperclip, abre **Detalles → Actividad → Ejecutor OpenCode**. El piloto admite una sala activa en esta instalación. Elige el modelo de NVIDIA Build por su identificador de catálogo. Puedes usar el predeterminado para varios agentes o asignarle otro a un ejecutor concreto. Windows permite guardar la clave protegida con DPAPI. También puedes iniciar Dot Chat con `NVIDIA_API_KEY` en su entorno. **Comprobar binario local** consulta la versión local. La prueba del modelo envía un archivo ficticio a NVIDIA y puede consumir cuota.
 
 Revisa los permisos antes de activar la sala. El turno incluye el encargo, sus criterios, la versión y los archivos permitidos. Puedes autorizar por separado observaciones adicionales y memoria. OpenCode también incluye metadatos de su entorno en la petición, como la ruta del directorio privado de sesión, que puede contener el nombre de la cuenta del sistema. Elige material adecuado para el endpoint de prueba de NVIDIA.

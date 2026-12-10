@@ -49,6 +49,55 @@ _DUEL_CMD_RE = re.compile(
 )
 
 
+_COMMIT_NOUN = r"(?:(?:un|el|este)\s+)?commit\b"
+_COMMIT_ORDER = re.compile(
+    r"(?:^|[.!;,:]\s*|\b(?:y|luego|despues|entonces|pero)\s+)"
+    r"(?:\s*(?:@[\w-]+|por favor)[,: ]+)*"
+    r"(?:haz|haced|crea|cread|genera|generad|prepara|preparad)\s+" + _COMMIT_NOUN
+)
+_NO_COMMIT = re.compile(
+    r"\b(?:sin\s+(?:(?:hacer|crear|preparar)\s+)?|"
+    r"no\s+(?:(?:quiero|queremos)\s+(?:que\s+)?)?"
+    r"(?:hagas?|hagais|hagan|hacer|haced|crees|creeis|creen|crear|cread|prepares|prepareis)\s+)"
+    r"(?:(?:un|el|ningun)\s+)?commits?\b"
+)
+_GITHUB_REPO_LINK = re.compile(
+    r"(?<![\w./@-])(?:https?://|ssh://git@|git@)?github\.com[/:]"
+    r"([a-z0-9][a-z0-9-]*/[a-z0-9_.-]+)", re.I
+)
+
+
+def forbids_commit(text):
+    return bool(_NO_COMMIT.search(ideation._plain(text or "")))
+
+
+def requests_commit(text):
+    line = ideation._plain(text or "").strip()
+    return bool(_COMMIT_ORDER.search(line) and not _NO_COMMIT.search(line)
+                and "?" not in line and "¿" not in line and not _PURE_QUESTION_RE.search(line))
+
+
+def check_commit_target(room, text, message_id):
+    """Compare GitHub references with the local fetch origin before starting project work."""
+    from . import github, paperclip_engine as engine
+    if not requests_commit(text):
+        return None
+    repos = {name.rstrip(".").removesuffix(".git").casefold() for name in _GITHUB_REPO_LINK.findall(text)}
+    if not repos:
+        return None
+    linked = github.linked_repository(room.root)
+    if linked and repos == {linked.casefold()}:
+        return None
+    shown = ", ".join(sorted(repos))
+    detail = f"Esta sala está vinculada a {linked}." if linked else "La sala carece de un repositorio GitHub identificable en origin."
+    event = engine.orchestrator_announce(
+        room, f"{detail} Para preparar el commit solicitado en {shown}, abre o vincula la sala de ese repositorio.",
+        reply=message_id, evidence={"kind": "repository_mismatch", "requested": sorted(repos), "linked": linked},
+        key=f"pc-target-{room.id}-{message_id}" if message_id is not None else None,
+    )
+    return {"orchestrated": True, "action": "repository_mismatch", "event_id": event, "replies": []}
+
+
 def _utility_question(text, project):
     line = " ".join(ideation._plain(text).split())
     return bool(_UTILITY_RE.search(line) and (
@@ -183,7 +232,7 @@ def use_master_reply(room, text, message_id):
     if re.search(r"(?i)(?<![\w@])@(?:equipo|team|todos)\b", text or ""):
         return False
     # Actionable continuation or improvement requests must trigger execution/team discussion, not a prose essay.
-    if is_proceed_command(clean) or _DUEL_CMD_RE.search(clean):
+    if is_proceed_command(clean) or requests_commit(clean) or _DUEL_CMD_RE.search(clean):
         return False
     if _AUTONOMOUS_ACTION_RE.search(clean) and not _PURE_QUESTION_RE.search(clean) and not clean.lstrip().startswith("¿"):
         return False
@@ -386,6 +435,23 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
 
     pc = engine._pc(room)
     clean = (text or "").strip()
+    commit_order = requests_commit(clean)
+    if forbids_commit(clean):
+        return None
+    if commit_order:
+        mismatch = check_commit_target(room, clean, message_id)
+        if mismatch:
+            return mismatch
+        _, current = engine._active_repo_task(room)
+        if current:
+            ev = engine.orchestrator_announce(
+                room, f"El proyecto tiene un encargo activo: {current['title']} ({current['state']}).",
+                reply=message_id, evidence={"kind": "already_running", "issue_id": current["issue_id"]},
+                key=f"pc-commit-busy-{room.id}-{message_id}" if message_id is not None else None,
+            )
+            return {"orchestrated": True, "action": "already_running", "event_id": ev}
+        # A team contribution needs inspected scope, criteria and agreement before submission.
+        return None
     if is_progress_query(clean):
         task = pc.get("active_task")
         if task:
@@ -496,6 +562,32 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
     if not is_proceed and (not (mentions_orch or m_hash)
                            or not _AUTONOMOUS_ACTION_RE.search(clean) or _PURE_QUESTION_RE.search(clean)):
         return None  # Regular chat / team dialogue -> handle_chat_message
+
+    if is_proceed and origin_channel == "master" and message_id and not engine._active_repo_task(room)[1]:
+        from . import dialogue_runner
+        interrupted = dialogue_runner.interrupted_commit_request(room, message_id)
+        if interrupted:
+            mismatch = check_commit_target(room, interrupted["text"], message_id)
+            if mismatch:
+                return mismatch
+            pinned = interrupted.get("review_revision")
+            if pinned:
+                from .gitops import git
+                current = git(room.root, "rev-parse", "refs/heads/" + room.status()["target"])
+                if current != pinned:
+                    event = engine.orchestrator_announce(
+                        room, f"La rama cambió desde la revisión de {pinned[:10]}. "
+                              "Pide otra revisión para preparar el commit sobre la versión actual.",
+                        reply=message_id, evidence={"kind": "review_stale", "revision": pinned, "current": current},
+                    )
+                    return {"orchestrated": True, "action": "review_stale", "event_id": event}
+            result = engine.handle_chat_message(
+                room, text=interrupted["text"], message_id=interrupted["id"], author=author,
+                origin_channel="master", request_id=f"recover-commit-{interrupted['id']}",
+                allow_auto_execute=True, team_discussion=True, on_progress=on_progress, on_delta=on_delta,
+                paperclip_client=paperclip_client, hermes_client=hermes_client,
+            )
+            return {"orchestrated": True, "action": "recover_commit", "result": result}
 
     if is_proceed and isinstance(pc.get("auto_chain"), dict):
         pc["auto_chain"]["paused"] = False
