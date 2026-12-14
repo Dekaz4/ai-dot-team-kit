@@ -21,12 +21,8 @@ class DirectedTasks(unittest.TestCase):
         self.repo.mkdir()
         request = fixture(self.repo)
         git(self.repo, "config", "core.autocrlf", "false")
-        # Match the committed blobs regardless of the host's global autocrlf setting.
-        # The production Git wrapper deliberately ignores global configuration.
-        for name in ("api.py", "README.md"):
-            path = self.repo / name
-            path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
-        git(self.repo, "add", "--renormalize", ".")
+        # The fixture must already be clean before the first turn, even on Windows.
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         request.pop("task")
         dispatch(self.repo, "adopt", request)
         self.db = StoreDB(root / "private")

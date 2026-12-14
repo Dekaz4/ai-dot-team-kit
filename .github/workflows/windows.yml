@@ -9,6 +9,10 @@ jobs:
   acceptance:
     runs-on: windows-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       PYTHONUTF8: '1'
       PYTHONDONTWRITEBYTECODE: '1'
@@ -25,11 +29,28 @@ jobs:
           git config --global user.name "Dot Chat CI"
           git config --global user.email "ci@localhost"
           git config --global core.autocrlf false
-      - name: Install browser test driver
-        run: python -m pip install playwright
       - name: Run regression suites with simulated providers
-        run: python -m unittest discover -s tests -v
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL: ${{ strategy.job-total }}
+        shell: python
+        run: |
+          import os, sys, unittest
+          sys.path.insert(0, os.getcwd())
+          # Discover the full suite in stable order, keeping whole modules together.
+          modules = list(unittest.defaultTestLoader.discover("tests"))
+          shard, total = int(os.environ["SHARD"]), int(os.environ["TOTAL"])
+          suite = unittest.TestSuite(modules[shard::total])
+          if not suite.countTestCases():
+              sys.exit("Empty test shard")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() else 1)
       - name: Exercise the reference game's controls and scoring
+        if: ${{ !cancelled() && matrix.shard == 0 }}
         run: node --test tests/racing_controls.test.cjs
+      - name: Install browser test driver
+        if: ${{ !cancelled() && matrix.shard == 0 }}
+        run: python -m pip install playwright
       - name: Launch Studio through a Windows shortcut in Chrome
+        if: ${{ !cancelled() && matrix.shard == 0 }}
         run: python .github/scripts/windows_studio.py

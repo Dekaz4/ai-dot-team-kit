@@ -20,7 +20,7 @@ from tests.test_paperclip_hermes import _init_git_repo
 
 class StudioEntry(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.home = root / "data"
         self.enterContext(patch.object(dot_link, "LINKS", root / "channels"))
         self.enterContext(patch.dict(os.environ, {"DOTCHAT_PROJECTS_DIR": str(root / "products")}))

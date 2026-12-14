@@ -20,10 +20,10 @@ def git(repo, *args):
 
 def fixture(repo):
     git(repo, "init", "-b", "main", "-q")
-    (repo / "api.py").write_text("def quantity(n):\n    return n\n", encoding="utf-8")
+    (repo / "api.py").write_text("def quantity(n):\n    return n\n", encoding="utf-8", newline="\n")
     (repo / "README.md").write_text(
         "# Importador\n\nObjetivo de la API: rechazar cantidades negativas y admitir el cero.\n"
-        "Antes de optimizar se debe medir la carga de 10 000 filas.\n", encoding="utf-8")
+        "Antes de optimizar se debe medir la carga de 10 000 filas.\n", encoding="utf-8", newline="\n")
     git(repo, "add", "api.py", "README.md")
     git(repo, "commit", "-qm", "Base del ejemplo")
     req = json.loads((Path(__file__).parent / "examples" / "alta.json").read_text(encoding="utf-8"))

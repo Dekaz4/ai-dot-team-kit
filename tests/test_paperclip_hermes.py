@@ -296,7 +296,7 @@ class MockPaperclipServer:
 class PaperclipHermesAcceptanceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.repo = self.base / "repo"
         self.home = self.base / "home"
         self.base_sha = _init_git_repo(self.repo)

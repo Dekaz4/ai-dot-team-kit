@@ -24,7 +24,7 @@ class OpenCodeRoomFlow(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.repo = self.root / "project"
         self.base = _init_git_repo(self.repo)
         self.pc = MockPaperclipServer()
