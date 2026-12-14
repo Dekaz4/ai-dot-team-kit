@@ -774,6 +774,8 @@ class AutonomousRoomsTests(unittest.TestCase):
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        allow_reply = threading.Event()
+        provider_wait_expired = threading.Event()
         try:
             def call_api(method, path, payload=None):
                 data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -782,10 +784,16 @@ class AutonomousRoomsTests(unittest.TestCase):
                     headers={"Content-Type": "application/json", "X-DotChat-Token": backend.token},
                     method=method,
                 )
-                with urllib.request.urlopen(req, timeout=8) as r:
+                with urllib.request.urlopen(req, timeout=30) as r:
                     return json.loads(r.read().decode("utf-8"))
 
-            self.hermes_srv.next_response = {"state": "completed", "finish_reason": "stop", "text": "Respuesta rápida."}
+            def answer(_request):
+                # The send endpoint must return before the provider is allowed to answer.
+                if not allow_reply.wait(25):
+                    provider_wait_expired.set()
+                return {"state": "completed", "finish_reason": "stop", "text": "Respuesta rápida."}
+
+            self.hermes_srv.next_response = answer
             boot = call_api("GET", "/api/bootstrap")
             last_id = max(e["id"] for e in boot["active_room"]["events"])
 
@@ -793,20 +801,20 @@ class AutonomousRoomsTests(unittest.TestCase):
             human_ev = next(e for e in send_res["room"]["events"] if e["id"] > last_id and e.get("human"))
             self.assertEqual(human_ev["text"], "Hola equipo")
 
-            # Wait briefly for per-room worker to post reply, then test /api/room/delta
-            import time
-            deadline = time.monotonic() + 5.0
-            delta = {}
-            while time.monotonic() < deadline:
-                delta = call_api("GET", f"/api/room/delta?room_id={self.room.id}&after_id={last_id}")
-                if any(e.get("member") for e in delta.get("events", [])):
-                    break
-                time.sleep(0.08)
-            self.assertTrue(any(e["text"] == "Respuesta rápida." for e in delta["events"]))
+            self.assertFalse(provider_wait_expired.is_set())
+            self.assertFalse(any(e["text"] == "Respuesta rápida." for e in send_res["room"]["events"]))
+            allow_reply.set()
+            # A sentinel in the same FIFO observes the real worker's completion.
+            drained = threading.Event()
+            backend._enqueue_room_job(self.room.id, drained.set)
+            self.assertTrue(drained.wait(45), "Room worker did not finish")
+            delta = call_api("GET", f"/api/room/delta?room_id={self.room.id}&after_id={last_id}")
+            self.assertEqual([e["text"] for e in delta["events"]].count("Respuesta rápida."), 1)
             self.assertTrue(all(e["id"] > last_id for e in delta["events"]))
             self.assertIn("receipts", delta)
             self.assertNotIn("files", delta)
         finally:
+            allow_reply.set()
             backend.shutdown()
             srv.shutdown()
             srv.server_close()
