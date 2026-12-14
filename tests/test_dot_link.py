@@ -212,6 +212,14 @@ class DotLink(unittest.TestCase):
         self.backend.shutdown()
         self.assertNotIn("flujo", dot_link.run("estado"))
 
+    def test_recent_heartbeat_tolerates_clock_resolution_but_not_stale_or_future_dates(self):
+        updated = (self.path / "estado.json").stat().st_mtime
+        with patch.object(dot_link, "time") as clock:
+            for age, online in ((-1, False), (-0.015, True), (0, True), (59, True), (60, False)):
+                with self.subTest(age=age):
+                    clock.time.return_value = updated + age
+                    self.assertEqual(dot_link.run("estado")["conectado"], online)
+
     def test_stale_heartbeat_never_bypasses_the_live_session_lock(self):
         self.prepare_readme()
         dot_link.run("preguntar", "@Vega Comprueba los riesgos.")

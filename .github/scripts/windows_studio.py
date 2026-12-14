@@ -35,24 +35,28 @@ def launch_shortcut(home, repo, shortcut):
         $saved = (New-Object -ComObject WScript.Shell).CreateShortcut($env:STUDIO_SHORTCUT)
         @{target=$saved.TargetPath; arguments=$saved.Arguments; directory=$saved.WorkingDirectory} | ConvertTo-Json
     } else {
-        Start-Process -FilePath $env:STUDIO_SHORTCUT -WindowStyle Hidden
+        Start-Process -FilePath $env:STUDIO_SHORTCUT -WindowStyle Hidden -Wait
     }
     """
     shell = shutil.which("pwsh") or "powershell"
-    saved = subprocess.run([shell, "-NonInteractive", "-NoProfile", "-Command", script], env=env,
-                           capture_output=True, check=True, timeout=20)
-    child = None
+    launch = [shell, "-NonInteractive", "-NoProfile", "-Command", script]
     if env.get("DOTCHAT_STUDIO_RESOLVE_LINK") == "1":
+        saved = subprocess.run(launch, env=env, capture_output=True, check=True, timeout=20)
         link = json.loads(saved.stdout)
         command = subprocess.list2cmdline([link["target"]]) + " " + link["arguments"]
         child = subprocess.Popen(command, cwd=link["directory"], creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        # Keep the PowerShell launcher attached until the shortcut target exits.
+        child = subprocess.Popen(launch, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise RuntimeError(f"Launcher exited before Studio started (exit {child.returncode})")
         try:
             return json.loads((home / "session.json").read_text())["url"], child
         except (FileNotFoundError, json.JSONDecodeError):
             time.sleep(0.1)
-    if child is not None and child.poll() is None:
+    if child.poll() is None:
         child.terminate()
         child.wait(timeout=10)
     raise RuntimeError("The shortcut did not start Dot Chat")
@@ -96,11 +100,11 @@ def exercise(tmp, paperclip, hermes):
                                      headers={"X-DotChat-Token": token})
         with urllib.request.urlopen(req, timeout=5) as response:
             assert response.status == 200
-        if child is not None:
-            child.wait(timeout=10)
-        deadline = time.monotonic() + 10
-        while (home / "session.json").exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
+        # Studio deletes session.json before closing SQLite. Wait for the process
+        # before TemporaryDirectory tries to remove the open database on Windows.
+        if child.wait(timeout=20) != 0:
+            raise RuntimeError(f"Studio launcher failed (exit {child.returncode})")
+        assert not (home / "session.json").exists(), "Studio left a stale session"
 
 
 if __name__ == "__main__":

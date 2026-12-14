@@ -335,8 +335,12 @@ def run(action, text="", room_id=None, *, request_id=""):
     meta = metadata(link)
     online = path / "estado.json"
     state = {}
-    if online.is_file() and 0 <= time.time() - online.stat().st_mtime < 60:
-        state = read(online, 131072)
+    if online.is_file():
+        # On Windows the timestamp of a just-written file can lead Python's
+        # wall clock by one clock tick. Keep the 60-second expiry unchanged.
+        updated = online.stat().st_mtime
+        if -0.05 <= time.time() - updated < 60:
+            state = read(online, 131072)
     if action == "estado":
         connected = bool(state)
         receipt = path / "resultado.json"
