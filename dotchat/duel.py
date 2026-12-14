@@ -139,8 +139,8 @@ def _compile_duel_specs(room, *, base_sha, paths, prompt, agent_a, agent_b, duel
     approach_a = default_goal_a[:200]
     approach_b = default_goal_b[:200]
 
-    master_model = engine.room_master_model(room)
     try:
+        master_model = engine.room_master_model(room, hclient)
         resp = hclient.chat_completion(
             plan_run_id,
             master_model,
@@ -254,6 +254,9 @@ def run_duel(room, *, prompt="", path="", extra_paths=None, duel_offer=None, mes
                 file_blocks.append(workspec.slice_file_for_executor(ap, raw_c, work_spec=spec, query_text=opt["approach"]))
 
             room_prov = engine.room_llm_provider(room)
+            provider_label = getattr(hclient, "provider_label", None)
+            if not isinstance(provider_label, str) or not provider_label:
+                provider_label = "hermes" if room_prov == "openai" else room_prov
             route = select_route(
                 provider=room_prov,
                 phase="execute",
@@ -322,6 +325,10 @@ def run_duel(room, *, prompt="", path="", extra_paths=None, duel_offer=None, mes
                 "error": "",
             }
             try:
+                route = engine.resolve_worker_route(hclient, route)
+                record["model"] = route["primary_model"]
+                if provider_label == "nvidia":
+                    engine.bind_turn_profile(room, pclient, hclient, agent, route["primary_model"])
                 resp = hclient.chat_completion(
                     run_id,
                     route["primary_model"],
@@ -384,7 +391,7 @@ def run_duel(room, *, prompt="", path="", extra_paths=None, duel_offer=None, mes
                     avatar=av,
                     color=col,
                     profile=role_label,
-                    provider=getattr(hclient, "provider_label", "openrouter" if room_prov == "openrouter" else "hermes"),
+                    provider=provider_label,
                     model=model_used,
                     revision=applied["sha"],
                 )

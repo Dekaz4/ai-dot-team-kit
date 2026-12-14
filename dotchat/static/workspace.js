@@ -10,6 +10,8 @@ let S = {
   connections: [],
   templates: [],
   roster: [],
+  studioApps: new Map(),
+  studioRequests: new Map(),
   catalog_profiles: {},
   rooms: [],
   room: null,
@@ -17,7 +19,7 @@ let S = {
   showTechLogs: false,
   useDraftInModal: false,
   teamView: "project",
-  detailView: "team",
+  detailView: "changes",
   decision: null,
   workBusy: false,
   consultBusy: false,
@@ -34,6 +36,7 @@ function icon(name) {
 }
 
 function agentAvatar(person, cssClass) {
+  if (typeof robotAvatar === "function") return robotAvatar(person, cssClass);
   const isOrch = person.name === "MASTER IA" || person.avatar === "🤖";
   const color = /^#[a-f0-9]{6}$/i.test(person.color || "") ? person.color : (isOrch ? "#d97706" : "#4f46e5");
   if (isOrch) {
@@ -103,7 +106,7 @@ function renderMarkdown(raw) {
   });
   text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  text = text.replace(/(?<![\w@])@([\w-]+)/g, '<span class="mention-highlight">@$1</span>');
+  text = text.replace(/(?<![\p{L}\p{M}\d_@])@([\p{L}\p{M}\d_-]+)/gu, '<span class="mention-highlight">@$1</span>');
   text = text.replace(/(?<![\w/])#([a-zA-Z0-9_][a-zA-Z0-9_./-]*\.[a-zA-Z0-9]{1,8})/g, '<code style="cursor:pointer" onclick="openRepoFile(\'$1\')">#$1</code>');
 
   const lines = text.split("\n");
@@ -157,6 +160,15 @@ function applyTheme(theme) {
 }
 
 /* Render Sidebar Chat List */
+function projectLabel(room, rooms = S.rooms) {
+  const name = room.name || room.project || "Sala Paperclip";
+  const key = name.trim().toLowerCase();
+  const matches = rooms.filter(r => r.id !== room.id && r.name?.trim().toLowerCase() === key);
+  if (!matches.length) return name;
+  const prefix = room.id.slice(0, 6);
+  return `#${matches.some(r => r.id.startsWith(prefix)) ? room.id : prefix} · ${name}`;
+}
+
 function renderSidebar() {
   const anyReady = S.connections.some(c => !["free", "bridge", "ollama"].includes(c.id) && c.configured) || (S.connections.find(c => c.id === "free") || {}).configured;
   const topBtn = document.getElementById("btnConnectionsTop");
@@ -165,17 +177,18 @@ function renderSidebar() {
   const q = document.getElementById("chatSearch").value.trim().toLowerCase();
   const list = document.getElementById("chatList");
   document.getElementById("roomCount").textContent = S.rooms.length;
-  const filtered = S.rooms.filter(r => !q || r.name.toLowerCase().includes(q) || r.last_text.toLowerCase().includes(q));
+  const filtered = S.rooms.filter(r => !q || [r.name, r.last_text, "#" + r.id, r.root].some(s => s?.toLowerCase().includes(q)));
   if (!filtered.length) {
     list.innerHTML = `<div style="padding:26px 14px;text-align:center;color:var(--muted);font-size:13px">
-      ${q ? "Ningún proyecto coincide con la búsqueda." : "Aún no hay proyectos.<br>Elige <strong>Proyecto local</strong> o <strong>Explorar GitHub</strong>."}
+      ${q ? "Ningún proyecto coincide con la búsqueda." : "Los proyectos que crees o vincules aparecerán aquí."}
     </div>`;
     return;
   }
   list.innerHTML = filtered.map(r => {
+    const name = projectLabel(r);
     const active = S.room && S.room.id === r.id ? " active" : "";
     const isTyping = r.live && r.live.active;
-    const preview = isTyping
+    const preview = isTyping || r.live?.phase === "waiting_service"
       ? `${esc(r.live.name)} · ${esc(r.live.stage)}`
       : (r.last_author ? `<strong>${esc(r.last_author)}:</strong> ${esc(r.last_text)}` : esc(r.last_text));
     return `
@@ -183,7 +196,7 @@ function renderSidebar() {
         <span class="chat-avatar">${icon("folder")}${isTyping ? '<span class="dot-online"></span>' : ''}</span>
         <span class="chat-meta">
           <span class="chat-row1">
-            <span class="chat-name" title="${esc(r.name)}">${esc(r.name)}</span>
+            <span class="chat-name" title="${esc(r.root || name)}">${esc(name)}</span>
             <span class="chat-time">${fmtTime(r.last_at)}</span>
           </span>
           <span class="chat-preview ${isTyping ? 'typing' : ''}">${preview}</span>
@@ -214,27 +227,36 @@ function inspectionCard(e) {
 
 function renderRoom(scrollBottom = false) {
   const r = S.room;
+  if (agentProbeScope && agentProbeScope !== agentConnectionScope()) resetAgentProbe();
+  if (S.openCodeView && !activeOpenCodeView(S.openCodeView)) closeModal("modalOpenCode");
   const hdr = document.getElementById("chatHeader");
   const chips = document.getElementById("agentChipsBar");
   const comp = document.getElementById("composerWrap");
   const drawer = document.getElementById("infoDrawer");
   const feed = document.getElementById("feedInner");
 
+  document.getElementById("btnConsultCode").hidden = !r;
+  document.getElementById("repositoryInfo").hidden = !r;
+  document.querySelectorAll(".tool-rail [data-panel], #btnToggleDrawer, #btnRoomGitHub").forEach(el => el.disabled = !r);
   if (!r) {
+    document.getElementById("headerTitle").textContent = "Proyectos";
+    document.getElementById("reviewStatus").hidden = true;
     hdr.style.display = "none";
+    document.getElementById("studioObjective").hidden = true;
     document.getElementById("studioSubbar").hidden = true;
     document.getElementById("pinnedMilestone").hidden = true;
     document.getElementById("pipelineRail").hidden = true;
-    chips.style.display = "none";
+    chips.hidden = true;
     comp.style.display = "none";
     drawer.hidden = true;
     feed.innerHTML = `
       <div class="empty-hero">
         <div class="brand-logo">${icon("brand")}</div>
-        <h2>Tu primer proyecto</h2>
-        <p>Abre un repositorio local o elígelo en GitHub. Cada proyecto tiene su propia conversación, su equipo y su historial de mejoras.</p>
+        <h2>¿Qué quieres crear?</h2>
+        <p>Cuéntale al equipo qué necesitas o parte de un proyecto existente. Cada sala conserva su propia conversación y sus entregas.</p>
         <div class="card-actions">
-          <button class="btn-primary" onclick="openProjectModal()">＋ Proyecto local</button>
+          <button class="btn-primary" onclick="openStudioProject()">＋ Crear proyecto</button>
+          <button class="btn-secondary" onclick="openProjectModal()">Vincular proyecto local</button>
           <button class="btn-secondary" onclick="openGitHub('browse')">Explorar GitHub</button>
           <button class="btn-secondary" onclick="openConnectionsModal()">Configurar conexiones</button>
         </div>
@@ -243,7 +265,6 @@ function renderRoom(scrollBottom = false) {
   }
 
   hdr.style.display = "flex";
-  chips.style.display = "flex";
   comp.style.display = "block";
   drawer.hidden = false;
   updateRoomHeader(r);
@@ -295,6 +316,7 @@ function sameMessageGroup(previous, event) {
   if (previous.evidence?.kind === "team_handoff" || event.evidence?.kind === "team_handoff") return false;
   const chat = e => e.author !== "Sistema" && (e.human || e.member || e.specialist || e.evidence || e.personal_dot);
   return chat(previous) && chat(event) && previous.author === event.author &&
+    previous.member === event.member && previous.profile === event.profile &&
     Boolean(previous.human) === Boolean(event.human) && Boolean(previous.personal_dot) === Boolean(event.personal_dot) &&
     event.at >= previous.at && event.at - previous.at <= 180;
 }
@@ -319,6 +341,21 @@ function showMessageInfo(id) {
   openModal("modalViewer");
 }
 
+function changeAttachment(e, sha) {
+  const ev = e.evidence;
+  const path = ev.file;
+  if (!path) return "";
+  const stats = !e.diff_truncated && e.diff_preview && typeof changeStats === "function"
+    ? changeStats(e.diff_preview, path) : ev;
+  const counters = Number.isInteger(stats.added) && Number.isInteger(stats.removed)
+    ? `<span class="file-added">+${stats.added}</span><span class="file-removed">−${stats.removed}</span>` : "";
+  return `<button type="button" class="change-attachment" data-file="${esc(path)}" data-sha="${esc(sha)}"
+    title="Ver cambios de ${esc(path)} en ${esc(sha.slice(0, 8))}" onclick="openChangeFile(this.dataset.file, this.dataset.sha)">
+    ${icon("code")}<span class="change-file-name">${esc(path)}</span>${counters}
+    <span class="attachment-arrow" aria-hidden="true">›</span>
+  </button>`;
+}
+
 function renderEventHtml(e, grouped = false) {
   if ((e.internal_coordination || e.folded_into_message) && !S.showTechLogs) return "";
   const evAttr = e.id != null ? ` id="ev-${Number(e.id)}"` : "";
@@ -327,6 +364,17 @@ function renderEventHtml(e, grouped = false) {
   const isDekaz = Boolean(e.personal_dot && !isTechnical);
   const isMine = isMaster || isDekaz;
   const isAgent = Boolean(e.member || e.specialist || (e.evidence && !isTechnical && !isMine && !e.diff_card));
+
+  if (!isMine && e.project_room_id) {
+    const target = S.rooms.find(r => r.id === e.project_room_id);
+    const current = e.project_room_id === S.room?.id;
+    return `<div class="rich-card"${evAttr}>
+      <div class="rich-card-title">${icon("folder")} ${target ? esc(projectLabel(target)) : "Proyecto independiente"}</div>
+      <div class="work-note">${esc(e.text)}</div>
+      ${current ? '<div class="work-note">Estás en esta sala.</div>' :
+        `<div class="card-actions"><button class="btn-primary" data-id="${esc(e.project_room_id)}" onclick="switchRoom(this.dataset.id)">Abrir sala del proyecto</button></div>`}
+    </div>`;
+  }
 
   if (!isMine && !isAgent) {
     if (e.diff_card) {
@@ -348,16 +396,20 @@ function renderEventHtml(e, grouped = false) {
       return `
         <div class="rich-card"${evAttr}>
           <div class="rich-card-head">
-            <div class="rich-card-title">🔎 ${esc(e.author)}</div>
+            <div class="rich-card-title">${icon("search")} ${esc(e.author)}</div>
             ${e.path ? `<button class="icon-pill" data-path="${esc(e.path)}" onclick="openRepoFile(this.dataset.path)">Ver ${esc(e.path)}</button>` : ""}
           </div>
           <div style="font-size:13px;color:var(--ink);white-space:pre-wrap">${esc(e.text)}</div>
         </div>`;
     }
     if (e.notice) {
+      if (e.service_incident) {
+        const closed = ["available", "superseded"].includes(e.service_incident.state);
+        return `<div class="sys-pill-row"${evAttr}><div class="sys-pill${closed ? '' : ' notice'}">${esc(e.text)}</div></div>`;
+      }
       const needsReset = e.text.includes("Nuevo debate");
-      const btnReset = needsReset ? ` <button class="icon-pill" style="margin-left:6px" onclick="resetDebateNow()">🔄 Nuevo debate</button>` : "";
-      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill notice">⚠️ ${esc(e.text)}${btnReset}</div></div>`;
+      const btnReset = needsReset ? ` <button class="icon-pill" onclick="resetDebateNow()">${icon("retry")} Nuevo debate</button>` : "";
+      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill notice">${esc(e.text)}${btnReset}</div></div>`;
     }
     if (["Pruebas", "Validación estática"].includes(e.author) && e.revision && Number.isInteger(e.exit_code)) {
       return `<div class="sys-pill-row"${evAttr}>
@@ -371,7 +423,7 @@ function renderEventHtml(e, grouped = false) {
       return `<div class="sys-pill-row"${evAttr}><div class="sys-pill">${esc(e.text.split("\n")[0])}${tag}</div></div>`;
     }
     if (e.author === "Dekaz" || e.coordination || e.consultation) {
-      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill">⚙️ ${esc(e.text.split("\n")[0])}</div></div>`;
+      return `<div class="sys-pill-row"${evAttr}><div class="sys-pill">${esc(e.text.split("\n")[0])}</div></div>`;
     }
     if (S.showTechLogs) {
       return `<div class="sys-pill-row"${evAttr}><div class="sys-pill">${esc(e.author)} · ${esc(e.text.split("\n")[0])}</div></div>`;
@@ -386,7 +438,8 @@ function renderEventHtml(e, grouped = false) {
 
   const isOrch = Boolean(!isMine && (e.orchestrator || e.author === "MASTER IA"));
   const rowCls = isDekaz ? "mine dekaz-mine" : isMine ? "mine" : `theirs${isOrch ? " orchestrator-msg" : ""}`;
-  const time = `<time class="bubble-time">${fmtTime(e.at)}</time>`;
+  const model = e.model && e.model !== "local-orchestrator" ? agentConnection(e.provider, e.model) : "";
+  const time = `<time class="bubble-time"${model ? ` title="${esc(model)}"` : ""}>${fmtTime(e.at)}</time>`;
   const quoteHtml = e.quote ? `
     <button type="button" class="quote-block quote-link" onclick="scrollToEvent(${Number(e.quote.id)})">
       <span class="quote-author">${esc(e.quote.author)}</span>
@@ -403,13 +456,13 @@ function renderEventHtml(e, grouped = false) {
         <span class="sender-badge">${badge}</span>
       </div>`;
   } else {
-    const roleTxt = isOrch ? "Arquitecto" : (roleLabel(e.profile || e.evidence?.role) || "Agente");
+    const roleTxt = isOrch ? "Coordinador" : (roleLabel(e.profile || e.evidence?.role) || "Agente");
     const editable = e.member && S.room?.members?.some(m => m.id === e.member);
     const author = editable ? `<button class="sender-link" data-id="${esc(e.member)}" onclick="openEditAgent(this.dataset.id)">${esc(e.author)}</button>` : esc(e.author);
-    const modelLbl = e.model && e.model !== "local-orchestrator" ? `<span class="sender-model">${esc(agentConnection(e.provider, e.model))}</span>` : "";
+    const modelLbl = model && S.showTechLogs ? `<span class="sender-model">${esc(model)}</span>` : "";
     headerHtml = `
       <div class="bubble-header">
-        <span class="sender-name">${author}</span><span class="sender-badge">${esc(roleTxt)}</span>${modelLbl}
+        <span class="sender-name">${author}</span><span class="sender-badge">${esc(roleTxt)}</span>${time}${modelLbl}
       </div>`;
   }
 
@@ -420,14 +473,36 @@ function renderEventHtml(e, grouped = false) {
     ev.duration ? `duración: ${ev.duration}` : "",
     ev.decision || "",
   ].filter(Boolean) : [];
+  if (!isMine && ev?.finish_reason) {
+    const reason = ["length", "max_tokens"].includes(ev.finish_reason)
+      ? `Límite de salida del modelo (${ev.finish_reason})`
+      : `Motivo de finalización · ${ev.finish_reason}`;
+    evParts.push(reason);
+    if (ev.agent) evParts.push(ev.agent);
+    if (ev.model) evParts.push(ev.model);
+    if (ev.run_id) evParts.push(`Turno ${ev.run_id}`);
+    if (ev.previous_run_id) evParts.push(`Turno anterior ${ev.previous_run_id}`);
+  }
+  if (!isMine && ev?.kind === "chat_rate_limited") {
+    const retryAt = new Date(Number(ev.retry_after_until) * 1000);
+    if (!isNaN(retryAt.getTime())) {
+      evParts.push(`Reintento disponible el ${retryAt.toLocaleString("es", {
+        day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit"
+      })}`);
+    }
+    if (ev.model) evParts.push(ev.model);
+  }
   const support = Array.isArray(e.specialist_sources) && e.specialist_sources.length ?
     `<details class="drawer-extra"><summary>Consultas del equipo (${e.specialist_sources.length})</summary>${e.specialist_sources.map(src =>
       `<p><strong>${esc(src.name)}</strong> · ${esc(src.summary)}</p>`).join("")}</details>` : "";
   const files = isAgent ? messageFiles(e) : "";
   const diff = e.diff_preview ? `<pre class="diff-box">${renderDiffHtml(e.diff_preview)}</pre>` + (e.diff_truncated && e.diff_event_id ?
     `<button class="icon-pill" onclick="scrollToEvent(${Number(e.diff_event_id)})">Ir al diff completo</button>` : "") : "";
-  const evidence = evParts.length || support || files || diff ? `<details class="message-evidence"><summary>${ev?.kind === 'fix' ? 'Ver cambios' : 'Ver evidencia'}</summary>
-    ${evParts.length ? `<p>${esc(evParts.join(" · "))}</p>` : ""}${files}${support}${diff}</details>` : "";
+  const proposal = ev?.proposal ? `<pre class="diff-box">${esc(JSON.stringify(ev.proposal, null, 2))}</pre>` : "";
+  const stance = ev?.stance ? `<p>Postura del agente · ${esc(ev.stance)}</p>` : "";
+  const incomplete = ev?.incomplete_metadata ? "<p>El agente devolvió datos técnicos incompletos.</p>" : "";
+  const evidence = evParts.length || support || files || diff || proposal || stance || incomplete ? `<details class="message-evidence"><summary>${ev?.kind === 'fix' ? 'Ver cambios' : 'Ver evidencia'}</summary>
+    ${evParts.length ? `<p>${esc(evParts.join(" · "))}</p>` : ""}${files}${support}${diff}${stance}${proposal}${incomplete}</details>` : "";
 
   let capsuleHtml = "";
   if (!isMine && ev) {
@@ -451,10 +526,13 @@ function renderEventHtml(e, grouped = false) {
       if (/^[a-f0-9]{40,64}$/i.test(verSha) && ["fix", "approval", "duel_pitch", "duel_winner", "release_ready"].includes(ev.kind)) {
         const activeDuel = S.room?.paperclip?.duel;
         const canPickSlot = ev.kind === "duel_pitch" && ev.slot && activeDuel && activeDuel.state === "ready" && activeDuel.duel_id === ev.duel_id;
-        const deltaTag = (ev.added != null || ev.removed != null) ? `<span class="capsule-stat">+${Number(ev.added || 0)}/-${Number(ev.removed || 0)}</span>` : "";
+        const approval = ev.kind === "approval" && ev.decision === "approve"
+          ? `<span class="change-approved">${icon("check")} Cambio aprobado</span>` : "";
         capsuleHtml = `
+          ${changeAttachment(e, verSha)}
           <div class="version-capsule">
-            <span class="capsule-tag">${icon("pkg")} Versión <code>${esc(verSha.slice(0, 8))}</code></span>${deltaTag}
+            ${approval}
+            <span class="capsule-tag">${icon("branch")} <code>${esc(verSha.slice(0, 8))}</code></span>
             <button type="button" class="capsule-btn" data-sha="${esc(verSha)}" data-file="${esc(ev.file || '')}" onclick="openVersionPreview(this.dataset.sha, this.dataset.file)">${icon("eye")} Probar en vivo</button>
             ${canPickSlot ? `<button type="button" class="capsule-btn primary" data-slot="${esc(ev.slot)}" data-duel="${esc(ev.duel_id || '')}" onclick="chooseDuelWinner(this.dataset.slot, this.dataset.duel)">${icon("trophy")} Elegir Opción ${esc(ev.slot)}</button>` : ""}
           </div>`;
@@ -469,7 +547,7 @@ function renderEventHtml(e, grouped = false) {
     checkHtml = receiptBadgeHtml("sent");
   }
 
-  const avatarNode = agentAvatar({name:e.author, avatar:e.avatar, color:isDekaz ? "#167567" : isMaster ? "#4548ad" : e.color}, "msg-avatar");
+  const avatarNode = isMaster ? "" : agentAvatar({name:e.author, avatar:e.avatar, color:e.color, profile:e.profile}, "msg-avatar");
 
   return `
     <div class="msg-row ${rowCls}${grouped ? ' continued' : ''}"${evAttr}>
@@ -478,10 +556,11 @@ function renderEventHtml(e, grouped = false) {
         <div class="bubble">
           ${grouped ? "" : headerHtml}
           ${quoteHtml}
+          ${ev?.kind === "master_answer" && ev.read_only ? '<div class="bubble-foot">Consulta de solo lectura · Sin asignación en este mensaje</div>' : ""}
           <div class="bubble-text">${isMine ? renderMarkdown(e.text) : shortMessage(e.text)}</div>
           ${capsuleHtml}
           ${evidence}
-          <div class="bubble-foot">${time}${checkHtml}</div>
+          ${isMine || grouped ? `<div class="bubble-foot">${time}${checkHtml}</div>` : ""}
           <div class="message-actions">
             <button class="reply-btn-inline" data-author="${esc(isMaster ? 'MASTER' : isDekaz ? 'Dekaz' : e.author)}" data-preview="${esc(e.text.split("\n")[0].slice(0, 60))}" onclick="setReply(${Number(e.id)}, this.dataset.author, this.dataset.preview)">↩ Responder</button>
             <button aria-label="Información del mensaje" title="Información del mensaje" onclick="showMessageInfo(${Number(e.id)})">ⓘ</button>
@@ -500,6 +579,20 @@ function repoIdentity(r) {
   return source + (target ? `<span title="Rama de destino: ${esc(target)}">${icon("branch")}<b>${esc(target)}</b></span>` : "");
 }
 
+function executionLabel(r) {
+  const ex = r.paperclip?.active_execution;
+  if (r.live?.phase === "waiting_service") return r.live.stage || "Esperando servicio";
+  if (!ex) return "";
+  if (ex.state === "running") return r.live?.stage || "Preparando el turno";
+  const labels = {
+    ready:"Preparando el turno", retry_pending:"Preparando el reintento", awaiting_integration:"Lista para integrar",
+    blocked:"Bloqueado", uncertain:"Envío incierto · pendiente de reconciliación",
+    review_stop:"Bloqueado en revisión", paused:"En pausa", approved:"Aprobado para integrar",
+    awaiting_master_approval:"Pendiente de aprobación de MASTER", awaiting_pr_checks:"Esperando las pruebas de la PR"
+  };
+  return labels[ex.state] || ex.state;
+}
+
 function updatePinnedMilestone(r) {
   const bar = document.getElementById("pinnedMilestone");
   const pc = r.paperclip || {};
@@ -507,11 +600,10 @@ function updatePinnedMilestone(r) {
   const proposal = pc.proposal;
   const done = pc.last_delivery;
   const step = pc.next_step;
-  const phases = {execute:"En preparación", verify:"En revisión", close:"En integración"};
   const title = active?.title || proposal?.title || step?.title || done?.title || r.kit_status?.task?.title;
   bar.hidden = !title;
   if (!title) return;
-  const state = active ? (active.awaiting_master_approval ? "Tu decisión" : phases[active.phase] || "En curso") :
+  const state = active ? executionLabel(r) :
     proposal ? (proposal.important ? "Tu decisión" : "Propuesta") : step ? "Siguiente paso" : done ? "Integrado" : "En curso";
   const path = active?.path || proposal?.path || (!step && done?.path) || "";
   const details = [state, title, path].filter(Boolean).join(" · ");
@@ -531,8 +623,8 @@ function showActiveWorkSpec() {
   const mq = pc.milestone_queue || [];
   const lines = [];
   if (ws) {
-    const riskTxt = ws.risk === "high" ? "ALTO (QA sube a Sol / Astra)" : "NORMAL (Cascada rápida en gpt-6-luna)";
-    lines.push(`Compilador: MASTER IA (${ws.mode === "master_architect" ? "Arquitecto Astra" : "AST + anclas locales"})`);
+    const riskTxt = ws.risk === "high" ? "ALTO" : "NORMAL";
+    lines.push(`Compilador: MASTER IA (${ws.mode === "master_architect" ? "planificación con modelo" : "AST + anclas locales"})`);
     lines.push(`Semáforo de riesgo QA: ${riskTxt}`);
     if (ws.director_summary) lines.push(`Resumen: ${ws.director_summary}`);
     if (ws.files_scope?.length) lines.push(`Alcance (${ws.files_scope.length}): ${ws.files_scope.join(", ")}`);
@@ -541,12 +633,12 @@ function showActiveWorkSpec() {
     lines.push(`Propuesta acordada en ${prop.path}: ${prop.title}`);
     if (prop.criteria?.length) lines.push("\nCriterios:\n- " + prop.criteria.join("\n- "));
   } else {
-    lines.push("Sin WorkSpec activo en este instante. Cuando el equipo acuerda un cambio o MASTER IA recibe un encargo, aquí verás las instrucciones exactas que recibe el ejecutor mini.");
+    lines.push("Todavía no hay un plan activo. Cuando el equipo acuerde un cambio, aquí verás las instrucciones de MASTER IA.");
   }
   if (mq.length) {
     lines.push("\nCola MilestonePlan preparada por MASTER IA:\n" + mq.map((m, i) => `${i + 1}. [${m.path}] ${m.title}`).join("\n"));
   }
-  document.getElementById("viewerTitle").textContent = "WorkSpec · Orden compilada por MASTER IA";
+  document.getElementById("viewerTitle").textContent = "Plan de trabajo · MASTER IA";
   document.getElementById("viewerContent").textContent = lines.join("\n");
   openModal("modalViewer");
 }
@@ -560,46 +652,316 @@ function updatePipelineRail(r) {
   }
   rail.hidden = false;
   const pc = r.paperclip || {};
-  const live = r.live || {};
   const exec = pc.active_execution;
-  const duel = pc.duel;
-  const hasDebateDone = Boolean((r.events || []).some(e => e.member || e.specialist));
-  const debateActive = Boolean(live.active && ["chat", "advice"].includes(live.phase));
-  const specDone = Boolean(exec?.work_spec || pc.proposal || duel || (pc.milestone_queue || []).length);
-  const codeActive = Boolean((exec && exec.phase === "execute" && (live.active || exec.state === "running")) || (duel && duel.state === "running"));
-  const codeDone = Boolean((exec && (exec.phase === "verify" || exec.phase === "close" || exec.delivery_files?.length)) || (duel && duel.state === "ready") || pc.last_delivery);
-  const qaActive = Boolean(exec && exec.phase === "verify" && (live.active || exec.state === "running"));
-  const qaDone = Boolean((exec && (exec.phase === "close" || exec.approved_sha)) || (duel && duel.state === "ready") || pc.last_delivery);
-  const previewReady = Boolean((duel && duel.state === "ready") || exec?.delivery_files?.length || pc.last_delivery || (pc.version_timeline || []).length);
-  const costTxt = fmtUsd(pc.spend?.usd || r.usage?.cost_usd || 0);
-  const stCls = (active, done) => active ? "active" : done ? "done" : "";
-  const isDuelReady = duel && duel.state === "ready";
-  const previewLabel = isDuelReady ? `Split A/B listo · ${costTxt}` : `Preview · ${costTxt}`;
-  const key = JSON.stringify([debateActive, hasDebateDone, specDone, codeActive, codeDone, qaActive, qaDone, previewReady, previewLabel]);
+  const phase = r.live?.active ? r.live.phase : exec?.phase;
+  const duelReady = pc.duel?.state === "ready";
+  const planning = Boolean(pc.proposal || r.live?.active || pc.pending_review || pc.auto_chain?.active);
+  const delivered = !exec && !planning && !pc.duel && Boolean(pc.last_delivery || pc.version_timeline?.length);
+  // A previous delivery must never mark a new task as complete.
+  const approved = Boolean(exec?.approved_sha || exec?.phase === "close" || delivered);
+  const coded = Boolean(approved || exec?.delivery_files?.length || phase === "verify" || duelReady);
+  const planned = Boolean(coded || exec || pc.duel || phase === "execute");
+  const steps = [
+    ["Plan", planned, !planned && planning, "showActiveWorkSpec()", "Ver WorkSpec y objetivo"],
+    ["Código", coded, planned && !coded, "setDetailView('changes')", "Ver archivos y diferencias"],
+    ["Revisión", approved, coded && !approved, "setDetailView('activity')", "Ver actividad y revisión"],
+    [duelReady ? "Split A/B listo" : "Entrega", delivered, approved && !delivered,
+      duelReady ? "openDuelSandbox()" : "openPreviewTab()", "Abrir vista previa e historial"]
+  ];
+  const key = JSON.stringify(steps);
   if (rail.dataset.key === key) return;
   rail.dataset.key = key;
-  rail.innerHTML =
-    `<span class="rail-step ${stCls(debateActive, hasDebateDone)}" title="Conversación ligera del equipo con posturas reales">${icon("chat")}<span>Debate</span></span>` +
-    `<span class="rail-connector"></span>` +
-    `<button type="button" class="rail-step ${stCls(false, specDone)}" onclick="showActiveWorkSpec()" title="Ver WorkSpec masticado por MASTER IA">${icon("spec")}<span>WorkSpec</span></button>` +
-    `<span class="rail-connector"></span>` +
-    `<span class="rail-step ${stCls(codeActive, codeDone)}" title="Ejecutores rápidos tiran código directo con contexto recortado">${icon("bolt")}<span>Código Mini</span></span>` +
-    `<span class="rail-connector"></span>` +
-    `<span class="rail-step ${stCls(qaActive, qaDone)}" title="Smoke checks deterministas + revisión QA independiente">${icon("shield")}<span>Smoke + QA</span></span>` +
-    `<span class="rail-connector"></span>` +
-    `<button type="button" class="rail-step ${stCls(isDuelReady, previewReady)}" onclick="${isDuelReady ? 'openDuelSandbox()' : 'openPreviewTab()'}" title="Abrir vista previa aislada y línea temporal">${icon(isDuelReady ? "duel" : "eye")}<span>${esc(previewLabel)}</span></button>`;
+  rail.innerHTML = steps.map(([name, done, current, action, title]) =>
+    `<button type="button" class="rail-step${done ? " done" : current ? " active" : ""}" onclick="${action}"
+      title="${title}" ${current ? 'aria-current="step"' : ""}>
+      <span class="step-marker">${done ? icon("check") : ""}</span><span>${name}</span>
+      ${done ? '<span class="sr-only">Completado</span>' : ""}</button>`
+  ).join('<span class="rail-connector"></span>');
+}
+
+function reviewAction(r, now = Date.now() / 1000) {
+  const pending = r.paperclip?.pending_review;
+  const fresh = {label:"Buscar mejoras", detail:"", id:null, disabled:searchUnavailable(r)};
+  if (!pending) return fresh;
+  const previous = pending.revision ? ` (${pending.revision.slice(0, 10)})` : "";
+  if (pending.state === "stale") {
+    return {...fresh, detail:`El proyecto cambió desde la última revisión${previous}. Puedes iniciar otra sobre el commit actual.`};
+  }
+  if (pending.state === "incomplete") {
+    return {...fresh, detail:`La revisión${previous} quedó incompleta y agotó su reintento. Buscar mejoras inicia una revisión nueva.`};
+  }
+  const agent = pending.agent ? ` · ${pending.agent}` : "";
+  const remaining = Math.max(0, Math.ceil(Number(pending.retry_at || 0) - now));
+  const messages = {
+    ready:"Revisión pendiente",
+    running:"Revisión en curso",
+    uncertain:"Resultado sin confirmar. Comprueba el historial del proveedor.",
+    rate_limited:remaining ? `El proveedor permite retomar la revisión a las ${new Date(Number(pending.retry_at) * 1000).toLocaleTimeString("es-ES")}.` : "La espera del proveedor ha terminado.",
+  };
+  const canResume = pending.state === "ready" || (pending.state === "rate_limited" && !remaining);
+  return {label:"Retomar revisión", id:pending.id, disabled:!canResume || searchUnavailable(r),
+          detail:(messages[pending.state] || "Estado de la revisión pendiente de confirmar.") + agent};
+}
+
+function renderReviewControls(r) {
+  const target = r.review_target || {};
+  const pending = r.paperclip?.pending_review;
+  const revision = pending && !["stale", "incomplete"].includes(pending.state) ? pending.revision || target.revision : target.revision;
+  const commit = value => value ? `<code title="${esc(value)}">${esc(value.slice(0, 10))}</code>` : "commit sin confirmar";
+  const source = document.getElementById("reviewTarget");
+  source.innerHTML = target.path ? `El equipo revisa <bdi>${esc(target.path)}</bdi> · ${esc(target.branch || "sin rama")} · ${commit(revision)}` : "";
+  const application = document.getElementById("reviewApplication");
+  const otherCheckout = target.matches_application === false && !!target.application_path;
+  const otherRevision = !!(target.application_revision && revision && revision !== target.application_revision);
+  application.hidden = !(target.application_path && (otherCheckout || otherRevision));
+  application.innerHTML = application.hidden ? "" : `Dot Chat abierto desde <bdi>${esc(target.application_path)}</bdi> · ${commit(target.application_revision)}`;
+  document.getElementById("btnOpenApplicationRoom").hidden = !otherCheckout;
+  const action = reviewAction(r);
+  document.getElementById("quickSearchLabel").textContent = action.label;
+  const status = document.getElementById("reviewStatus");
+  if (status.textContent !== action.detail) status.textContent = action.detail;
+  status.hidden = !action.detail;
+  const search = document.getElementById("btnConsultCode");
+  search.disabled = S.consultBusy || S.workBusy || action.disabled;
+  search.title = action.detail || (action.disabled ? "Disponible al terminar el turno o la tarea" : "Comparar oportunidades de mejora");
+  document.getElementById("consultLabel").textContent = S.consultBusy && !pending ? "Consultando…" : action.label;
+}
+
+async function openApplicationRoom() {
+  const previous = S.room;
+  const target = previous?.review_target;
+  if (!target?.application_path || target.matches_application !== false) return;
+  const button = document.getElementById("btnOpenApplicationRoom");
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const data = await api("/api/projects/link", {path:target.application_path, project_name:"Dot Chat"});
+    if (S.room?.id !== previous.id) return;
+    if (data.active_room?.review_target?.matches_application !== true) {
+      throw new Error("La sala devuelta corresponde a otra carpeta. Comprueba la carpeta de la aplicación.");
+    }
+    await switchRoom(data.active_room.id);
+  } catch (e) { toast(e.message, true); }
+  finally { button.disabled = false; }
+}
+
+function verifiedArtifact(project) {
+  return project?.status === "verified" && project.tests?.ok === true && Boolean(project.sha);
+}
+
+function firstMilestone(r) {
+  const plan = r?.studio_launch;
+  if (!plan || !r.studio_project || r.engine !== "paperclip" || verifiedArtifact(r.studio_project) ||
+      (r.blocked && plan.state !== "paused") || r.paperclip?.active_execution ||
+      r.studio_state?.task_title || r.studio_state?.active) return null;
+  const status = {needs_consent:"Autorización pendiente · NVIDIA Build", needs_setup:"Falta configurar la sala",
+    queued:"En cola", planning:"Preparando el plan", submitted:"Encargo enviado al equipo",
+    paused:"En pausa", cancelled:"Cancelado", blocked:"Se necesita tu intervención", idle:"Pendiente"}[plan.state];
+  if (!status || (!plan.action && plan.state === "idle")) return null;
+  const label = {authorize:"Revisar permiso", configure:"Configurar motores", preferences:"Revisar delegación",
+    start:"Iniciar primer hito", retry:"Reintentar"}[plan.action];
+  return {status, label, action:plan.action, busy:S.studioRequests.get(r.id)?.busy === true};
+}
+
+async function runStudioLaunch(button) {
+  const room = S.room, step = firstMilestone(room);
+  if (!step?.label || step.busy || S.workBusy || button.disabled || button.dataset.room !== room.id || button.dataset.action !== step.action) return;
+  if (step.action === "preferences") {
+    await openConnectionsModal();
+    if (S.room?.id === room.id) document.getElementById("prefDelegated").focus();
+    return;
+  }
+  if (["authorize", "configure"].includes(step.action)) return openCodeSettings(true);
+  const selection = roomSelection;
+  let pending = S.studioRequests.get(room.id);
+  if (pending?.action !== step.action || pending?.sha !== room.studio_project.sha || pending?.state !== room.studio_launch.state) {
+    pending = {action:step.action, state:room.studio_launch.state, sha:room.studio_project.sha, request:{
+      room_id:room.id, request_id:crypto.randomUUID()
+    }};
+    S.studioRequests.set(room.id, pending);
+  }
+  // A retry after a lost response must reuse the ID without consuming the user's draft or reply.
+  pending.busy = true;
+  renderStudioObjective(room);
+  try {
+    const res = await api("/api/studio/start", pending.request);
+    if (S.room?.id === room.id && selection === roomSelection) {
+      if (res.room?.id === room.id) applyChatResult(res);
+      else await loadBootstrap(room.id, true);
+    }
+    S.studioRequests.delete(room.id);
+  } catch (e) {
+    if (S.room?.id === room.id) toast(e.message, true);
+  } finally {
+    pending.busy = false;
+    if (S.room?.id === room.id) renderStudioObjective(S.room);
+  }
+}
+
+function showStudioTools() {
+  setDetailView("activity");
+  document.getElementById("studioDiagnostics").scrollIntoView({block:"nearest"});
+  document.getElementById("btnStudioHealth").focus();
+}
+
+function studioProgress(r) {
+  const project = r.studio_project;
+  const turn = r.studio_state || {};
+  const stage = {define:"Definición", execute:"Implementación", verify:"Revisión", close:"Integración",
+    advice:"Consulta", chat:"Conversación"}[turn.phase] || turn.phase;
+  const verified = verifiedArtifact(project);
+  const nextPhase = {define:"Acordar criterios de aceptación.", execute:"Verificar la entrega en la rama de trabajo.",
+    verify:"Registrar la decisión de revisión.", close:"Comprobar la integración."}[turn.phase];
+  const next = turn.task_title || r.blocked || turn.active
+    ? turn.next_step || (turn.active && nextPhase) : project?.next_step || turn.next_step;
+  const title = turn.task_title || turn.objective || project?.objective || project?.title;
+  const first = firstMilestone(r);
+  if (first) return {title, next:r.studio_launch.detail, running:false, verified,
+    status:"Primer hito · " + first.status, first};
+  const preparing = r.live?.active && r.live?.confirmed === false;
+  const running = Boolean(turn.active && !r.blocked && !preparing);
+  const label = {paused:"En pausa", blocked:"Bloqueado", review_stop:"Revisión detenida",
+    incomplete:"Revisión incompleta", waiting_service:"Esperando servicio", rate_limited:"Esperando disponibilidad",
+    awaiting_master_approval:"Pendiente de aprobación", retry_pending:"Reintento pendiente",
+    awaiting_integration:"Lista para integrar", done:"Cierre completado"}[turn.state];
+  const status = r.blocked ? "En pausa" : label || (preparing ? r.live.stage || "Preparando el turno" : running ? (stage || "En curso") :
+    executionLabel(r) || (turn.task_title ? (stage || "Tarea pendiente") :
+      verified ? "Pruebas superadas" : project?.status === "scaffold" ? "Base del proyecto" : "Pendiente de verificar"));
+  const evidence = [status, turn.actor, turn.engine, (turn.sha || project?.sha || "").slice(0, 8)].filter(Boolean);
+  return {title, next, running, verified, status: evidence.join(" · ")};
+}
+
+function renderStudioObjective(r) {
+  const card = document.getElementById("studioObjective");
+  const project = r.studio_project;
+  const state = r.studio_state;
+  if (!verifiedArtifact(project) || S.studioApps.get(r.id)?.sha !== project.sha) S.studioApps.delete(r.id);
+  card.hidden = !project && !(state?.task_title || (state?.active && state.objective));
+  if (card.hidden) return;
+  const {title, next, running, verified, status, first} = studioProgress(r);
+  const launch = verified && ({app:"Abrir aplicación", preview:"Vista previa", command:"Ver comando"})[project.open_mode];
+  const app = S.studioApps.get(r.id);
+  const canCancel = r.engine === "paperclip" && Boolean(r.paperclip?.active_execution ||
+    r.paperclip?.pending_review || r.paperclip?.auto_chain?.finishing || state?.state === "incomplete" ||
+    r.studio_launch?.requested || r.studio_launch?.state === "blocked");
+  const key = JSON.stringify([r.id, title, next, running, status, verified, project?.sha, launch, !!app, canCancel, S.workBusy, first]);
+  if (card.dataset.key === key) return;
+  card.dataset.key = key;
+  card.dataset.first = first ? "true" : "false";
+  const symbol = running ? "bolt" : verified && !state?.task_title && !r.blocked ? "check" : "spec";
+  card.innerHTML = `<button type="button" class="objective-main" onclick="showStudioDetails()" title="Ver el objetivo, los criterios y las pruebas">
+      <span class="objective-status" role="status">${icon(symbol)}${esc(status)}</span>
+      <span><strong>${esc(title)}</strong></span>
+      ${next ? `<span class="objective-next">${first ? "" : "Siguiente · "}${esc(next)}</span>` : ""}
+    </button>
+    <div class="objective-actions">
+      ${first?.label ? `<button type="button" class="btn-primary" data-room="${esc(r.id)}" data-action="${esc(first.action)}"
+        onclick="runStudioLaunch(this)" ${first.busy || S.workBusy ? 'disabled' : ''}>${first.busy ? "Enviando…" : esc(first.label)}</button>` : ""}
+      ${first ? '<button type="button" class="icon-pill" onclick="showStudioTools()" aria-controls="studioDiagnostics">Herramientas</button>' : ""}
+      ${launch && app?.sha === project?.sha ? `<a id="studioAppLink" href="${esc(app.url)}" target="_blank" rel="noopener noreferrer">Abrir aplicación</a>` :
+        launch ? `<button class="btn-primary" onclick="openStudioArtifact(this)">${esc(launch)}</button>` : ""}
+      ${app ? `<button class="icon-pill" onclick="closeStudioApp(this)">Cerrar aplicación</button>` : ""}
+      ${canCancel ? `<button class="icon-pill" onclick="workAction('cancelStudio')" ${S.workBusy ? 'disabled' : ''}>Cancelar tarea</button>` : ""}
+    </div>`;
+}
+
+function showStudioDetails() {
+  const r = S.room;
+  if (!r) return;
+  const p = r.studio_project || {}, turn = r.studio_state || {};
+  const {status, title, next} = studioProgress(r);
+  const lines = [p.objective || turn.objective || title, status];
+  if (turn.task_title) lines.push("Tarea · " + turn.task_title);
+  if (next) lines.push("Siguiente paso · " + next);
+  const owners = r.paperclip?.task_responsibilities || {};
+  const phases = {define:"Definición", execute:"Implementación", verify:"Revisión", close:"Integración"};
+  const assignments = Object.keys(phases).filter(phase => owners[phase]).map(phase => phases[phase] + " · " + owners[phase]);
+  if (assignments.length) lines.push("\nResponsables de esta tarea", ...assignments);
+  if (p.criteria?.length) lines.push("\nCriterios de aceptación", ...p.criteria.map(x => "• " + x));
+  if (p.sha) lines.push("\nVersión del proyecto", p.sha);
+  if (p.tests?.summary) lines.push(p.code_updated ? "Comprobaciones registradas" : "Pruebas de esa versión", p.tests.summary);
+  if (p.path) lines.push("\nCarpeta local", p.path);
+  if (p.artifact) lines.push("Archivo principal", p.artifact);
+  if (verifiedArtifact(p) && p.open_mode === "command" && p.run_command) lines.push("\nComando de ejecución", p.run_command);
+  if (p.status === "pending" && p.code_updated && p.run_command) {
+    lines.push("\nEl código ha cambiado. Revisa los cambios antes de ejecutar este comando manualmente.", p.run_command);
+  }
+  document.getElementById("viewerTitle").textContent = p.title || "Objetivo y progreso";
+  document.getElementById("viewerContent").textContent = lines.join("\n");
+  openModal("modalViewer");
+}
+
+async function openStudioArtifact(button) {
+  const room = S.room, p = room?.studio_project;
+  if (button.disabled || !verifiedArtifact(p)) return;
+  if (p.open_mode === "preview") return openVersionPreview(p.sha, p.artifact);
+  if (p.open_mode === "command") return showStudioDetails();
+  if (p.open_mode !== "app") return;
+  button.disabled = true;
+  button.textContent = "Abriendo…";
+  try {
+    const data = await api("/api/studio/open", {room_id:room.id});
+    const url = new URL(data.url);
+    if (url.protocol !== "http:" || !["127.0.0.1","localhost","[::1]"].includes(url.hostname) || url.username || url.password)
+      throw new Error("La aplicación no devolvió una dirección local válida.");
+    S.studioApps.set(room.id, {url:url.href, sha:p.sha});
+    if (S.room?.id !== room.id || S.room.studio_project?.sha !== p.sha || !verifiedArtifact(S.room.studio_project)) return;
+    renderStudioObjective(S.room);
+    document.getElementById("studioAppLink").click();
+  } catch (e) {
+    if (S.room?.id === room.id) toast(e.message + " Revisa el proyecto y vuelve a intentarlo.", true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Abrir aplicación";
+  }
+}
+
+async function closeStudioApp(button) {
+  const id = S.room?.id;
+  if (!S.studioApps.has(id) || button.disabled) return;
+  button.disabled = true;
+  try {
+    await api("/api/studio/close", {room_id:id});
+    S.studioApps.delete(id);
+    if (S.room?.id === id) {
+      renderStudioObjective(S.room);
+      toast("Aplicación local cerrada. Los datos se conservan.");
+    }
+  } catch (e) {
+    if (S.room?.id === id) toast(e.message, true);
+  } finally { button.disabled = false; }
+}
+
+function studioCanResume(r) {
+  if (r.engine !== "paperclip" || r.paperclip?.active_execution?.state === "review_stop") return false;
+  const state = r.studio_state?.state || r.paperclip?.active_execution?.state;
+  return Boolean(r.blocked || r.studio_launch?.state === "paused" || ["paused", "blocked", "retry_pending", "incomplete"].includes(state) ||
+    (r.paperclip?.auto_chain?.paused && (r.paperclip?.active_execution || r.paperclip?.pending_review || r.paperclip?.auto_chain?.finishing)));
 }
 
 function updateRoomHeader(r) {
   updatePinnedMilestone(r);
   updatePipelineRail(r);
+  renderStudioObjective(r);
   const subbar = document.getElementById("studioSubbar");
   if (subbar) {
-    subbar.hidden = Boolean(document.getElementById("pipelineRail")?.hidden && document.getElementById("pinnedMilestone")?.hidden);
+    if (r.studio_project) document.getElementById("pinnedMilestone").hidden = true;
+    subbar.hidden = document.getElementById("pipelineRail")?.hidden && document.getElementById("pinnedMilestone")?.hidden;
   }
   const title = document.getElementById("headerTitle");
-  title.title = title.textContent = r.name;
+  title.title = title.textContent = projectLabel(r);
   document.getElementById("headerRepo").innerHTML = repoIdentity(r);
+  const branch = document.getElementById("branchName");
+  branch.title = branch.textContent = r.review_target?.branch || r.kit_status?.target || "Local";
+  const roster = roomCompanions(r).filter(m => !m.approval_required);
+  const faces = r.engine === "paperclip" ? [{name:"MASTER IA"}, ...roster] : roster;
+  const avatars = document.getElementById("teamAvatars");
+  const faceKey = JSON.stringify(faces.slice(0,4).map(m => [m.name, m.avatar, m.color]));
+  if (avatars.dataset.key !== faceKey) {
+    avatars.dataset.key = faceKey;
+    avatars.innerHTML = faces.slice(0,4).map(m => agentAvatar(m, "top-bot")).join("");
+    avatars.hidden = !faces.length;
+  }
   document.getElementById("btnPersonalDot").textContent = r.personal_dot_enabled ? "Mi Dot · Canal activo" : "Mi Dot de ChatGPT";
   const dot = document.getElementById("headerDot");
   const sub = document.getElementById("headerSubtitle");
@@ -607,6 +969,9 @@ function updateRoomHeader(r) {
   if (r.blocked) {
     dot.className = "status-dot paused";
     sub.textContent = a.detail || "Grupo en pausa";
+  } else if (r.live?.phase === "waiting_service") {
+    dot.className = "status-dot paused";
+    sub.textContent = r.live.stage || "Esperando servicio";
   } else if (r.live && r.live.active) {
     dot.className = "status-dot typing";
     const qTxt = r.live.queued && r.live.queued.length ? ` (después: @${r.live.queued.join(", @")})` : "";
@@ -617,17 +982,19 @@ function updateRoomHeader(r) {
       a.status === "permission" ? "Permiso pendiente" :
       a.active ? (a.detail || "Coordinación automática") :
       r.job_card?.state === "error" ? "Intervención incompleta" :
-      r.paperclip?.active_execution ? `Tarea · ${r.paperclip.active_execution.title}` :
+      r.paperclip?.active_execution ? `${executionLabel(r)} · ${r.paperclip.active_execution.title}` :
       r.kit_status?.task ? `Tarea · ${r.kit_status.task.title}` : "Sin actividad";
   }
-  const count = roomCompanions(r).filter(m => !m.approval_required).length;
+  const count = roster.length;
   const advisors = r.engine === "paperclip" ? (r.paperclip?.specialist_profiles || []).filter(p => !p.planned && p.status === "running").length : 0;
-  sub.title = sub.textContent = `${count} agente${count === 1 ? '' : 's'}${advisors ? ` + ${advisors} de apoyo` : ''} · ${sub.textContent}`;
+  const state = sub.textContent;
+  sub.textContent = `${count} agente${count === 1 ? '' : 's'}${advisors ? ` + ${advisors} de apoyo` : ''}${state === "Sin actividad" ? "" : " · " + state}`;
+  const serviceStates = {available:"disponible", starting:"iniciando", reconnecting:"reconectando", failed:"fallo"};
+  const services = Object.entries(r.service_status || {}).map(([name, info]) =>
+    `${name}: ${serviceStates[info.state] || info.state}`);
+  sub.title = [sub.textContent, ...services].join("\n");
 
-  const search = document.getElementById("btnConsultCode");
-  search.disabled = S.consultBusy || S.workBusy || searchUnavailable(r);
-  search.title = searchUnavailable(r) ? "Disponible al terminar el turno o la tarea" : "Comparar oportunidades de mejora";
-  document.getElementById("consultLabel").textContent = S.consultBusy ? "Consultando…" : "Buscar mejoras";
+  renderReviewControls(r);
   const decision = r.paperclip?.active_execution?.awaiting_master_approval || (!r.paperclip?.active_execution && r.paperclip?.proposal?.important) || a.can_integrate;
   document.getElementById("btnToggleDrawer").className = `hdr-btn${decision ? ' needs-decision' : ''}`;
   document.getElementById("detailsButtonLabel").textContent = decision ? "Tu decisión" : "Detalles";
@@ -642,13 +1009,16 @@ function updateRoomHeader(r) {
   }
   const btnStop = document.getElementById("btnStopResume");
   const pcChain = r.paperclip?.auto_chain;
-  const pcStopVisible = r.engine === "paperclip" && (r.paperclip?.active_execution || pcChain?.active || pcChain?.paused || r.live?.active || r.blocked);
-  btnStop.style.display = pcStopVisible || (r.blocked && (a.can_resume !== false || a.confirm_stop)) ||
-    (!r.blocked && !a.can_integrate && (r.live?.active || a.active || r.job_card?.state === "error")) ? "inline-flex" : "none";
-  btnStop.textContent = (r.blocked || pcChain?.paused) ? "Reanudar" : "Pausar";
+  const canResume = studioCanResume(r);
+  const showPause = r.engine === "paperclip"
+    ? canResume || r.studio_launch?.requested || pcChain?.active || r.live?.active || ["running", "ready"].includes(r.paperclip?.active_execution?.state)
+    : (r.blocked && (a.can_resume !== false || a.confirm_stop)) ||
+      (!r.blocked && !a.can_integrate && (r.live?.active || a.active || r.job_card?.state === "error"));
+  btnStop.style.display = showPause ? "inline-flex" : "none";
+  btnStop.textContent = (r.blocked || canResume) ? "Reanudar" : "Pausar";
   const btnFinish = document.getElementById("btnFinishRelease");
   if (btnFinish) {
-    const showFinish = r.engine === "paperclip" && Boolean(r.paperclip?.active_execution || pcChain?.active || pcChain?.paused || pcChain?.finishing || r.live?.active || (r.files && r.files.length > 0));
+    const showFinish = r.engine === "paperclip" && !firstMilestone(r) && Boolean(r.paperclip?.active_execution || pcChain?.active || pcChain?.paused || pcChain?.finishing || r.live?.active || (r.files && r.files.length > 0));
     btnFinish.style.display = showFinish ? "inline-flex" : "none";
     btnFinish.disabled = S.workBusy || Boolean(pcChain?.finishing);
     btnFinish.innerHTML = `${icon(pcChain?.finishing ? "clock" : "check")}<span>${pcChain?.finishing ? "Finalizando…" : "Finalizar versión"}</span>`;
@@ -676,7 +1046,7 @@ function applyRoomDelta(delta, scrollBottom = false) {
   // Merge updated metadata cleanly into active room
   for (const k of ["automation", "engine", "paperclip", "team", "team_assessment", "agent_setup", "blocked", "pending",
                    "limits", "usage", "members", "default_recipient", "kit_status", "work", "draft",
-                   "job_card", "retry", "live"]) {
+                   "job_card", "retry", "live", "service_status", "review_target", "studio_project", "studio_state", "studio_launch"]) {
     if (k in delta) S.room[k] = delta[k];
   }
   if (delta.budget) S.budget = delta.budget;
@@ -685,7 +1055,15 @@ function applyRoomDelta(delta, scrollBottom = false) {
     if (idx >= 0) S.rooms[idx] = delta.room_summary;
   }
 
-  // Append only brand-new events directly to DOM without touching existing nodes
+  for (const updated of delta.updated_events || []) {
+    const index = S.room.events.findIndex(e => e.id === updated.id);
+    if (index < 0 || S.room.events[index].text === updated.text) continue;
+    S.room.events[index] = updated;
+    const node = document.getElementById(`ev-${updated.id}`);
+    if (node) node.outerHTML = renderEventHtml(updated);
+  }
+
+  // Append new events without redrawing the conversation.
   const existingIds = new Set((S.room.events || []).map(x => x.id));
   for (const e of (delta.events || [])) {
     if (!existingIds.has(e.id)) {
@@ -745,7 +1123,7 @@ function renderLiveBubble(live) {
   const role = roleLabel(member?.profile || live.profile) || live.role || "Agente";
   slot.innerHTML = `
     <div class="msg-row theirs">
-      ${agentAvatar(live, "msg-avatar")}
+      ${agentAvatar({...member, ...live, name:live.name || live.agent || member?.name}, "msg-avatar")}
       <div class="msg-col">
         <div class="bubble">
           <div class="bubble-header">
@@ -778,21 +1156,9 @@ function workPanel(r, inline) {
     if (inline && !isErr && !ex.awaiting_master_approval) return "";
     const isDone = ex.can_integrate;
     const cls = isDone ? "approved" : isErr ? "error" : "neutral";
-    const statusLabels = {
-      ready: "Listo para avanzar",
-      running: "Ejecutando en Hermes…",
-      blocked: "Detenido · requiere reanudar",
-      paused: "En pausa",
-      uncertain: "Conexión incierta · reconcilia antes de repetir",
-      review_stop: "Detenido tras 2 rechazos",
-      approved: "Aprobado · listo para integrar",
-      awaiting_master_approval: "Cambio grande · requiere aprobación de MASTER",
-      awaiting_pr_checks: "Esperando checks de PR en GitHub",
-      retry_pending: "Preparando reintento compacto",
-    };
     const btns = [];
     if (["paused", "blocked", "retry_pending"].includes(ex.state)) {
-      btns.push(`<button class="btn-primary" onclick="paperclipAction('resume')">Reanudar</button>`);
+      btns.push(`<button class="btn-primary" onclick="workAction('resume')">Reanudar</button>`);
     }
     if (ex.awaiting_master_approval) {
       btns.push(`<button class="btn-primary" onclick="paperclipAction('approve-large', {sha:'${esc(ex.approved_sha || ex.head_sha)}'})">Aprobar cambio grande (MASTER)</button>`);
@@ -801,9 +1167,9 @@ function workPanel(r, inline) {
       btns.push(`<button class="btn-primary" onclick="paperclipAction('integrate', {sha:'${esc(ex.approved_sha)}'})">Integrar cambio</button>`);
     }
     btns.push(`<button class="btn-secondary" onclick="paperclipAction('reconcile')">Reconciliar</button>`);
-    btns.push(`<button class="btn-secondary" onclick="paperclipAction('cancel')">Cancelar</button>`);
+    btns.push(`<button class="btn-secondary" onclick="workAction('cancelStudio')">Cancelar</button>`);
     const largeInfo = (ex.large_change_reasons || []).length ? ` · ${ex.large_change_reasons.join(" ")}` : "";
-    const det = (statusLabels[ex.state] || ex.state) + largeInfo + (ex.last_error ? ` · ${ex.last_error}` : "");
+    const det = executionLabel(r) + largeInfo + (ex.last_error ? ` · ${ex.last_error}` : "");
     return `<div class="work-card ${cls}${inline ? ' inline' : ''}">
       <div class="work-title">Paperclip · ${esc(ex.path)} · ${esc(ex.phase)} (${esc(ex.owner)})</div>
       <div class="work-detail">${esc(ex.title)}</div>
@@ -919,9 +1285,10 @@ function workPanel(r, inline) {
     title = S.prefs.auto_work === false ? "Conversación manual" : "A la espera de un encargo";
     detail = a.delegated ? "Dekaz puede iniciar la mejora que elija el equipo." :
       S.prefs.auto_work === false ? "Puedes revisar una idea antes de empezar." : "El equipo comparará opciones cuando pidas una mejora.";
+    const review = reviewAction(r);
     return `<section class="work-status work-idle"><span class="metric-icon">${icon('code')}</span>
       <div><strong>${esc(title)}</strong><p>${esc(detail)}</p></div></section>` +
-      (live ? "" : `<div class="work-shortcuts">${button('inspect', 'Buscar mejoras', false, S.consultBusy || searchUnavailable(r))}${button('manual', 'Definir manualmente')}</div>`);
+      (live ? "" : `<div class="work-shortcuts">${button('inspect', review.label, false, S.consultBusy || review.disabled)}${button('manual', 'Definir manualmente')}</div>`);
   }
   const flow = a.flow || {};
   if (flow.responsable) extra += `<div class="work-note">Responsable: ${esc(flow.responsable)}</div>`;
@@ -942,7 +1309,7 @@ function roleLabel(role, team = S.room?.team) {
 }
 
 function agentConnection(provider, model) {
-  const known = {openai:"OpenAI", free:"Gratis", openrouter:"OpenRouter", gemini:"Gemini", groq:"Groq", ollama:"Ollama", deepseek:"DeepSeek", hermes:"Hermes", paperclip:"Paperclip"};
+  const known = {openai:"OpenAI", free:"Gratis", openrouter:"OpenRouter", nvidia:"NVIDIA Nemotron", gemini:"Gemini", groq:"Groq", ollama:"Ollama", deepseek:"DeepSeek", hermes:"Hermes", paperclip:"Paperclip"};
   const name = known[provider] || S.connections.find(c => c.id === provider)?.label?.split(" (")[0] || provider;
   return [name, /^(auto|smart)$/i.test(model) ? "Auto" : model].filter(Boolean).join(" · ");
 }
@@ -953,7 +1320,8 @@ function isLiveMember(live, p) {
 
 function liveModel(live) {
   const known = live.model && !/^(auto|smart)$/i.test(live.model);
-  return agentConnection(live.provider, known ? live.model : "Modelo por confirmar");
+  const label = known && live.model_confirmed === false ? `solicitado: ${live.model}` : live.model;
+  return agentConnection(live.provider, known ? label : "Modelo por confirmar");
 }
 
 function agentFacts(r, p) {
@@ -1055,10 +1423,15 @@ function drawTeam(r) {
     `Revisión ${assessment.revision.slice(0,10)} · Complejidad ${complexity[assessment.complexity]} · Riesgo ${levels[assessment.risk]}` : "";
 }
 
-function setDetailView(view) {
+function setDetailView(view, open = true) {
+  const drawer = document.getElementById("infoDrawer");
+  if (open) {
+    drawer.classList.remove("collapsed");
+    document.getElementById("btnToggleDrawer").ariaExpanded = "true";
+  }
   const changed = S.detailView !== view;
   S.detailView = view;
-  for (const [key, suffix] of [["team","Team"],["activity","Activity"],["preview","Preview"]]) {
+  for (const [key, suffix] of [["changes","Changes"],["team","Team"],["activity","Activity"],["preview","Preview"]]) {
     document.getElementById(`show${suffix}`).ariaPressed = String(key === view);
     document.getElementById(`details${suffix}`).hidden = key !== view;
   }
@@ -1067,7 +1440,9 @@ function setDetailView(view) {
     S.room?.paperclip?.proposal?.important ||
     S.room?.automation?.can_integrate
   );
-  const hideBottomCards = view === "preview" && !hasUrgentDecision;
+  const hideBottomCards = view === "changes" || (view === "preview" && !hasUrgentDecision);
+  if (view === "changes" && typeof renderChanges === "function" && !drawer.classList.contains("collapsed")) renderChanges(S.room);
+  if (changed) drawer.scrollTop = 0;
   document.getElementById("drawerWorkSection").hidden = hideBottomCards;
   document.getElementById("drawerUsageSection").hidden = hideBottomCards;
   if (view !== "preview") {
@@ -1335,7 +1710,8 @@ async function refreshPreview({force = false, path = null, pinSha = undefined} =
       p.sha = catalog.sha;
       p.origin = catalog.origin;
       p.path = p.selected && p.files.some(f => f.path === p.path) ? p.path : (catalog.entry || p.files[0]?.path || null);
-      const originLbl = p.origin === "pinned" ? "Versión histórica/duelo" : p.origin === "delivery" ? "Entrega en revisión" : "Rama de destino";
+      const originLbl = p.origin === "pinned" ? p.sha === S.room.studio_project?.sha ? "Versión del proyecto" : "Versión histórica/duelo"
+        : p.origin === "delivery" ? "Entrega en revisión" : "Rama de destino";
       document.getElementById("previewVersion").textContent = `${originLbl} · ${p.sha.slice(0,10)}`;
     }
     if (path && p.files.some(f => f.path === path)) { p.path = path; p.selected = true; }
@@ -1369,18 +1745,54 @@ async function refreshPreview({force = false, path = null, pinSha = undefined} =
   }
 }
 
+function resetStudioHealth(room) {
+  const box = document.getElementById("studioDiagnostics");
+  box.hidden = room.engine !== "paperclip";
+  if (box.dataset.room === room.id) return;
+  box.dataset.room = room.id;
+  S.healthProbe = null;
+  document.getElementById("btnStudioHealth").disabled = false;
+  document.getElementById("studioHealth").textContent = "Comprueba Paperclip, Hermes y OpenCode cuando lo necesites.";
+}
+
+async function checkStudioHealth() {
+  const button = document.getElementById("btnStudioHealth");
+  if (button.disabled || S.room?.engine !== "paperclip") return;
+  const output = document.getElementById("studioHealth");
+  const probe = S.healthProbe = {room:S.room.id};
+  const current = () => S.healthProbe === probe && S.room?.id === probe.room;
+  button.disabled = true;
+  output.textContent = "Comprobando los servicios de esta sala…";
+  try {
+    const data = await api("/api/studio/health", {room_id:probe.room});
+    if (!current()) return;
+    output.innerHTML = ["Paperclip", "Hermes", "OpenCode"].map(name => {
+      const service = data[name.toLowerCase()];
+      const ok = service?.ok === true;
+      return `<div class="${ok ? 'service-ok' : ''}"><strong>${icon(ok ? 'check' : 'retry')} ${name} · ${ok ? 'Disponible' : 'Revisar'}</strong>${esc(service?.detail || 'Sin diagnóstico.')}</div>`;
+    }).join("") + `<small>Última comprobación · ${esc(new Date().toLocaleTimeString("es-ES"))}</small>`;
+  } catch (e) {
+    if (current()) output.textContent = e.message + " Vuelve a comprobar los servicios.";
+  } finally {
+    if (current()) button.disabled = false;
+  }
+}
+
 function renderDrawer(r) {
   drawTeam(r);
+  resetStudioHealth(r);
   const pendingDecision = r.paperclip?.active_execution?.awaiting_master_approval ? r.paperclip.active_execution.approved_sha :
     r.paperclip?.proposal?.important ? r.paperclip.proposal.based_on : r.automation?.can_integrate ? r.automation.sha : null;
   const decisionKey = pendingDecision ? `${r.id}:${pendingDecision}` : null;
-  if (decisionKey && S.decisionPanelKey !== decisionKey && typeof window !== "undefined" && window.matchMedia("(min-width: 960px)").matches) {
+  const newDecision = decisionKey && S.decisionPanelKey !== decisionKey;
+  if (newDecision && S.detailView === "changes") S.detailView = "team";
+  if (newDecision && typeof window !== "undefined" && window.matchMedia("(min-width: 960px)").matches) {
     document.getElementById("infoDrawer").classList.remove("collapsed");
     document.getElementById("btnToggleDrawer").ariaExpanded = "true";
   }
   S.decisionPanelKey = decisionKey;
   if (S.detailView === "preview") renderDuelSandbox(r);
-  setDetailView(S.detailView);
+  setDetailView(S.detailView, false);
   document.getElementById("recentActivity").innerHTML = (r.events || []).slice(-6).reverse().map(e =>
     `<li><time>${fmtTime(e.at)}</time><strong>${esc(e.author)}</strong><p>${esc(e.text.split("\n")[0].slice(0,110))}</p></li>`
   ).join("") || `<li class="work-note">Todavía no hay actividad en esta sala.</li>`;
@@ -1392,7 +1804,7 @@ function renderDrawer(r) {
     r.blocked ? "En pausa" : a.status === "permission" ? "Permiso" :
     a.can_integrate ? "Tu decisión" : r.job_card?.state === "error" ? "Incompleta" :
     r.paperclip?.active_execution?.awaiting_master_approval || r.paperclip?.proposal?.important ? "Tu decisión" :
-    phases[r.paperclip?.active_execution?.phase || t?.phase] || (r.paperclip?.proposal ? "Propuesta" : a.active ? "En curso" : "Disponible");
+    executionLabel(r) || phases[t?.phase] || (r.paperclip?.proposal ? "Propuesta" : a.active ? "En curso" : "Disponible");
   document.getElementById("drawerWorkBox").innerHTML = workPanel(r, false);
   document.getElementById("btnOpenLimits").disabled = limitsUnavailable(r);
   document.getElementById("btnOpenLimits").title = r.work ? "Amplía las intervenciones o la reserva de salida" : "Configura la ronda";
@@ -1401,6 +1813,11 @@ function renderDrawer(r) {
   const u = r.usage, lim = r.limits, b = S.budget || {};
   const pc = r.paperclip || {};
   const pcExec = pc.active_execution;
+  const activeTurn = r.live?.active && r.live?.confirmed === false ? r.live.stage :
+    pc.running_executions?.length ? pc.running_executions.map(run => run.name).join(", ") :
+    r.studio_state?.active ? [r.studio_state.actor, r.studio_state.engine].filter(Boolean).join(" · ") :
+    pcExec?.state === "running" && !r.studio_state ? [pcExec.phase, pcExec.owner].filter(Boolean).join(" · ") :
+    pc.chat_run && r.live?.active ? pc.chat_run.agent : "";
   const pcPartial = !!(b.partial_coverage || pc.spend?.partial_coverage);
   const mem = pc.memory || {room_notes: 0, agent_notes: {}};
   const agentMemCount = Object.values(mem.agent_notes || {}).reduce((acc, n) => acc + Number(n || 0), 0);
@@ -1408,24 +1825,24 @@ function renderDrawer(r) {
     <div style="margin-bottom:9px;padding:9px 11px;border-radius:12px;background:var(--input-bg)">
       <div style="display:flex;justify-content:space-between;align-items:center;font-weight:700;color:var(--ink);font-size:12.5px;margin-bottom:6px">
         <span>Motor de esta sala</span>
-        <span class="sender-badge">${r.engine === "paperclip" ? "Paperclip + Hermes" : "DotKit local"}</span>
+        <span class="sender-badge">${r.engine === "paperclip" ? esc("Paperclip · " + agentConnection(pc.llm_provider, "")) : "DotKit local"}</span>
       </div>
       <div style="font-size:11.5px;line-height:1.45;margin-bottom:6px">
-        <div>Disponibles: <strong>${(pc.available_profiles || []).length}</strong> · En tarea: <strong>${(pc.task_participants || []).length}</strong> · En curso: <strong>${pcExec ? esc(pcExec.phase + " (" + pcExec.owner + ")") : (pc.chat_run ? esc("chat (" + pc.chat_run.agent + ")") : "ninguna")}</strong></div>
+        <div>Disponibles: <strong>${(pc.available_profiles || []).length}</strong> · En tarea: <strong>${(pc.task_participants || []).length}</strong> · En curso: <strong>${esc(activeTurn || "ninguna")}</strong></div>
         <div>Memoria sala: <strong>${Number(mem.room_notes || 0)}</strong> · Memoria agentes: <strong>${agentMemCount}</strong></div>
       </div>
       <div style="display:flex;gap:5px;flex-wrap:wrap">
         <button class="icon-pill" onclick="createNewProjectChat()">💬 Nuevo chat</button>
         <button class="icon-pill" onclick="createLocalBackup()">💾 Respaldo</button>
-        <button class="icon-pill" onclick="paperclipAction('health')">🩺 Salud</button>
+        ${r.engine !== "paperclip" ? `<button class="icon-pill" onclick="paperclipAction('health')">Salud</button>` : ""}
         <button class="icon-pill" onclick="paperclipAction('sync')">${r.engine === "paperclip" ? "Sincronizar equipo" : "Activar Paperclip + Hermes"}</button>
-        ${r.engine === "paperclip" ? `<button class="icon-pill" onclick="paperclipAction('coordinator')">${pc.coordinator?.primary ? 'Volver a seleccionar MASTER IA' : 'Hacer a MASTER IA principal en Paperclip'}</button>` : ''}
+        ${r.engine === "paperclip" ? `<button class="icon-pill" onclick="openCodeSettings()">Ejecutor OpenCode</button><button class="icon-pill" onclick="paperclipAction('coordinator')">${pc.coordinator?.primary ? 'Volver a seleccionar MASTER IA' : 'Hacer a MASTER IA principal en Paperclip'}</button>` : ''}
         ${(pc.pending_approvals || []).length ? `<button class="icon-pill" onclick="paperclipAction('approve-onboarding')">✅ Aprobar alta</button>` : ""}
-        ${pcExec && ["paused", "blocked", "retry_pending"].includes(pcExec.state) ? `<button class="icon-pill" onclick="paperclipAction('resume')">▶ Reanudar</button>` : ""}
+        ${studioCanResume(r) ? `<button class="icon-pill" onclick="workAction('resume')">▶ Reanudar</button>` : ""}
         ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('reconcile')">🔁 Reconciliar</button>` : ""}
         ${pcExec && pcExec.awaiting_master_approval ? `<button class="icon-pill" onclick="paperclipAction('approve-large', {sha:'${esc(pcExec.approved_sha || pcExec.head_sha)}'})">👑 Aprobar (MASTER)</button>` : ""}
         ${pcExec && pcExec.can_integrate && !pcExec.awaiting_master_approval ? `<button class="icon-pill" onclick="paperclipAction('integrate', {sha:'${esc(pcExec.approved_sha)}'})">🚀 Integrar</button>` : ""}
-        ${pcExec ? `<button class="icon-pill" onclick="paperclipAction('cancel')">⛔ Cancelar</button>` : ""}
+        ${pcExec ? `<button class="icon-pill" onclick="workAction('cancelStudio')">Cancelar</button>` : ""}
       </div>
     </div>`;
   document.getElementById("drawerUsage").innerHTML = `
@@ -1479,6 +1896,10 @@ async function paperclipAction(action, payload = {}) {
       renderRoom(false);
     }
     if (res.budget) S.budget = res.budget;
+    if (action === "resume" && res.result?.resumed === false) {
+      toast(res.result.error || (res.result.duplicate ? "El encargo ya está en curso." : "El encargo sigue detenido."), !res.result.duplicate);
+      return;
+    }
     toast(action === "coordinator" ? "MASTER IA es el agente principal en Paperclip" : "Paperclip · " + action + " completado");
   } catch (e) {
     toast(e.message, true);
@@ -1497,10 +1918,15 @@ async function startPaperclipProposal(button) {
 }
 
 /* Bootstrapping & Real-time SSE Stream */
+let roomSelection = 0;
 async function loadBootstrap(roomId = null, scroll = true) {
+  const selection = roomSelection, origin = S.room?.id;
   const url = "/api/bootstrap" + (roomId ? `?room_id=${encodeURIComponent(roomId)}` : "");
   const data = await api(url);
+  // An older SSE refresh must not navigate away from the newly selected project.
+  if (selection !== roomSelection || (origin !== S.room?.id && roomId !== S.room?.id)) return;
   S.prefs = data.prefs;
+  if (typeof window !== "undefined") window.restoreAppearance?.(S.prefs?.appearance);
   if (data.budget) S.budget = data.budget;
   if (data.preferred_provider) S.preferred_provider = data.preferred_provider;
   S.connections = data.connections;
@@ -1509,7 +1935,8 @@ async function loadBootstrap(roomId = null, scroll = true) {
   S.catalog_profiles = data.catalog_profiles;
   S.rooms = data.rooms;
   S.room = data.active_room;
-  applyTheme(S.prefs.theme);
+  updateStudioModeBadge();
+  applyTheme(S.prefs.workspace_theme_selected ? S.prefs.theme : "pastel");
   renderSidebar();
   renderRoom(scroll);
 }
@@ -1594,9 +2021,11 @@ function connectSSE() {
 
 /* User Actions */
 async function switchRoom(id) {
-  document.getElementById("projectSidebar").classList.remove("show-list");
+  roomSelection++;
+  showProjects(false);
+  closeMenus();
   S.teamView = "project";
-  S.detailView = "team";
+  S.detailView = "changes";
   S.replyTo = null;
   updateReplyBanner();
   await loadBootstrap(id, true);
@@ -1617,6 +2046,7 @@ function updateReplyBanner() {
 }
 
 function insertMention(name) {
+  closeMenus();
   const inp = document.getElementById("msgInput");
   const prefix = inp.value && !inp.value.endsWith(" ") ? " " : "";
   inp.value += `${prefix}@${name} `;
@@ -1629,26 +2059,149 @@ function scrollToEvent(id) {
   if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
+function chooseStudioDestination(result) {
+  const rooms = result.candidates || [];
+  closeModal("modalStudioProject");
+  document.getElementById("destinationNote").textContent = result.text || "Hay varios proyectos que coinciden. Elige la carpeta correcta.";
+  document.getElementById("destinationRooms").innerHTML = rooms.map(room =>
+    `<button type="button" class="studio-nav" data-id="${esc(room.id)}" onclick="openStudioDestination(this.dataset.id)">
+      <strong>${esc(projectLabel(room, rooms))}</strong><span>${esc(room.root)}</span>
+    </button>`).join("");
+  openModal("modalStudioDestination");
+  document.getElementById("destinationTitle").focus();
+}
+
+async function openStudioDestination(id) {
+  closeModal("modalStudioDestination");
+  S.studioDraft = null;
+  try { await switchRoom(id); }
+  catch (e) { toast(e.message, true); }
+}
+
+function resetStudioProject() {
+  if (S.studioDraft?.busy && S.studioDraft.room === S.room?.id) return;
+  S.studioDraft = {room:S.room?.id, brief:"", request:null};
+  document.getElementById("studioBrief").hidden = true;
+  document.getElementById("studioReset").hidden = true;
+  document.getElementById("studioExamples").hidden = false;
+  document.getElementById("studioPrompt").textContent = "¿Qué quieres crear?";
+  document.getElementById("studioFeedback").textContent = "";
+  const input = document.getElementById("studioIdea");
+  input.readOnly = document.getElementById("studioSubmit").disabled = document.getElementById("studioReset").disabled = false;
+  input.value = "";
+  input.focus();
+}
+
+function openStudioProject() {
+  openModal("modalStudioProject");
+  if (!S.studioDraft || S.studioDraft.room !== S.room?.id) resetStudioProject();
+  document.getElementById("studioIdea").focus();
+}
+
+function clarifyStudioProject(draft, text, question) {
+  draft.brief = [draft.brief, text].filter(Boolean).join("\n");
+  draft.request = null;
+  const brief = document.getElementById("studioBrief");
+  brief.textContent = draft.brief;
+  brief.hidden = false;
+  document.getElementById("studioPrompt").textContent = question || "¿Qué debería hacer el proyecto?";
+  document.getElementById("studioReset").hidden = false;
+  document.getElementById("studioExamples").hidden = true;
+  document.getElementById("studioFeedback").textContent = "";
+  document.getElementById("studioIdea").value = "";
+}
+
+async function submitStudioProject() {
+  const selection = roomSelection;
+  const draft = S.studioDraft;
+  const input = document.getElementById("studioIdea");
+  const text = input.value.trim();
+  if (!draft || draft.busy || !text) return;
+  const feedback = document.getElementById("studioFeedback");
+  const submit = document.getElementById("studioSubmit");
+  const reset = document.getElementById("studioReset");
+  // Keep the operation ID across a lost response. An edited brief is a new request.
+  if (draft.request?.text !== text) {
+    draft.request = {text, request_id:crypto.randomUUID(), restart:!draft.brief};
+    if (draft.room) draft.request.room_id = draft.room;
+  }
+  draft.busy = submit.disabled = reset.disabled = input.readOnly = true;
+  document.getElementById("studioExamples").hidden = true;
+  feedback.textContent = "Preparando el proyecto local…";
+  try {
+    const result = await api("/api/studio/create", draft.request);
+    if (S.studioDraft !== draft || selection !== roomSelection) return;
+    if (result.action === "clarify_destination") return chooseStudioDestination(result);
+    if (result.action === "clarify_project") {
+      clarifyStudioProject(draft, text, result.text);
+      input.focus();
+      return;
+    }
+    if (!result.room_id) throw new Error(result.text || "No se recibió la sala del proyecto.");
+    if (S.room?.id === draft.room || S.room?.id === result.room_id) await switchRoom(result.room_id);
+    S.studioDraft = null;
+    closeModal("modalStudioProject");
+    toast(result.text || (result.action === "project_reused" ? "Proyecto existente abierto." : "Proyecto creado."));
+  } catch (e) {
+    if (S.studioDraft !== draft) return;
+    feedback.textContent = e.message + " Puedes editar la idea o volver a intentarlo.";
+    reset.hidden = false;
+  } finally {
+    if (!S.studioDraft || S.studioDraft === draft) {
+      draft.busy = submit.disabled = reset.disabled = input.readOnly = false;
+      document.getElementById("studioExamples").hidden = Boolean(draft.brief);
+    }
+  }
+}
+
+function applyChatResult(res) {
+  S.room = res.room;
+  if (res.rooms) S.rooms = res.rooms;
+  if (res.budget) S.budget = res.budget;
+  renderSidebar();
+  renderRoom(true);
+}
+
 async function sendMessage() {
+  const selection = roomSelection;
   if (!S.room) return;
   const inp = document.getElementById("msgInput");
   const text = inp.value.trim();
   if (!text) return;
-  const replyId = S.replyTo ? S.replyTo.id : null;
+  const roomId = S.room.id, reply = S.replyTo, replyId = reply?.id ?? null;
+  const failed = S.failedMessage;
+  const request = failed?.room_id === roomId && failed.text === text && failed.reply === replyId
+    ? failed : {room_id:roomId, text, reply:replyId, request_id:crypto.randomUUID()};
   inp.value = "";
   autoGrow(inp);
   S.replyTo = null;
   updateReplyBanner();
   closeMenus();
   try {
-    const res = await api("/api/send", { room_id: S.room.id, text, reply: replyId });
-    S.room = res.room;
-    S.rooms = res.rooms;
-    if (res.budget) S.budget = res.budget;
-    renderSidebar();
-    renderRoom(true);
+    const res = await api("/api/send", request);
+    if (S.room?.id !== roomId || selection !== roomSelection) return;
+    S.failedMessage = null;
+    if (res.studio?.action === "clarify_destination") chooseStudioDestination(res.studio);
+    if (res.studio?.room_id && res.studio.room_id !== roomId) {
+      await switchRoom(res.studio.room_id);
+      return;
+    }
+    if (res.studio?.action === "project_reused" && !res.room) return await loadBootstrap(roomId, true);
+    if (res.studio?.action === "clarify_project") {
+      openStudioProject();
+      resetStudioProject();
+      clarifyStudioProject(S.studioDraft, text, res.studio.text);
+    }
+    if (res.room?.id === roomId) applyChatResult(res);
   } catch (e) {
-    toast(e.message, true);
+    if (S.room?.id === roomId && !inp.value) {
+      S.failedMessage = request;
+      inp.value = text;
+      autoGrow(inp);
+      S.replyTo = reply;
+      updateReplyBanner();
+    }
+    toast(e.message + " Vuelve a intentarlo.", true);
   }
 }
 
@@ -1660,13 +2213,16 @@ function searchUnavailable(r) {
 
 async function doConsult(mode) {
   if (!S.room || S.consultBusy || S.workBusy) return;
+  if (S.room.blocked) return toast("La sala está en pausa. Pulsa Reanudar antes de consultar al equipo.");
+  const review = mode === "search" ? reviewAction(S.room) : null;
+  if (review?.id && review.disabled) return toast(review.detail);
   if (mode !== "team" && searchUnavailable(S.room)) return toast("El equipo está ocupado. Se conserva el turno actual.");
   const id = S.room.id;
   S.consultBusy = true;
   updateRoomHeader(S.room);
   renderDrawer(S.room);
   try {
-    const res = await api("/api/consult", { room_id: id, mode });
+    const res = await api("/api/consult", { room_id: id, mode, ...(review?.id ? {pending_review_id:review.id} : {}) });
     if (S.room?.id !== id) return;
     S.room = res.room; S.rooms = res.rooms;
     if (res.budget) S.budget = res.budget;
@@ -1692,11 +2248,11 @@ async function workAction(kind, payload = {}) {
   S.workBusy = true;
   document.querySelectorAll("[data-work],#decisionConfirm,#btnStopResume,#btnFinishRelease,#btnTeamAnalysis").forEach(el => el.disabled = true);
   try {
-    const endpoint = ["stop","resume"].includes(kind) ? "/api/stop" : `/api/work/${kind}`;
+    const endpoint = ["stop","resume","cancelStudio"].includes(kind) ? "/api/stop" : `/api/work/${kind}`;
     const body = endpoint === "/api/stop" ? {room_id:id, ...payload} : {room_id:id, ...payload, expected_task:S.room.kit_status?.task?.id || null,
       expected_run:S.room.job_card?.run || null, expected_op:S.room.automation?.receipt || null,
       expected_message:S.room.automation?.request_id || null, expected_state:S.room.kit_status?.state_commit || null};
-    if (endpoint === "/api/stop") body.action = kind;
+    if (endpoint === "/api/stop") body.action = kind === "cancelStudio" ? "cancel" : kind;
     const res = await api(endpoint, body);
     if (S.room?.id !== id) return false;
     if (kind === "team" && res.team_budget && S.decision?.kind === "team" && S.decision.room === id) {
@@ -1802,6 +2358,7 @@ function runWorkButton(kind) {
     case "turn": case "retry": case "apply": case "discard": case "replay": case "stop":
       return workAction(kind);
     case "resume":
+      if (studioCanResume(r)) return workAction("resume");
       if (a.confirm_stop) return openDecision("confirmStop");
       if (r.blocked && a.can_resume !== false) return workAction("resume");
       return;
@@ -1850,7 +2407,149 @@ async function openRepoFile(path) {
 
 /* Modals Management */
 function openModal(id) { document.getElementById(id).classList.add("open"); }
-function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+function closeModal(id) {
+  document.getElementById(id).classList.remove("open");
+  if (id === "modalOpenCode") {
+    S.openCodeView = null;
+    document.getElementById("ocKey").value = "";
+  }
+}
+
+const ocElement = id => document.getElementById(id);
+function activeOpenCodeView(view) {
+  return view && S.openCodeView === view && S.room?.id === view.roomId && S.room.root === view.root && view.selection === roomSelection;
+}
+
+async function openCodeSettings(startProject = false) {
+  const room = S.room;
+  if (room?.engine !== "paperclip") return;
+  const preparing = ["authorize", "configure"].includes(firstMilestone(room)?.action);
+  const launch = startProject === true && preparing;
+  const view = S.openCodeView = {roomId:room.id, root:room.root, selection:roomSelection, launch};
+  try {
+    const {settings} = await api("/api/paperclip/opencode", {room_id: room.id, action: "get"});
+    if (!activeOpenCodeView(view)) return;
+    closeModal("modalConnections");
+    const form = ocElement("openCodeForm");
+    form.reset();
+    ocElement("ocTitle").textContent = launch ? "Primer hito con OpenCode y Hermes" : "OpenCode en esta sala";
+    ocElement("ocRoom").textContent = projectLabel(room);
+    ocElement("ocRepo").textContent = room.root;
+    ocElement("ocLaunchNote").hidden = !launch && !(preparing && room.studio_launch.requested);
+    ocElement("ocGrant").textContent = launch
+      ? "Autorizo a enviar a NVIDIA Build el código permitido, el objetivo, mi instrucción actual, los criterios, los identificadores del turno y la versión de Git, y los diagnósticos de pruebas fallidas."
+      : "Autorizo este envío para el repositorio y la sala indicados";
+    ocElement("ocCodeOption").hidden = launch;
+    ocElement("ocApproved").required = launch;
+    ocElement("ocEnabled").checked = settings.enabled;
+    ocElement("ocHermes").checked = settings.use_hermes === true;
+    ocElement("ocBinary").value = settings.binary_path;
+    ocElement("ocModel").value = settings.model;
+    ocElement("ocTimeout").value = settings.timeout_seconds;
+    const granted = settings.consent.approved === true && settings.consent.data_scope.code === true;
+    ocElement("ocApproved").checked = granted;
+    for (const [field, scope] of [["ocCode", "code"], ["ocMessages", "messages"], ["ocMemory", "memory"]]) {
+      ocElement(field).checked = granted && settings.consent.data_scope[scope] === true;
+    }
+    ocElement("ocSave").textContent = launch ? (granted ? "Guardar e iniciar" : "Autorizar e iniciar") : "Guardar";
+    view.agentModels = settings.agent_models;
+    ocElement("ocKey").required = launch && !settings.has_key;
+    ocElement("ocKeyStatus").textContent = settings.has_key ? "Clave disponible. Deja el campo vacío para conservarla." :
+      "Puedes usar NVIDIA_API_KEY en el entorno. En Windows también puedes guardar la clave en este equipo.";
+    ocElement("ocResult").textContent = "";
+    const agents = (room.paperclip?.available_profiles || []).filter(p => p.agent_id && p.role_kind === "execute");
+    const list = ocElement("ocAgents");
+    list.replaceChildren();
+    if (!agents.length) list.textContent = "Sincroniza el equipo para asignar un modelo a un agente. Mientras tanto se usa el modelo de la sala.";
+    for (const agent of agents) {
+      const label = document.createElement("label");
+      label.className = "field";
+      label.textContent = agent.name || agent.profile_id;
+      const input = document.createElement("input");
+      input.type = "text";
+      input.spellcheck = false;
+      input.dataset.agent = agent.agent_id;
+      input.placeholder = "Usar el modelo de la sala";
+      input.value = settings.agent_models[agent.agent_id] || "";
+      label.append(input);
+      list.append(label);
+    }
+    for (const id of ["ocSave", "ocHealth", "ocProbe"]) ocElement(id).disabled = false;
+    openModal("modalOpenCode");
+    ocElement(launch && !granted ? "ocApproved" : "ocEnabled").focus();
+  } catch (e) {
+    if (activeOpenCodeView(view)) toast(e.message, true);
+  }
+}
+
+async function openCodeAction(action) {
+  const view = S.openCodeView;
+  if (!activeOpenCodeView(view)) return;
+  const buttons = ["ocSave", "ocHealth", "ocProbe"].map(ocElement);
+  if (buttons.some(button => button.disabled)) return;
+  const body = {room_id: view.roomId, action, binary_path: ocElement("ocBinary").value.trim()};
+  if (action !== "health") {
+    body.model = ocElement("ocModel").value.trim();
+    const key = ocElement("ocKey").value.trim();
+    if (key) body.api_key = key;
+  }
+  if (action === "save") {
+    body.enabled = ocElement("ocEnabled").checked;
+    body.use_hermes = ocElement("ocHermes").checked;
+    body.timeout_seconds = Number(ocElement("ocTimeout").value);
+    // Keep overrides for executors that have not yet been synchronized.
+    body.agent_models = {...view.agentModels};
+    for (const el of ocElement("ocAgents").querySelectorAll("input[data-agent]")) {
+      if (el.value.trim()) body.agent_models[el.dataset.agent] = el.value.trim();
+      else delete body.agent_models[el.dataset.agent];
+    }
+    const approved = ocElement("ocApproved").checked;
+    if (view.launch) {
+      if (!["authorize", "configure"].includes(firstMilestone(S.room)?.action)) {
+        return toast("El estado del proyecto ha cambiado. Cierra la ventana y revisa el primer hito.", true);
+      }
+      if (!approved || !body.enabled || !body.use_hermes) {
+        ocElement(!approved ? "ocApproved" : !body.enabled ? "ocEnabled" : "ocHermes").focus();
+        return toast("Para iniciar el primer hito debes autorizar el código y activar OpenCode y Hermes.", true);
+      }
+      if (ocElement("ocKey").required && !body.api_key) {
+        ocElement("ocKey").focus();
+        return toast("Falta la clave de NVIDIA Build. Puedes configurarla con NVIDIA_API_KEY.", true);
+      }
+      body.start_project = true;
+    }
+    body.consent = {approved, data_scope: {
+      code: approved && (view.launch || ocElement("ocCode").checked),
+      messages: approved && ocElement("ocMessages").checked, memory: approved && ocElement("ocMemory").checked
+    }};
+  }
+  buttons.forEach(button => { button.disabled = true; });
+  ocElement("ocResult").textContent = action === "save" ? "Guardando…" : "Comprobando…";
+  try {
+    const result = await api("/api/paperclip/opencode", body);
+    if (!activeOpenCodeView(view)) return;
+    if (action === "save") {
+      closeModal("modalOpenCode");
+      document.getElementById("studioDiagnostics").dataset.room = "";
+      resetStudioHealth(S.room);
+      if ("studio_launch" in result) {
+        S.room.studio_launch = result.studio_launch;
+        updateRoomHeader(S.room);
+      }
+      toast(view.launch ? "Permisos guardados. Consulta el primer hito en esta sala." :
+        result.settings.enabled ? "OpenCode activado en esta sala." : "Configuración guardada. OpenCode desactivado.");
+    } else {
+      ocElement("ocResult").textContent = result.detail;
+    }
+  } catch (e) {
+    if (activeOpenCodeView(view)) {
+      ocElement("ocResult").textContent = e.message;
+      ocElement("ocResult").scrollIntoView?.({block:"nearest"});
+    }
+  } finally {
+    if (activeOpenCodeView(view)) buttons.forEach(button => { button.disabled = false; });
+  }
+}
 
 function limitsUnavailable(room) {
   return !room || !!(room.pending || room.live?.active || room.automation?.confirm_stop);
@@ -1904,22 +2603,118 @@ async function saveRoundLimits() {
 }
 
 /* Connections & Free Models Modal */
+const STUDIO_MODE_LABELS = {
+  openai: "OpenAI GPT-6 Auto",
+  openrouter: "OpenRouter Gratis ($0)",
+  nvidia: "NVIDIA Nemotron",
+};
+
+function selectedNvidiaTransport() {
+  return document.getElementById("nvidiaTransport")?.value || S.prefs?.nvidia_transport || "direct";
+}
+
+function providerPreferenceChanges() {
+  // Sending default_provider explicitly switches every project's provider.
+  const provider = document.getElementById("prefDefaultProvider").value;
+  const transport = selectedNvidiaTransport();
+  return {
+    ...(provider && provider !== (S.prefs.default_provider || "openai") ? {default_provider:provider} : {}),
+    ...(transport !== (S.prefs.nvidia_transport || "direct") ? {nvidia_transport:transport} : {})
+  };
+}
+
 function updateStudioModeBadge() {
   const badge = document.getElementById("activeStudioModeBadge");
-  const btnOai = document.getElementById("btnApplyOpenAIAll");
-  const btnOr = document.getElementById("btnApplyOpenRouterFreeAll");
   if (!badge) return;
   const dp = (S.room?.paperclip?.llm_provider || S.prefs?.default_provider || "openai").toLowerCase();
-  const isFree = dp === "openrouter" || dp === "free" || dp === "auto";
-  badge.textContent = isFree ? "Activo: OpenRouter Gratis ($0)" : "Activo: OpenAI GPT-6 Auto";
-  if (btnOai) btnOai.classList[isFree ? "remove" : "add"]("mode-btn-active");
-  if (btnOr) btnOr.classList[isFree ? "add" : "remove"]("mode-btn-active");
+  const provider = ["auto", "free"].includes(dp) ? "openrouter" : dp;
+  const label = document.getElementById("providerLabel");
+  if (label) {
+    const hermes = provider === "nvidia" && (S.room?.paperclip?.nvidia_transport || S.prefs?.nvidia_transport) === "hermes";
+    const configured = S.connections.some(c => c.id === (hermes ? "hermes" : provider) && c.configured);
+    label.textContent = agentConnection(provider);
+    document.getElementById("providerIndicator").className = configured ? "configured" : "";
+    document.getElementById("providerSwitch").title = label.textContent + (hermes ? " · Hermes" : "") +
+      (configured ? " · Configurado" : " · Configurar conexión");
+  }
+  const pending = (S.rooms || []).filter(r => r.pending_provider_sync).map(r => r.name);
+  let mode = STUDIO_MODE_LABELS[provider] || agentConnection(provider);
+  if (provider === "nvidia") {
+    const transport = S.room?.paperclip?.nvidia_transport || S.prefs?.nvidia_transport || "direct";
+    mode += transport === "hermes" ? " · Hermes Agent" : " · API de NVIDIA";
+  }
+  badge.textContent = "Modo de la sala: " + mode + (pending.length ? " · Pendientes de sincronizar: " + pending.join(", ") : "");
+  for (const button of document.querySelectorAll("[data-studio-provider]")) {
+    const active = button.dataset.studioProvider === provider;
+    button.classList.toggle("mode-btn-active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+}
+
+async function applyGlobalStudioMode(provider) {
+  const form = connectionForm;
+  const buttons = document.querySelectorAll("[data-studio-provider]");
+  for (const button of buttons) button.disabled = true;
+  try {
+    const choice = { provider, model: "auto" };
+    if (provider === "nvidia") choice.nvidia_transport = selectedNvidiaTransport();
+    const data = await api("/api/agents/apply-all", choice);
+    S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
+    if (data.prefs) S.prefs = data.prefs;
+    if (data.preferred_provider) S.preferred_provider = data.preferred_provider;
+    if (data.budget) S.budget = data.budget;
+    const sel = document.getElementById("prefDefaultProvider");
+    if (sel && S.prefs?.default_provider && form === connectionForm) {
+      sel.value = S.prefs.default_provider;
+      if (form?.initial) {
+        form.initial.default_provider = sel.value;
+        if (provider === "nvidia") form.initial.nvidia_transport = choice.nvidia_transport;
+      }
+    }
+    updateStudioModeBadge();
+    renderSidebar(); renderRoom(false);
+    const mode = STUDIO_MODE_LABELS[provider];
+    const pending = (data.rooms || []).filter(r => r.pending_provider_sync).map(r => r.name);
+    toast(`Configuración guardada en ${mode} para ${data.updated_agents} agentes.` +
+          (pending.length ? " Pendientes de sincronizar: " + pending.join(", ") : " Fichas sincronizadas."));
+  } catch (e) {
+    toast(e.message, true);
+    if (!S.connections.find(c => c.id === provider)?.configured) {
+      const field = provider === "nvidia" && selectedNvidiaTransport() === "hermes" ? "nvidiaTransport" : `key-${provider}`;
+      const keyInput = document.getElementById(field);
+      if (keyInput) { keyInput.scrollIntoView({ behavior: "smooth", block: "center" }); keyInput.focus(); }
+    }
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
+}
+
+// Compare the visible controls with the values loaded for this dialog. A room
+// refresh can replace S.prefs while the user is editing a single permission.
+let connectionForm = null;
+function connectionPreferences() {
+  return {
+    default_provider:ocElement("prefDefaultProvider").value,
+    nvidia_transport:selectedNvidiaTransport(),
+    free_primary:ocElement("prefFreePrimary").value,
+    max_hops:parseInt(ocElement("prefMaxHops").value, 10),
+    autonomous_cycles:parseInt(ocElement("prefAutonomousCycles").value, 10),
+    auto_work:ocElement("prefAutoWork").checked,
+    delegated:ocElement("prefDelegated").checked,
+    studio_nvidia_default:ocElement("prefStudioNvidiaDefault").checked
+  };
 }
 
 async function openConnectionsModal() {
+  const form = connectionForm = {};
+  const preset = ocElement("prefStudioNvidiaDefault");
+  preset.checked = false;
+  preset.disabled = ocElement("btnSavePrefs").disabled = true;
+  ocElement("openCodeConnection").hidden = S.room?.engine !== "paperclip";
   openModal("modalConnections");
   try {
     const data = await api("/api/connections");
+    if (form !== connectionForm) return;
     S.connections = data.connections;
     S.prefs = data.prefs;
     if (data.budget) S.budget = data.budget;
@@ -1929,25 +2724,72 @@ async function openConnectionsModal() {
     document.getElementById("prefAutonomousCycles").value = String(S.prefs.autonomous_cycles ?? -1);
     document.getElementById("prefAutoWork").checked = S.prefs.auto_work !== false;
     document.getElementById("prefDelegated").checked = S.prefs.delegated === true;
+    preset.checked = S.prefs.studio_nvidia_default === true;
     updateStudioModeBadge();
     renderConnectionsList();
+    form.initial = connectionPreferences();
+    preset.disabled = ocElement("btnSavePrefs").disabled = false;
   } catch (e) { toast(e.message, true); }
 }
 
-function renderConnectionsList() {
+async function saveConnectionPreferences() {
+  const form = connectionForm;
+  const button = ocElement("btnSavePrefs");
+  if (!form?.initial || button.disabled) return;
+  const values = connectionPreferences();
+  const providers = providerPreferenceChanges();
+  const changes = {};
+  for (const [key, value] of Object.entries(values)) {
+    if (Object.is(form.initial[key], value)) continue;
+    if ((key === "default_provider" || key === "nvidia_transport") && !(key in providers)) continue;
+    changes[key] = value;
+  }
+  if ("max_hops" in changes) changes.auto_handoff = changes.max_hops > 0;
+  if ("auto_work" in changes || "delegated" in changes) changes.room_id = S.room?.id;
+  if (!Object.keys(changes).length) return closeModal("modalConnections");
+  const presetOnly = "studio_nvidia_default" in changes && Object.keys(changes).length === 1;
+  button.disabled = ocElement("prefStudioNvidiaDefault").disabled = true;
+  try {
+    const data = await api("/api/prefs", changes);
+    if (form !== connectionForm) return;
+    S.prefs = data.prefs;
+    if (data.preferred_provider) S.preferred_provider = data.preferred_provider;
+    if (data.budget) S.budget = data.budget;
+    closeModal("modalConnections");
+    if (!presetOnly) await loadBootstrap(S.room?.id, false);
+    toast("Preferencias guardadas");
+  } catch (e) { toast(e.message, true); }
+  finally {
+    if (form === connectionForm) button.disabled = ocElement("prefStudioNvidiaDefault").disabled = false;
+  }
+}
+
+function renderConnectionsList(nvidiaTransport = S.prefs?.nvidia_transport || "direct") {
   const box = document.getElementById("connectionsList");
   box.innerHTML = S.connections.filter(c => !["free", "bridge"].includes(c.id)).map(c => `
-    <div class="provider-card">
+    <div class="provider-card" ${c.id === "nvidia" ? `data-nvidia-transport="${esc(nvidiaTransport)}"` : ""}>
       <div class="provider-head">
         <div class="provider-title">
           <span>${esc(c.label)}</span>
           <span class="${c.free ? 'badge-free' : 'badge-paid'}">${c.free ? 'Gratis $0' : 'Pago / Custom'}</span>
         </div>
-        <span style="font-size:12px;font-weight:700;color:${c.configured ? '#16a34a' : 'var(--muted)'}">
+        <span class="connection-key-status" style="font-size:12px;font-weight:700;color:${c.configured ? '#16a34a' : 'var(--muted)'}">
           ${c.configured ? `✅ Activa (${esc(c.masked)})` : '⚪ Sin clave'}
         </span>
       </div>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+      ${c.id === "nvidia" ? `<div class="field">
+        <label for="nvidiaTransport">Conexión de NVIDIA Nemotron</label>
+        <select id="nvidiaTransport" onchange="this.closest('.provider-card').dataset.nvidiaTransport=this.value; document.getElementById('ping-nvidia').textContent=''">
+          <option value="direct" ${nvidiaTransport === "direct" ? "selected" : ""}>API de NVIDIA</option>
+          <option value="hermes" ${nvidiaTransport === "hermes" ? "selected" : ""}>Hermes Agent</option>
+        </select>
+        <small class="nvidia-gateway-note">Hermes usa NVIDIA_API_KEY. Si el gateway ya está abierto y has cambiado la clave, reinícialo para cargarla.</small>
+        <details class="nvidia-gateway-note" ontoggle="this.closest('.provider-card').classList.toggle('show-nvidia-key', this.open)">
+          <summary aria-controls="key-nvidia">Configurar clave de la API de NVIDIA</summary>
+          <small>Dot Chat pasa la clave guardada a Hermes al iniciar el gateway local. En un gateway externo, configúrala allí.</small>
+        </details>
+      </div>` : ""}
+      <div class="connection-key-help" style="font-size:12px;color:var(--muted);margin-bottom:8px">
         ${esc(c.note)}
         ${c.help_url ? ` · <a href="${esc(c.help_url)}" target="_blank" style="color:var(--accent);font-weight:700;white-space:nowrap">Obtener API Key&nbsp;↗</a>` : ""}
       </div>
@@ -1955,13 +2797,13 @@ function renderConnectionsList() {
         <div style="margin-bottom:7px">
           <input type="text" id="url-${c.id}" value="${esc(c.custom_url || '')}" placeholder="URL Base: ej. http://127.0.0.1:1234/v1/chat/completions" style="width:100%;padding:7px 10px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);color:var(--ink);font-size:12.5px">
         </div>` : ""}
-      <div style="display:flex;gap:7px;align-items:center">
+      <div class="connection-controls" style="display:flex;gap:7px;align-items:center">
         ${c.needs_key || c.custom_url_supported ? `
-          <input type="password" id="key-${c.id}" placeholder="${c.configured ? 'Pegar nueva API key para actualizar…' : 'Pega aquí tu API key (se cifra con DPAPI)…'}" style="flex:1;padding:8px 11px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);color:var(--ink);font-size:12.5px">
+          <input type="password" id="key-${c.id}" aria-label="Clave de la API de ${esc(c.label)}" placeholder="${c.configured ? 'Pegar nueva API key para actualizar…' : 'Pega aquí tu API key (se cifra con DPAPI)…'}" style="flex:1;padding:8px 11px;border-radius:10px;border:1px solid var(--border);background:var(--input-bg);color:var(--ink);font-size:12.5px">
           <button class="btn-primary" onclick="saveProviderKey('${c.id}')">Guardar</button>
           ${c.configured && c.source === 'vault' ? `<button class="btn-secondary" onclick="clearProviderKey('${c.id}')">Borrar</button>` : ""}
         ` : `<div style="flex:1;font-size:12px;color:var(--muted)">Detectado automáticamente en local (${esc(c.masked)})</div>`}
-        <button class="btn-secondary" onclick="pingProviderCard('${c.id}', '${esc(c.default_model)}')">⚡ Probar</button>
+        <button class="btn-secondary connection-test" onclick="pingProviderCard('${c.id}', '${esc(c.default_model)}')">⚡ Probar</button>
       </div>
       <div id="ping-${c.id}" style="font-size:12px;margin-top:6px"></div>
     </div>
@@ -1976,7 +2818,7 @@ async function saveProviderKey(pid) {
   try {
     const data = await api("/api/connections", { provider: pid, api_key, custom_url });
     S.connections = data.connections;
-    renderConnectionsList();
+    renderConnectionsList(selectedNvidiaTransport());
     renderSidebar();
     toast("Conexión guardada y cifrada con DPAPI");
   } catch (e) { toast(e.message, true); }
@@ -1986,7 +2828,7 @@ async function clearProviderKey(pid) {
   try {
     const data = await api("/api/connections", { provider: pid, clear: true });
     S.connections = data.connections;
-    renderConnectionsList();
+    renderConnectionsList(selectedNvidiaTransport());
     renderSidebar();
     toast("Clave eliminada");
   } catch (e) { toast(e.message, true); }
@@ -1999,13 +2841,15 @@ async function pingProviderCard(pid, defModel) {
   out.textContent = "⏳ Probando conexión...";
   out.style.color = "var(--muted)";
   try {
+    const gateway = pid === "nvidia" && selectedNvidiaTransport() === "hermes";
     const res = await api("/api/connections/test", {
       provider: pid,
-      api_key: keyEl ? keyEl.value.trim() : "",
-      custom_url: urlEl ? urlEl.value.trim() : "",
+      api_key: keyEl && !gateway ? keyEl.value.trim() : "",
+      custom_url: urlEl && !gateway ? urlEl.value.trim() : "",
       model: defModel,
+      ...(pid === "nvidia" ? { nvidia_transport: selectedNvidiaTransport(), room_id: S.room?.id } : {}),
     });
-    out.textContent = (res.ok ? "✅ " : "❌ ") + res.detail;
+    out.textContent = (res.ok ? "✅ " : "❌ ") + (res.detail || res.error || "Respuesta sin detalle.");
     out.style.color = res.ok ? "#16a34a" : "#e11d48";
   } catch (e) {
     out.textContent = "❌ " + e.message;
@@ -2055,15 +2899,70 @@ function showAgentAssignment() {
     (assignment?.deliverable ? `<div class="ag-specialty"><strong>Entrega</strong> · ${esc(assignment.deliverable)}</div>` : "");
 }
 
+let agentProbeGeneration = 0;
+let agentProbeScope = "";
+
+function agentConnectionScope() {
+  return JSON.stringify([S.room?.id, document.getElementById("agMid").value, document.getElementById("agProvider").value,
+    document.getElementById("agAlias").value.trim().toUpperCase() || "DEFAULT",
+    S.room?.paperclip?.nvidia_transport || S.prefs?.nvidia_transport || "direct"]);
+}
+
+function setAgentModelSuggestions(models) {
+  document.getElementById("agModelSuggestions").innerHTML = [...new Set(models)]
+    .map(model => `<option value="${esc(model)}"></option>`).join("");
+}
+
+function resetAgentProbe() {
+  agentProbeGeneration++;
+  agentProbeScope = "";
+  document.getElementById("agPingResult").textContent = "";
+  const provider = document.getElementById("agProvider").value;
+  setAgentModelSuggestions(S.connections.find(c => c.id === provider)?.models || []);
+}
+
+async function testAgentConnection() {
+  const out = document.getElementById("agPingResult");
+  const provider = document.getElementById("agProvider").value;
+  const modelInput = document.getElementById("agModel");
+  const model = modelInput.value.trim();
+  const scope = agentConnectionScope();
+  const generation = ++agentProbeGeneration;
+  agentProbeScope = scope;
+  const stillCurrent = () => generation === agentProbeGeneration && scope === agentConnectionScope() && model === modelInput.value.trim();
+  out.textContent = "⏳ Verificando API del agente…";
+  out.style.color = "var(--muted)";
+  try {
+    const res = await api("/api/connections/test", {
+      provider, model,
+      alias: document.getElementById("agAlias").value.trim() || "DEFAULT",
+      custom_url: provider === "nvidia" ? "" : document.getElementById("agCustomUrl").value.trim(),
+      ...(provider === "nvidia" ? {
+        room_id: S.room?.id,
+        nvidia_transport: S.room?.paperclip?.nvidia_transport || S.prefs?.nvidia_transport || "direct",
+      } : {}),
+    });
+    if (!stillCurrent()) return;
+    if (provider === "nvidia" && res.ok && Array.isArray(res.models)) {
+      setAgentModelSuggestions(["auto", ...res.models]);
+    }
+    out.textContent = (res.ok ? "✅ " : "❌ ") + (res.detail || res.error || "Respuesta sin detalle.");
+    out.style.color = res.ok ? "#16a34a" : "#e11d48";
+  } catch (e) {
+    if (!stillCurrent()) return;
+    out.textContent = "❌ " + e.message;
+    out.style.color = "#e11d48";
+  }
+}
+
 function onAgentProviderChange() {
   const pid = document.getElementById("agProvider").value;
   const conn = S.connections.find(c => c.id === pid);
-  const dl = document.getElementById("agModelSuggestions");
   const modInp = document.getElementById("agModel");
   const urlWrap = document.getElementById("agCustomUrlWrap");
 
   urlWrap.style.display = pid === "custom" ? "block" : "none";
-  dl.innerHTML = (conn?.models || []).map(m => `<option value="${esc(m)}"></option>`).join("");
+  resetAgentProbe();
   if (conn && (!modInp.value || modInp.dataset.autoSet === "1")) {
     modInp.value = conn.default_model || "auto";
     modInp.dataset.autoSet = "1";
@@ -2092,13 +2991,13 @@ function openNewAgent() {
   // Render 1-click templates
   const grid = document.getElementById("agentTemplatesGrid");
   grid.innerHTML = S.templates.map(t => `
-    <div class="tpl-card" data-key="${esc(t.key)}" onclick="quickAddTemplate(this.dataset.key)">
-      <div class="avatar-circle" style="width:36px;height:36px;font-size:17px;background:${esc(t.color)}">${esc(t.avatar)}</div>
-      <div>
-        <div style="font-weight:800;font-size:13.5px">@${esc(t.name)} · <span style="color:var(--accent)">${esc(t.profile)}</span></div>
-        <div style="font-size:11.5px;color:var(--muted);line-height:1.35">${esc(t.instructions.slice(0, 72))}…</div>
-      </div>
-    </div>`).join("");
+    <button class="tpl-card" type="button" data-key="${esc(t.key)}" onclick="quickAddTemplate(this.dataset.key)">
+      ${agentAvatar(t, "avatar-circle")}
+      <span>
+        <strong>@${esc(t.name)} · <span>${esc(t.profile)}</span></strong>
+        <small>${esc(t.instructions.slice(0, 72))}…</small>
+      </span>
+    </button>`).join("");
 
   // Reusable agents from other projects
   const inRoom = new Set((S.room ? S.room.members : []).map(m => m.id));
@@ -2234,18 +3133,19 @@ function updateAutocomplete() {
     const q = atMatch[1].toLowerCase();
     const items = [
       { kind: "@", insert: "equipo", label: "🤝 @equipo", sub: "Debate entre todos los agentes" },
+      ...(S.room.engine === "paperclip" ? [{kind:"@", insert:"MASTER_IA", label:"@MASTER_IA", sub:"Coordinador"}] : []),
       ...roomCompanions(S.room).filter(m => !m.approval_required).map(m => ({
         kind: "@", insert: m.name, label: `${m.avatar || ""} @${m.name}`, sub: `${m.role_name || m.profile} · ${m.provider}`
       }))
     ].filter(x => x.insert.toLowerCase().includes(q));
-    showSuggest(items, atMatch[0].length - (atMatch[0].startsWith(" ") ? 1 : 0));
+    showSuggest(items, atMatch[1].length + 1);
   } else if (hashMatch) {
     const q = hashMatch[1].toLowerCase();
     const items = (S.room.files || [])
       .filter(f => f.path.toLowerCase().includes(q))
       .slice(0, 12)
       .map(f => ({ kind: "#", insert: f.path, label: `📄 #${f.path}`, sub: `${(f.size / 1024).toFixed(1)} KB` }));
-    showSuggest(items, hashMatch[0].length - (hashMatch[0].startsWith(" ") ? 1 : 0));
+    showSuggest(items, hashMatch[1].length + 1);
   } else {
     pop.classList.remove("visible");
     S.suggestItems = [];
@@ -2284,7 +3184,17 @@ function autoGrow(el) {
   el.style.overflowY = el.scrollHeight > 130 ? "auto" : "hidden";
 }
 
+function showProjects(open) {
+  document.getElementById("projectSidebar").classList.toggle("show-list", open);
+  document.getElementById("btnChatList").ariaExpanded = String(open);
+  document.getElementById("railProjects").ariaExpanded = String(open);
+  if (open) document.getElementById("chatSearch").focus();
+}
+
 function closeMenus() {
+  S.suggestItems = [];
+  document.getElementById("agentChipsBar").hidden = true;
+  document.getElementById("recipientPicker").ariaExpanded = "false";
   document.getElementById("plusMenu").classList.remove("visible");
   document.getElementById("emojiMenu").classList.remove("visible");
   document.getElementById("suggestPopover").classList.remove("visible");
@@ -2297,9 +3207,47 @@ document.addEventListener("DOMContentLoaded", async () => {
   function collapseDrawer(collapse) {
     drawer.classList.toggle("collapsed", collapse);
     toggle.ariaExpanded = String(!collapse);
+    if (!collapse && S.room && S.detailView === "changes") renderChanges(S.room);
   }
   collapseDrawer(compact.matches);
   compact.addEventListener("change", e => collapseDrawer(e.matches));
+  const byId = id => document.getElementById(id);
+  byId("ownerAvatar").innerHTML = agentAvatar({name:"MASTER"}, "top-bot");
+  byId("railProjects").onclick = byId("btnChatList").onclick = () => showProjects(!byId("projectSidebar").classList.contains("show-list"));
+  byId("projectShade").onclick = byId("btnHideList").onclick = () => { showProjects(false); byId("btnChatList").focus(); };
+  byId("railChat").onclick = () => {
+    if (compact.matches || drawer.classList.contains("preview-wide")) collapseDrawer(true);
+    if (S.room) byId("msgInput").focus();
+    else showProjects(true);
+  };
+  byId("railNew").onclick = openStudioProject;
+  byId("addTeammate").onclick = openNewAgent;
+  byId("teamAvatars").onclick = () => setDetailView("team");
+  byId("showChanges").onclick = () => setDetailView("changes");
+  byId("providerSwitch").onclick = openConnectionsModal;
+  document.querySelectorAll("[data-panel]").forEach(b => b.onclick = () => setDetailView(b.dataset.panel));
+  byId("roomRepoInfo").onclick = () => byId("repositoryInfo").open = true;
+  byId("recipientPicker").onclick = () => {
+    const open = byId("agentChipsBar").hidden;
+    closeMenus();
+    byId("agentChipsBar").hidden = !open;
+    byId("recipientPicker").ariaExpanded = String(open);
+  };
+  document.addEventListener("click", e => {
+    if (!e.target.closest("#roomMenu summary")) byId("roomMenu").open = false;
+    if (!e.target.closest("#repositoryInfo, #roomRepoInfo")) byId("repositoryInfo").open = false;
+    if (e.target.closest("#btnNewStudio, #btnLinkProject, #btnGitHub")) showProjects(false);
+    if (!e.target.closest("#recipientPicker, #agentChipsBar")) {
+      byId("agentChipsBar").hidden = true;
+      byId("recipientPicker").ariaExpanded = "false";
+    }
+  }, true);
+  document.addEventListener("keydown", e => {
+    if (e.key !== "Escape") return;
+    if (byId("projectSidebar").classList.contains("show-list")) byId("btnHideList").click();
+    byId("roomMenu").open = byId("repositoryInfo").open = false;
+    closeMenus();
+  });
   // Emoji Grid
   document.getElementById("emojiGrid").innerHTML = EMOJIS.map(em =>
     `<button class="emoji-btn" onclick="const i=document.getElementById('msgInput');i.value+='${em}';i.focus();closeMenus()">${em}</button>`
@@ -2309,6 +3257,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.querySelectorAll("[data-close]").forEach(btn => {
     btn.onclick = () => closeModal(btn.dataset.close);
   });
+  ocElement("openCodeConnection").onclick = openCodeSettings;
+  ocElement("openCodeForm").onsubmit = e => { e.preventDefault(); openCodeAction("save"); };
+  ocElement("ocHealth").onclick = () => openCodeAction("health");
+  ocElement("ocProbe").onclick = () => openCodeAction("probe");
 
   document.getElementById("btnTheme").onclick = async () => {
     const next = THEMES[(THEMES.indexOf(S.prefs.theme) + 1) % THEMES.length];
@@ -2318,6 +3270,17 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("btnConnectionsTop").onclick = openConnectionsModal;
   document.getElementById("btnLinkProject").onclick = openProjectModal;
+  document.getElementById("btnStudioHealth").onclick = checkStudioHealth;
+  document.getElementById("btnNewStudio").onclick = openStudioProject;
+  document.getElementById("studioProjectForm").onsubmit = e => { e.preventDefault(); submitStudioProject(); };
+  document.getElementById("studioReset").onclick = resetStudioProject;
+  document.querySelectorAll("#studioExamples button").forEach(button => {
+    button.onclick = () => {
+      const idea = document.getElementById("studioIdea");
+      idea.value = button.dataset.example;
+      idea.focus();
+    };
+  });
   document.getElementById("btnGitHub").onclick = () => openGitHub("browse");
   document.getElementById("btnRoomGitHub").onclick = () => openGitHub("current");
   document.getElementById("btnPersonalDot").onclick = () => openPersonalDot();
@@ -2355,7 +3318,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("btnTeamDebate").onclick = () => doConsult("team");
   document.getElementById("btnConsultCode").onclick = () => doConsult("search");
-  document.getElementById("btnStopResume").onclick = () => runWorkButton((S.room?.blocked || S.room?.paperclip?.auto_chain?.paused) ? "resume" : "stop");
+  document.getElementById("btnOpenApplicationRoom").onclick = openApplicationRoom;
+  document.getElementById("btnStopResume").onclick = () => runWorkButton((S.room?.blocked || studioCanResume(S.room)) ? "resume" : "stop");
   document.getElementById("btnFinishRelease").onclick = async () => {
     if (!S.room || S.workBusy) return;
     const btn = document.getElementById("btnFinishRelease");
@@ -2387,58 +3351,20 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnAddAgent").onclick = openNewAgent;
   document.getElementById("agProfile").onchange = showAgentAssignment;
   document.getElementById("agProvider").onchange = onAgentProviderChange;
-  document.getElementById("agModel").oninput = e => { e.target.dataset.autoSet = "0"; showAgentAssignment(); };
+  document.getElementById("agAlias").oninput = resetAgentProbe;
+  document.getElementById("agCustomUrl").oninput = resetAgentProbe;
+  document.getElementById("agModel").oninput = e => {
+    e.target.dataset.autoSet = "0";
+    agentProbeGeneration++;
+    document.getElementById("agPingResult").textContent = "";
+    showAgentAssignment();
+  };
 
-  async function applyGlobalStudioMode(provider, btnEl) {
-    if (btnEl) btnEl.disabled = true;
-    try {
-      const data = await api("/api/agents/apply-all", { provider, model: "auto" });
-      S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
-      if (data.prefs) S.prefs = data.prefs;
-      if (data.preferred_provider) S.preferred_provider = data.preferred_provider;
-      if (data.budget) S.budget = data.budget;
-      const sel = document.getElementById("prefDefaultProvider");
-      if (sel && S.prefs?.default_provider) sel.value = S.prefs.default_provider;
-      updateStudioModeBadge();
-      renderSidebar(); renderRoom(false);
-      if (provider === "openrouter") {
-        toast(`Estudio reconfigurado en OpenRouter Gratis ($0) · ${data.updated_agents} agentes y ${data.updated_rooms || 0} salas en cascada :free`);
-      } else {
-        toast(`Estudio reconfigurado en OpenAI GPT-6 Auto · ${data.updated_agents} agentes y ${data.updated_rooms || 0} salas (Luna · Sol · Astra)`);
-      }
-    } catch (e) {
-      toast(e.message, true);
-      if (provider === "openrouter") {
-        const keyInput = document.getElementById("key-openrouter");
-        if (keyInput) { keyInput.scrollIntoView({ behavior: "smooth", block: "center" }); keyInput.focus(); }
-      }
-    } finally {
-      if (btnEl) btnEl.disabled = false;
-    }
+  for (const button of document.querySelectorAll("[data-studio-provider]")) {
+    button.onclick = () => applyGlobalStudioMode(button.dataset.studioProvider);
   }
 
-  document.getElementById("btnApplyOpenAIAll").onclick = e => applyGlobalStudioMode("openai", e.currentTarget);
-  const btnOrFree = document.getElementById("btnApplyOpenRouterFreeAll");
-  if (btnOrFree) btnOrFree.onclick = e => applyGlobalStudioMode("openrouter", e.currentTarget);
-
-  document.getElementById("btnSavePrefs").onclick = async () => {
-    try {
-      const default_provider = document.getElementById("prefDefaultProvider").value;
-      const free_primary = document.getElementById("prefFreePrimary").value;
-      const max_hops = parseInt(document.getElementById("prefMaxHops").value, 10);
-      const autonomous_cycles = parseInt(document.getElementById("prefAutonomousCycles").value, 10);
-      const auto_work = document.getElementById("prefAutoWork").checked;
-      const delegated = document.getElementById("prefDelegated").checked;
-      const data = await api("/api/prefs", { default_provider, free_primary, max_hops, autonomous_cycles, auto_handoff: max_hops > 0,
-        auto_work, delegated, room_id:S.room?.id });
-      S.prefs = data.prefs;
-      S.preferred_provider = data.preferred_provider;
-      if (data.budget) S.budget = data.budget;
-      closeModal("modalConnections");
-      await loadBootstrap(S.room?.id, false);
-      toast("Preferencias guardadas");
-    } catch (e) { toast(e.message, true); }
-  };
+  document.getElementById("btnSavePrefs").onclick = saveConnectionPreferences;
 
   document.getElementById("btnAttachExisting").onclick = async () => {
     if (!S.room) return;
@@ -2450,24 +3376,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     } catch (e) { toast(e.message, true); }
   };
 
-  document.getElementById("btnTestAgentApi").onclick = async () => {
-    const out = document.getElementById("agPingResult");
-    out.textContent = "⏳ Verificando API del agente...";
-    out.style.color = "var(--muted)";
-    try {
-      const res = await api("/api/connections/test", {
-        provider: document.getElementById("agProvider").value,
-        alias: document.getElementById("agAlias").value.trim() || "DEFAULT",
-        model: document.getElementById("agModel").value.trim(),
-        custom_url: document.getElementById("agCustomUrl").value.trim(),
-      });
-      out.textContent = (res.ok ? "✅ " : "❌ ") + res.detail;
-      out.style.color = res.ok ? "#16a34a" : "#e11d48";
-    } catch (e) {
-      out.textContent = "❌ " + e.message;
-      out.style.color = "#e11d48";
-    }
-  };
+  document.getElementById("btnTestAgentApi").onclick = testAgentConnection;
 
   document.getElementById("btnSaveAgent").onclick = async () => {
     try {
@@ -2524,8 +3433,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
       S.rooms = data.rooms; S.room = data.active_room; S.roster = data.roster;
       S.teamView = "project";
-      S.detailView = "team";
-      document.getElementById("projectSidebar").classList.remove("show-list");
+      S.detailView = "changes";
+      showProjects(false);
       if (!compact.matches) collapseDrawer(false);
       closeModal("modalProject");
       renderSidebar(); renderRoom(true);
@@ -2585,21 +3494,23 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnSend").onclick = sendMessage;
   document.getElementById("btnCancelReply").onclick = () => { S.replyTo = null; updateReplyBanner(); };
 
-  document.getElementById("btnPlus").onclick = e => {
-    e.stopPropagation();
-    document.getElementById("emojiMenu").classList.remove("visible");
-    document.getElementById("plusMenu").classList.toggle("visible");
-  };
-  document.getElementById("btnEmoji").onclick = e => {
-    e.stopPropagation();
-    document.getElementById("plusMenu").classList.remove("visible");
-    document.getElementById("emojiMenu").classList.toggle("visible");
-  };
+  inp.addEventListener("pointerdown", closeMenus);
+  for (const [button, menuId] of [["btnPlus", "plusMenu"], ["btnEmoji", "emojiMenu"]]) {
+    byId(button).onclick = () => {
+      const menu = byId(menuId);
+      const opening = !menu.classList.contains("visible");
+      closeMenus();
+      menu.classList.toggle("visible", opening);
+      if (opening) menu.querySelector("button")?.focus();
+    };
+  }
   document.getElementById("btnAtHint").onclick = () => {
+    closeMenus();
     inp.value += (inp.value && !inp.value.endsWith(" ") ? " @" : "@");
     inp.focus(); updateAutocomplete();
   };
   document.getElementById("btnHashHint").onclick = () => {
+    closeMenus();
     inp.value += (inp.value && !inp.value.endsWith(" ") ? " #" : "#");
     inp.focus(); updateAutocomplete();
   };
@@ -2608,7 +3519,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     item.onclick = async () => {
       closeMenus();
       const act = item.dataset.act;
-      if (act === "duel-ab") {
+      if (act === "new-project") {
+        openStudioProject();
+      } else if (act === "duel-ab") {
         launchDuelFromInput();
       } else if (act === "fire-test" && S.room) {
         inp.value = "¿Es útil esta app de verdad? Comparadla con la alternativa más sencilla o no usarla. Si no aporta valor, decidlo.";
@@ -2639,6 +3552,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   window.addEventListener("pagehide", notifyWindowClosing);
   setInterval(() => {
+    if (S.room?.paperclip?.pending_review?.state === "rate_limited") renderReviewControls(S.room);
     if (!closingSent) fetch("/api/heartbeat", { method: "POST", headers: { "X-DotChat-Token": TOKEN } }).catch(() => {});
   }, 3000);
 
@@ -2654,6 +3568,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
   if (bootErr) {
+    const loading = document.getElementById("studioLoading");
+    if (loading) loading.textContent = "No se pudo abrir la sala. Vuelve a abrir Dot Chat para reintentar.";
     toast("No se pudo cargar la sesión: " + (bootErr.message || "error local"), true);
   }
   connectSSE();

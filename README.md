@@ -1,10 +1,14 @@
 # AI Dot Team Kit · Dot Chat
 
+**Dot Chat Studio** permite iniciar un proyecto desde una conversación o desde MiDot. La guía [Crear, comprobar y continuar un proyecto](docs/studio.md) explica la primera entrega local, la activación de Paperclip, Hermes y OpenCode por sala, y cómo recuperar una revisión interrumpida.
+
 Chat de escritorio para coordinar agentes de desarrollo y revisar cambios en Git. Los perfiles se eligen por proyecto y por tarea. Cada entrega se vincula a un commit y necesita una revisión independiente antes del cierre.
 
 **Piloto local para un usuario.** La aplicación y la CLI utilizan Python 3.11 o posterior, Git y la biblioteca estándar (incluidos SQLite y Tk para los avisos de escritorio). La conexión con modelos, Paperclip y GitHub se configura aparte.
 
 [Guía de Dot Chat](CHAT.md) · [Ejemplo de conversación](examples/conversacion.html) · [Guía para el coordinador](DEKAZ.md)
+
+[Plan de desarrollo y criterios de aceptación del piloto OpenCode](docs/piloto-opencode.md)
 
 Las pruebas del flujo completo usan proveedores simulados. Consulta la guía para configurar las conexiones de tu equipo.
 
@@ -24,14 +28,19 @@ En Windows también puedes abrir **Chat.pyw**. En la sala, vincula un repositori
 |---|---|---|
 | Dot Chat | Ventana local en `127.0.0.1` | Mensajes, participantes, conexiones y memoria por sala y agente. Guarda los datos en `~/.dotchat` por defecto. |
 | Paperclip | Salas con el motor `paperclip` | Coordina las tareas y sus asignaciones. Dot Chat registra la ejecución en la sala, valida el cambio en Git y vincula la revisión a la versión entregada. |
-| Hermes Gateway u OpenRouter Free | Turnos de esas salas | En el modo OpenAI, el cliente se conecta a Hermes Gateway. En el modo OpenRouter Gratis, utiliza directamente OpenRouter con modelos `:free`. Paperclip sigue coordinando en ambos modos. |
+| Proveedores de modelos | Conversación y revisión en salas Paperclip | OpenAI usa Hermes Gateway. NVIDIA Nemotron permite elegir la API directa o Hermes Agent. OpenRouter Gratis consulta OpenRouter directamente. |
+| OpenCode 1.19.x | Implementación opcional en salas Paperclip | Prepara cambios con NVIDIA Build sobre los archivos autorizados. En el modo combinado, Hermes coordina y revisa. Dot Chat prueba el cambio antes de crear el commit. |
 | Dot Kit | Alta de proyectos, CLI portátil y salas con el motor `dotkit` | Mantiene la configuración del equipo en la rama `team-state`. En el flujo Dot Kit también registra allí los turnos, las evidencias y el cierre. |
 
-El motor y el proveedor son dos ajustes distintos. En un alta sin selección explícita, la aplicación prefiere Paperclip si ya hay una sala que lo utiliza o si hay una credencial o URL de Hermes configurada. En los demás casos elige Dot Kit. Los botones globales de OpenAI y OpenRouter cambian la configuración de modelos del estudio. Puedes consultar la selección de motor en [store.py](dotchat/store.py) y la selección del cliente en [paperclip_engine.py](dotchat/paperclip_engine.py).
+El motor y el proveedor son dos ajustes distintos. Los proyectos creados desde cero en Studio usan Paperclip. Al vincular un repositorio sin elegir motor, Dot Chat prefiere Paperclip si NVIDIA es el proveedor predeterminado, si otra sala ya usa Paperclip o si hay una credencial o URL de Hermes configurada. En los demás casos elige Dot Kit.
+
+En **Conexiones** puedes aplicar OpenAI, OpenRouter Gratis o NVIDIA Nemotron a todo el estudio. Para configurar el ejecutor en una sala Paperclip, abre **OpenCode y Hermes en esta sala** y revisa los permisos de envío. Consulta la [guía de conexiones](docs/studio.md) y la selección de [motor](dotchat/store.py) y [cliente](dotchat/paperclip_engine.py).
 
 Si Paperclip o Hermes no responde, comprueba la URL del servicio que utiliza la sala. Los puertos locales predeterminados son `3100` para Paperclip y `8642` para Hermes. El arranque auxiliar utiliza instalaciones ya configuradas. Consulta los pasos de [conexión y recuperación](CHAT.md#fallos-consumo-y-recuperación).
 
 ## Chat de escritorio
+
+La conversación y el visor de cambios comparten la pantalla. Puedes ajustar el ancho de los paneles, la escala, las letras y los avatares en el [espacio de trabajo de Dot Chat](CHAT.md#distribución-y-tamaños).
 
 Abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde la carpeta del kit. Elige la raíz de un repositorio local con al menos un commit. La interfaz web local abre una ventana de escritorio y conserva los datos fuera del proyecto. Al vincularlo, indica el objetivo si lo conoces y deja activada la configuración automática del equipo. En una sala existente, usa **Analizar equipo** entre tareas.
 

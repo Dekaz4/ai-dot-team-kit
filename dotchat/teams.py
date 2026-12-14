@@ -1,6 +1,7 @@
 """Evidence-based project profiles and room-local, on-demand specialists."""
 from collections import defaultdict, deque
 from copy import deepcopy
+from functools import lru_cache
 from io import StringIO
 from pathlib import PurePosixPath
 import re
@@ -12,7 +13,7 @@ from dotkit.config import check, digest, make_config
 from dotkit.inspection import _LANG, _SENSITIVE, _SKIP, _git
 from dotkit.selection import CATALOG, TeamBudgetError
 from .store import AGENT_TEMPLATES, AVATAR_PALETTE, safe
-from . import chat_dialogue
+from . import chat_dialogue, memory, turn_lease
 
 
 def _slug(text):
@@ -183,6 +184,8 @@ def _bodies(root, rows):
 def _profile(key, label=None):
     if key in CATALOG:
         return deepcopy(CATALOG[key])
+    if key == "software" and not label:
+        label = "Desarrollo de software"
     title, family = SPECIALTIES.get(key, (label or key.replace("-", " ").capitalize(), "backend"))
     # A specialist works on its own skill, never a second, implicit review authority.
     p = deepcopy(CATALOG[family])
@@ -260,16 +263,75 @@ def _scan(root, snap):
     return hits, overview, (source_count, len(modules))
 
 
-def build_brief(root, project_name, snap, branch, objective=""):
+def studio_implementation(objective):
+    """Choose from the requested platform, never from a generated README or room title."""
+    text = _slug(objective).replace("-", " ")
+    if re.search(r"\b(?:movil|android|ios|iphone|swift|kotlin|flutter)\b", text):
+        return "mobile"
+    if re.search(r"\b(?:juego|videojuego|game|unity|godot)\b", text):
+        return "game"
+    if re.search(r"\b(?:web|frontend|navegador|javascript|html|react|angular|vue|typescript)\b", text):
+        return "frontend"
+    return "backend" if "backend" in _objective_roles(objective) else "software"
+
+
+def _documentation_goal(objective):
+    """Distinguish a manual for an app from an app with a manual."""
+    goal = _slug(objective).replace("-", " ")
+    docs = re.search(r"\b(?:documentacion|documentar|documenta(?:d)?|docs|guia|manual|readme|tutorial)\b", goal)
+    product = re.search(r"\b(?:app|aplicacion|programa|software|producto|juego|videojuego|web|api|backend|frontend)\b", goal)
+    return bool(docs and (not product or docs.start() < product.start()))
+
+
+@lru_cache(maxsize=128)
+def _studio_documents(root, revision):
+    """Only immutable Git trees qualify. Never infer absence of code from a partial scan."""
+    readme = False
+    for row in _git(root, "ls-tree", "-rz", "--full-tree", revision + "^{commit}").split(b"\0"):
+        if not row:
+            continue
+        meta, _, path = row.partition(b"\t")
+        if not meta.startswith(b"100644 blob ") or PurePosixPath(path.decode()).suffix[1:].lower() not in _DOCS:
+            return False
+        if path == b"README.md":
+            readme = True
+    return readme
+
+
+def needs_studio_implementation(room, revision=None):
+    """True for a Studio product still containing only documentation on the given commit."""
+    project = room.d.get("studio_project") or {}
+    if (project.get("kind") != "scaffold" or project.get("path") != room.root
+            or room.d.get("studio_documentation_only", _documentation_goal(project.get("objective") or ""))):
+        return False
+    try:
+        if revision is None:
+            revision = _git(room.root, "rev-parse", "--verify", "refs/heads/main").decode("ascii").strip()
+        return bool(isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", revision)
+                    and _studio_documents(room.root, revision))
+    except ValueError:
+        return False
+
+
+def build_brief(root, project_name, snap, branch, objective="", *, studio_kind=""):
     """Create a validated kit brief from local evidence without sending a repository to a provider."""
     name = safe((project_name or PurePosixPath(str(root).replace("\\", "/")).name or "Proyecto").strip()[:80])
     goal = safe(" ".join(objective.split())[:1000]) if objective.strip() else ""
     hits, overview, (source_count, module_count) = _scan(root, snap)
     requested = _objective_roles(goal)
+    if studio_kind == "scaffold" and not set(hits).difference({"docs"}):
+        if _documentation_goal(goal):
+            requested = ["docs"]
+        else:
+            # A Studio starter's generated README is evidence of an empty product, not a writing task.
+            hits = {}
+            role = studio_implementation(goal)
+            if not any(SPECIALTIES.get(key, (None, None))[1] == role for key in requested):
+                requested.insert(0, role)
     needs = list(dict.fromkeys([*requested, *sorted(hits)]))
     if not needs:
         raise ValueError("No se identificó trabajo verificable. Indica el objetivo del proyecto para elegir los perfiles.")
-    if len(needs) > 1 and "software" in needs:
+    if len(needs) > 1 and "software" in needs and needs[0] != "software":
         needs.remove("software")
     evidence = [f"Rama {branch} · {snap['tracked']} archivos versionados.", *overview]
     if snap.get("dirty"):
@@ -282,7 +344,7 @@ def build_brief(root, project_name, snap, branch, objective=""):
             evidence.append(f"Documentación con {requirements} indicios de objetivos o restricciones que conviene contrastar.")
     profiles, work = {}, {}
     for skill in needs:
-        profile = _profile(skill, "Desarrollo de software" if skill == "software" else None)
+        profile = _profile(skill)
         if skill not in CATALOG:
             profiles[skill] = profile
         if skill in hits:
@@ -398,6 +460,10 @@ def isolate_member(room, mid):
     copy = store.member(**{k: member[k] for k in ("name", "profile", "provider", "alias", "model",
                                                    "instructions", "avatar", "color", "custom_url")})
     room.d["members"][room.d["members"].index(mid)] = copy
+    managed = room.d.get("managed_members", {})
+    if managed.pop(mid, None) == member.get("version"):
+        managed[copy] = store.members[copy]["version"]
+    memory.rebind_member(store, room.id, mid, copy)
     for x in room.d.get("specialists", []):
         if x["mid"] == mid:
             x["mid"] = copy
@@ -406,22 +472,65 @@ def isolate_member(room, mid):
     return copy
 
 
+def team_busy(room, status):
+    """Rejections, pauses and other rooms on this repository also freeze the roster."""
+    if (status.get("task") or status.get("paused") or status.get("running")
+            or any(room.d.get(k) for k in ("job", "work", "queue", "blocked", "pending"))):
+        return True
+    for other in list(room.store.rooms.values()):
+        if other.d.get("common") != room.d.get("common"):
+            continue
+        pc = other.d.get("paperclip") or {}
+        task = pc.get("active_task")
+        review = pc.get("pending_review")
+        if ((task and task.get("state") not in ("idle", "closed", "cancelled"))
+                or (review and review.get("state") not in ("completed", "cancelled"))
+                or pc.get("chat_run") or pc.get("specialist_run")):
+            return True
+    return turn_lease.occupied(room)
+
+
 def _between(room):
     status, state = room.state()
-    check(not any(room.d.get(k) for k in ("job", "work", "queue", "blocked", "pending"))
-          and not status["task"] and not status["paused"] and not status["running"],
-          "El equipo se configura entre tareas, con la sala en reposo.")
+    check(not team_busy(room, status), "El equipo se configura entre tareas, con la sala en reposo.")
     return state["config"]
 
 
-def ensure_team(store, room):
+def _managed_cards(room, profiles):
+    """Adopt only unedited, generated legacy cards. User-created cards remain manual."""
+    if "managed_members" not in room.d:
+        managed = room.d["managed_members"] = {}
+        if room.d.get("managed_team"):
+            for role, mid in _bound(room, profiles).items():
+                member = room.store.members[mid]
+                template = next((t for t in AGENT_TEMPLATES if t["profile"] == role), {})
+                generated = _instructions(profiles[role], persona=template.get("instructions", ""))
+                if member["version"] == 1 and member["instructions"] == generated:
+                    managed[mid] = 1
+    return room.d["managed_members"]
+
+
+def ensure_team(store, room, *, _snapshot=None):
     """Populate missing profiles between tasks without editing another room's roster."""
     check(room.store is store, "El grupo pertenece a otra sesión")
-    status, state = room.state()
+    status, state = _snapshot or room.state()
     profiles = state["config"]["profiles"]
     chosen = _bound(room, profiles)
-    if status["task"] or status["paused"] or any(room.d.get(k) for k in ("job", "blocked", "pending", "queue", "work")):
+    if team_busy(room, status):
         return chosen
+    managed = _managed_cards(room, profiles)
+    reserved = room.d.setdefault("reserve_members", {})
+    pc = room.d.get("paperclip") or {}
+    pinned = {p.get("member_id") for p in (pc.get("agent_map") or {}).values() if p.get("pinned")}
+    retired = []
+    for mid in list(room.d["members"]):
+        member = store.members[mid]
+        role = member["profile"]
+        if mid in pinned or managed.get(mid) != member["version"] or role in profiles:
+            continue
+        reserved[role] = mid
+        room.detach(mid)
+        retired.append("@" + member["name"])
     connection = None
     if len(profiles) > len(chosen) >= 2 and store.get_prefs()["default_provider"] in ("auto", "openai"):
         assigned_connections = {(store.members[mid]["provider"], store.members[mid]["alias"]) for mid in chosen.values()}
@@ -436,14 +545,28 @@ def ensure_team(store, room):
         # Reuse an isolated provisional identity only after admission in the canonical config.
         previous = next((s for s in room.d.get("specialists", []) if s["profile"] == role
                          and s["mid"] in store.members and s.get("persistent")), None)
-        if previous and previous["mid"] not in room.d["members"]:
+        reserve_mid = reserved.get(role)
+        candidate = store.members.get(reserve_mid, {})
+        if (candidate and candidate["profile"] == role and reserve_mid not in room.d["members"]
+                and all(store.members[x]["name"].casefold() != candidate["name"].casefold()
+                        for x in room.d["members"])):
+            mid = reserved.pop(role)
+        elif previous and previous["mid"] not in room.d["members"]:
             mid = previous["mid"]
             store.update_member(mid, instructions=_instructions(profile))
+            managed[mid] = store.members[mid]["version"]
         else:
             mid = _member(room, role, profile, connection=connection)
+            managed[mid] = store.members[mid]["version"]
         room.attach(mid)
         chosen[role] = mid
         additions.append(f"@{store.members[mid]['name']} · {profile['name']}. {profile['deliverable']}")
+    if additions or retired:
+        pc["team_synced"] = False
+        room.d.update(draft=None, permission=None)
+    if retired:
+        room.event("Dekaz", "Pasan a reserva porque ya no hay trabajo de su especialidad en el proyecto: "
+                   + ", ".join(retired) + ".", team_change=True)
     if additions:
         room.event("Dekaz", "He configurado los perfiles necesarios para este proyecto.\n" + "\n".join(additions)[:6000],
                    team_change=True)
@@ -504,6 +627,7 @@ def describe_team(room, state=None):
               "evidence", "sha", "state", "persistent", "result", "admission")
     specialists = [{k: s[k] for k in fields if k in s} for s in room.d.get("specialists", [])]
     return dict(profiles=profiles, specialists=specialists, cost=config["cost"], warnings=config["warnings"],
+                limits=dict(config["limits"]),
                 **{k: brief[k] for k in ("evidence", "objective", "needs", "task_needs", "budget")})
 
 
@@ -572,11 +696,14 @@ def covering_agent(profiles, key):
     return None
 
 def reserve_profiles(brief, live_profiles, local_members, learned=()):
-    reserved = {p["profile_id"]: dict(p) for p in learned}
+    excluded = set((brief or {}).get("exclude") or ())
+    available = [*live_profiles, *local_members]
+    reserved = {p["profile_id"]: dict(p) for p in learned if p["profile_id"] not in excluded
+                and not covering_agent(available, p["profile_id"])}
     used = {str((p.get("name") or "")).casefold() for p in [*live_profiles, *local_members, *reserved.values()]}
     for p in coverage(brief):
         key = p["key"]
-        if key not in reserved and not covering_agent([*live_profiles, *local_members], key):
+        if key not in reserved and key not in excluded and not covering_agent(available, key):
             identity = companion_identity(key, used)
             used.add(identity["name"].casefold())
             reserved[key] = dict(profile_id=key, **identity, role=p["skill"], provider="hermes", model="auto",
@@ -585,26 +712,25 @@ def reserve_profiles(brief, live_profiles, local_members, learned=()):
     return list(reserved.values())
 
 
-def complete_paperclip_roster(brief, required, *, minimum=3):
-    """Fill vacancies with project-relevant companions; keep configured roles and people."""
+def complete_paperclip_roster(brief, required):
+    """Dekaz handles definition and closure. Only fill uncovered delivery roles."""
     roster = list(required)
-    excluded = set(brief.get("exclude") or ())
+    excluded = set((brief or {}).get("exclude") or ())
     roles = coverage(brief)
     implementation = next(p["key"] for p in roles if p["key"] in {"engineering", "game", "mobile"})
-    kinds = {implementation: "execute", "review": "verify"}
-    order = ["review", implementation, "product"]
-    for role in sorted(roles, key=lambda p: order.index(p["key"]) if p["key"] in order else len(order)):
-        key = role["key"]
-        kind = kinds.get(key, "specialist")
-        missing_required = kind in ("execute", "verify") and not any(p.get("role_kind") == kind for p in roster)
-        if len(roster) >= minimum and not missing_required:
+    for key, kind in ((implementation, "execute"), ("review", "verify")):
+        if any(p.get("role_kind") == kind for p in roster):
             continue
-        if key in excluded or (not missing_required and covering_agent(roster, key)) or any(p["id"] == key for p in roster):
-            continue
+        role = next(p for p in roles if p["key"] == key)
+        check(key not in excluded and not any(p["id"] == key for p in roster),
+              "Falta cobertura autorizada para " + role["skill"] + ". Revisa las preferencias del proyecto.")
+        review = kind == "verify"
         roster.append(dict(id=key, role_profile_id=key, role_kind=kind,
                            name=role["skill"], skills=[key], responsibility=role["responsibility"],
-                           deliverable=role["deliverable"], reason="Completa la cobertura del equipo del proyecto.",
-                           activate="Equipo del proyecto"))
+                           deliverable=role["deliverable"],
+                           reason=("La entrega requiere una revisión independiente del autor." if review else
+                                   "La primera entrega necesita una persona responsable de implementarla."),
+                           activate="Al recibir una versión para revisar." if review else "Al aprobar los criterios."))
     return roster
 
 def requested_reserve(text, brief):
@@ -710,11 +836,13 @@ def _reconfigure(room, current, brief, snap, reason):
     if config == current:
         return False
     status, state = room.state()
-    check(not status["task"] and not status["paused"] and state["config"] == current,
+    check(not team_busy(room, status) and state["config"] == current,
           "Cambió el proyecto mientras se analizaba el equipo.")
     op = "team-" + digest([status["state_commit"], brief, reason])[:28]
     dispatch(room.root, "reteam", dict(op=op, reason=reason, brief=brief), remote=room.d["remote"])
     room.d.update(draft=None, permission=None)
+    if room.d.get("paperclip"):
+        room.d["paperclip"]["team_synced"] = False
     room.event("Dekaz", reason, key=room.id + "-" + op, team_change=True)
     return True
 
@@ -770,40 +898,78 @@ def _configure_agents(room, revision):
         if not updates:
             continue
         local = isolate_member(room, mid)
+        managed = room.d.get("managed_members", {})
+        automatic = managed.get(local) == store.members[local]["version"]
         member = store.update_member(local, **updates)
+        if automatic:
+            managed[local] = member["version"]
         vacancies.pop(member["profile"], None)
         changed.append("@" + member["name"])
+    before_fill = set(room.d["members"])
     ensure_team(store, room)
     total = len(room.d["members"])
-    created = total - len(existing)
-    if changed or created:
+    created = len(set(room.d["members"]) - before_fill)
+    retired = len(before_fill - set(room.d["members"]))
+    if changed or created or retired:
         room.d["permission"] = None
     room.d["agent_setup"] = dict(total=total, updated=len(changed), created=created,
-                                 preserved=len(existing) - len(changed), revision=revision)
+                                 preserved=total - created - len(changed), retired=retired, revision=revision)
     if changed:
         room.event("Dekaz", "He actualizado las fichas de " + ", ".join(changed)[:4000] + ".",
                    team_change=True)
 
 
+def _refresh_scope(config, analysis, *, new_goal):
+    """Replace inferred work on a fresh scan. Keep explicit needs and private preferences."""
+    old = config["brief"]
+    new = deepcopy(old)
+    new.update(target=config["target"], commit=analysis["commit"], limits=config["limits"],
+               objective=analysis["objective"])
+    inferred = set()
+    partial = any(e.startswith("Inspección parcial ") for e in analysis["evidence"])
+    for skill, item in old.get("work", {}).items():
+        reason = item["reason"]
+        automatic = reason.startswith("El objetivo solicitado requiere ") or (
+            " · evidencia en " in reason and not partial)
+        if automatic and item["deliverable"] == _profile(skill)["deliverable"]:
+            inferred.add(skill)
+    keep = set(old["needs"]) - inferred
+    for key in old.get("require", ()):
+        skills = set(config["profiles"][key]["skills"])
+        if skills.isdisjoint(analysis["needs"]):
+            keep.update(skills.intersection(old["needs"]))
+    new["needs"] = list(dict.fromkeys([*analysis["needs"], *(k for k in old["needs"] if k in keep)]))
+    new["work"] = {**analysis["work"], **{k: v for k, v in old.get("work", {}).items() if k in keep}}
+    new["catalog"] = {**analysis["catalog"], **{k: v for k, v in old.get("catalog", {}).items()
+                      if k in new["needs"] or k not in inferred or k in old.get("require", ())}}
+    new["task_needs"] = (analysis["task_needs"] if new_goal or set(old["task_needs"]) - set(new["needs"])
+                         else old["task_needs"])
+    new["constraints"] = list(dict.fromkeys([*old["constraints"], *analysis["constraints"]]))
+    new["tools"] = (list(dict.fromkeys([*old["tools"], *analysis["tools"]])) if partial or keep
+                    else analysis["tools"])
+    generated = ("Rama ", "Inspección ", "Recorrido por comprobar en ", "Hay cambios locales.",
+                 "Manifiestos detectados ", "Documentación con ")
+    new["evidence"] = list(dict.fromkeys([*analysis["evidence"],
+                                        *(e for e in old["evidence"] if not e.startswith(generated))]))
+    levels = ("low", "medium", "high")
+    for field in ("risk", "complexity"):
+        new[field] = (max(old[field], analysis[field], key=levels.index) if partial or keep
+                      else analysis[field])
+    return new
+
+
 def reassess(room, objective="", *, capacity=None, configure_agents=False):
     """Refresh the project scope and honor an explicit approval of the computed minimum."""
     c = _between(room)
+    _managed_cards(room, c["profiles"])
     old = c["brief"]
     snap = dispatch(room.root, "inspect", remote=room.d["remote"], target=c["target"])
-    analysis = build_brief(room.root, old["project"], snap, c["target"], objective or old["objective"])
-    brief = deepcopy(old)
-    brief.update(target=c["target"], commit=snap["commit"], limits=c["limits"])
-    for field in ("needs", "constraints", "tools"):
-        brief[field] = list(dict.fromkeys([*old[field], *analysis[field]]))
-    # Retain custom assignments and their evidence instead of redefining them on every scan.
-    for field in ("catalog", "work"):
-        brief[field] = {**analysis[field], **old.get(field, {})}
-    brief["objective"] = analysis["objective"]
-    brief["evidence"] = list(dict.fromkeys([*analysis["evidence"], *old["evidence"]]))
-    brief["task_needs"] = analysis["task_needs"] if objective else old["task_needs"]
-    levels = ("low", "medium", "high")
-    for field in ("risk", "complexity"):
-        brief[field] = max(old[field], analysis[field], key=levels.index)
+    project = room.d.get("studio_project") or {}
+    # A documentation-only integration moves main without implementing the Studio product.
+    kind = project.get("kind") if project.get("path") == room.root else ""
+    analysis = build_brief(room.root, old["project"], snap, c["target"], objective or old["objective"],
+                           studio_kind=kind)
+    brief = _refresh_scope(c, analysis, new_goal=bool(objective))
     if c["inspected"] != snap["commit"] or any(brief[k] != old[k] for k in ("needs", "objective", "risk", "complexity")):
         reason = "He actualizado los perfiles y la evaluación técnica del proyecto."
         try:
@@ -818,6 +984,8 @@ def reassess(room, objective="", *, capacity=None, configure_agents=False):
     else:
         ensure_team(room.store, room)
     room.d.update(managed_team=True, team_scan=snap["commit"])
+    if kind == "scaffold":
+        room.d["studio_documentation_only"] = _documentation_goal(brief["objective"])
     room.save()
     result = describe_team(room)
     if configure_agents:
@@ -825,28 +993,35 @@ def reassess(room, objective="", *, capacity=None, configure_agents=False):
     return result
 
 
-def refresh_if_changed(room):
+def refresh_if_changed(room, *, _snapshot=None):
     """Rescan a managed project at task boundaries, once per target revision. Skip quietly if paused or busy."""
     if not room.d.get("managed_team"):
         return
-    status, state = room.state()
-    if (any(room.d.get(k) for k in ("job", "work", "queue", "blocked", "pending"))
-            or status["task"] or status["paused"] or status["running"]):
+    status, state = _snapshot or room.state()
+    if team_busy(room, status):
         return
     current = state["config"]
     head = _git(room.root, "rev-parse", "refs/heads/" + current["target"]).decode("ascii").strip()
-    if head != (room.d.get("team_scan") or current["brief"].get("commit")):
+    brief = current["brief"]
+    changed = head != (room.d.get("team_scan") or brief.get("commit"))
+    # Repair rooms scanned by older versions even when main has not moved again.
+    repair = (not changed and "studio_documentation_only" not in room.d and "docs" in brief["task_needs"]
+              and needs_studio_implementation(room, head)
+              and studio_implementation(brief["objective"]) not in set(brief["needs"]) | set(brief.get("exclude", ())))
+    if changed or repair:
         try:
             reassess(room)
         except TeamBudgetError as exc:
             room.d["team_scan"] = head
+            if (room.d.get("studio_project") or {}).get("kind") == "scaffold":
+                room.d["studio_documentation_only"] = _documentation_goal(brief["objective"])
             room.event("Dekaz", f"El equipo actual sigue disponible. El nuevo alcance requiere {exc.minimum} "
                        f"unidades de planificación y el límite actual es {exc.budget}. Abre Analizar equipo para decidir.",
                        key="team-capacity-" + digest([room.id, head, exc.budget, exc.minimum]),
                        team_change=True)
             ensure_team(room.store, room)
     else:
-        ensure_team(room.store, room)
+        ensure_team(room.store, room, _snapshot=(status, state))
 
 
 def apply_pending(room):
@@ -881,7 +1056,7 @@ def apply_pending(room):
             deliverable=template["deliverable"])
         roles.append(key)
     if set(roles) - set(c["profiles"]):
-        brief["require"] = list(dict.fromkeys([*brief.get("require", []), *c["profiles"], *roles]))
+        brief["require"] = list(dict.fromkeys([*brief.get("require", []), *roles]))
         try:
             _reconfigure(room, c, brief, snap, "He incorporado los perfiles con trabajo posterior confirmado.")
         except ValueError as exc:

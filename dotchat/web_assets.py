@@ -18,6 +18,10 @@ _ASSETS = {
     "/static/workspace.css": ("workspace.css", "text/css; charset=utf-8", GITHUB_CSS + DOT_CSS),
     "/static/workspace.js": ("workspace.js", "text/javascript; charset=utf-8", GITHUB_JS + DOT_JS),
 }
+for _name in ("studio.css", "conversation.css", "robots.css", "changes.css", "appearance.css",
+              "robots.js", "changes.js", "appearance.js"):
+    _mime = "text/css" if _name.endswith(".css") else "text/javascript"
+    _ASSETS[f"/static/{_name}"] = (_name, f"{_mime}; charset=utf-8", "")
 
 
 @lru_cache(maxsize=1)

@@ -13,27 +13,27 @@ from urllib.parse import quote, urlparse
 import urllib.request
 from email.utils import parsedate_to_datetime
 
-if __package__:
-    from .router import (
-        TOKEN_SAVING_RULES,
-        estimate_cost_usd,
-        role_policy,
-        select_route,
-        supports_reasoning_effort,
-        uses_max_completion_tokens,
-    )
-else:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from router import (
-        TOKEN_SAVING_RULES,
-        estimate_cost_usd,
-        role_policy,
-        select_route,
-        supports_reasoning_effort,
-        uses_max_completion_tokens,
-    )
+if not __package__:  # The supervised worker launches this file with python -I.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "dotchat"
+
+from .router import (
+    NVIDIA_BASE_URL,
+    NVIDIA_DEFAULT_MODEL,
+    NVIDIA_NANO_MODEL,
+    NVIDIA_NANO_OMNI_MODEL,
+    NVIDIA_RETIRED_MODELS,
+    is_nvidia_nemotron_model,
+    TOKEN_SAVING_RULES,
+    estimate_cost_usd,
+    role_policy,
+    select_route,
+    supports_reasoning_effort,
+    uses_max_completion_tokens,
+)
 
 URLS = {
+    "nvidia": NVIDIA_BASE_URL + "/chat/completions",
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     "groq": "https://api.groq.com/openai/v1/chat/completions",
@@ -47,6 +47,15 @@ URLS = {
 }
 
 PROVIDER_CATALOG = {
+    "nvidia": {
+        "label": "NVIDIA Nemotron",
+        "free": False,
+        "needs_key": True,
+        "default_model": "auto",
+        "models": ["auto", NVIDIA_DEFAULT_MODEL, NVIDIA_NANO_MODEL, NVIDIA_NANO_OMNI_MODEL],
+        "help_url": "https://build.nvidia.com/nvidia/nemotron-3-ultra-550b-a55b",
+        "note": "Puedes usar la API de NVIDIA directamente o a través de Hermes Agent.",
+    },
     "free": {
         "label": "Gratuito por defecto (Auto-Fallback)",
         "free": True,
@@ -886,6 +895,19 @@ def _request(job, env=None):
             candidates = [raw_model]
             if provider == "openrouter" and raw_model.endswith(":free") and raw_model != "openrouter/free":
                 candidates.append("openrouter/free")
+    if provider == "nvidia" and not all(is_nvidia_nemotron_model(m) for m in candidates):
+        raise ProviderFailure("model", "Elige un modelo Nemotron de la API de NVIDIA.")
+    if provider == "nvidia" and raw_model.lower() not in ("", "auto", "smart") and (
+            raw_model in NVIDIA_RETIRED_MODELS or NVIDIA_RETIRED_MODELS.intersection(candidates)):
+        raise ProviderFailure("model", "NVIDIA retiró el modelo seleccionado. Selecciona Auto u otro modelo compatible.")
+    if provider == "nvidia" and raw_model.lower() in ("", "auto", "smart"):
+        from .hermes import HermesError
+        from .nvidia import NvidiaNemotronClient
+
+        try:
+            candidates = [NvidiaNemotronClient(key).resolve_model(candidates[0])]
+        except HermesError as exc:
+            raise ProviderFailure("model" if exc.kind == "invalid" else exc.kind, str(exc)) from exc
 
     effort = job.get("reasoning_effort")
     if job.get("compact_retry") and job.get("phase") in ("execute", "verify") and effort in ("medium", "high"):

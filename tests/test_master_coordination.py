@@ -6,8 +6,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from demo import fixture, git
-from dotchat import memory, professional_team
+from dotchat import dialogue_runner, memory, professional_team
 from dotchat import paperclip_engine as engine
+from dotchat.hermes import HermesError
 from dotchat.store import StoreDB
 from dotkit.cli import dispatch
 
@@ -69,6 +70,163 @@ class MasterCoordination(unittest.TestCase):
         self.assertEqual(payload["repo_revision"], self.revision)
         self.assertTrue(any("public class Spawner" in s["content"] for s in payload["repo_evidence"]))
         self.assertNotIn("this uncommitted content", str(payload))
+
+    def test_search_after_cancel_retries_once_on_length_and_preserves_read_only_request(self):
+        pc = self.room.d["paperclip"]
+        pc["history"] = [{"issue_id": "cancelled-1", "state": "cancelled", "path": "juego.html"}]
+        pc["idea_board"] = {"ideas": [{"name": "Juego", "prototype": "Coches"}], "selected": 1,
+                            "prototype_issue": "cancelled-1"}
+        text = "Busca mejoras"
+        message = self.room.human(text)
+        gateway = Mock()
+        gateway.chat_completion.side_effect = [
+            {"state": "completed", "finish_reason": "length", "model": "primero", "usage": {"total_tokens": 5026},
+             "text": '{"text":"PARCIAL","memory_note":"PARCIAL","stance":"agree"}'},
+            {"state": "completed", "finish_reason": "stop", "text": "En Spawner.cs comprobaría el límite de la oleada.",
+             "usage": {"total_tokens": 67}},
+        ]
+        call = dict(text=text, message_id=message, max_hops=0, allow_auto_execute=False,
+                    paperclip_client=Mock(), hermes_client=gateway)
+        with patch.object(engine, "submit_request") as submit, patch.object(engine, "advance_idea_board") as revive:
+            res = engine.handle_chat_message(self.room, **call)
+            self.assertTrue(engine.handle_chat_message(self.room, **call)["duplicate"])
+            submit.assert_not_called()
+            revive.assert_not_called()
+        self.assertEqual(pc["idea_board"]["cancelled_selection"], 1)
+        self.assertEqual(len(res["replies"]), 1)
+        first, retry = gateway.chat_completion.call_args_list
+        self.assertNotEqual(first.args[0], retry.args[0])
+        self.assertEqual(first.kwargs["max_tokens"], retry.kwargs["max_tokens"])
+        self.assertLess(len(str(retry.args[2])), len(str(first.args[2])))
+        self.assertEqual(json.loads(retry.args[2][1]["content"])["revision"], self.revision)
+        self.assertNotIn("PARCIAL", str(retry.args[2]) + str(self.room.events()))
+        self.assertEqual(pc["accounted_runs"][first.args[0]]["tokens"], 5026)
+        self.assertEqual(pc["accounted_runs"][retry.args[0]]["tokens"], 67)
+        reply = next(e for e in self.room.events() if e.get("evidence", {}).get("kind") == "chat_reply")
+        self.assertEqual(reply["evidence"]["run_id"], retry.args[0])
+        self.assertEqual(reply["evidence"]["previous_run_id"], first.args[0])
+        self.assertEqual(len([e for e in self.room.events() if e.get("evidence", {}).get("kind") == "compact_chat_retry"]), 1)
+
+    def test_uncertain_free_search_does_not_repeat_after_not_found_and_replay(self):
+        text = "Busca mejoras"
+        message = self.room.human(text)
+        gateway = Mock()
+        gateway.chat_completion.side_effect = HermesError("interrupted", "sin confirmación")
+        gateway.get_run.side_effect = HermesError("not_found", "Turno no localizado")
+        call = dict(text=text, message_id=message, max_hops=0, allow_auto_execute=False,
+                    paperclip_client=Mock(), hermes_client=gateway)
+        with patch.object(engine, "submit_request") as submit:
+            self.assertTrue(engine.handle_chat_message(self.room, **call)["pending_recovery"])
+            self.assertTrue(engine.handle_chat_message(self.room, **call)["duplicate"])
+            self.assertEqual(engine.reconcile_chat_run(self.room, hermes_client=gateway)["status"], "uncertain")
+            self.assertEqual(engine.reconcile_chat_run(self.room, hermes_client=gateway)["status"], "idle")
+            replay = engine.handle_chat_message(self.room, **call)
+            self.assertTrue(replay["duplicate"])
+            self.assertEqual(replay["status"], "uncertain")
+            gateway.chat_completion.assert_called_once()
+            submit.assert_not_called()
+
+    def test_second_length_stops_the_round_with_agent_and_revision_evidence(self):
+        message = self.room.human("Busca mejoras")
+        gateway = Mock()
+        gateway.chat_completion.return_value = {"state": "completed", "finish_reason": "length",
+                                                "text": "BORRADOR INCOMPLETO", "usage": {"total_tokens": 15}}
+        call = dict(text="Busca mejoras", message_id=message, max_hops=0, allow_auto_execute=False,
+                    paperclip_client=Mock(), hermes_client=gateway)
+        with patch.object(engine, "submit_request") as submit:
+            result = engine.handle_chat_message(self.room, **call)
+            self.assertEqual(result["status"], "incomplete")
+            self.assertTrue(engine.handle_chat_message(self.room, **call)["duplicate"])
+            self.assertEqual(gateway.chat_completion.call_count, 2)
+            submit.assert_not_called()
+        events = self.room.events()
+        notice = next(e for e in events if e.get("evidence", {}).get("kind") == "incomplete_chat_reply")
+        self.assertIn(notice["evidence"]["agent"], notice["text"])
+        self.assertEqual(notice["evidence"]["revision"], self.revision)
+        self.assertTrue(notice["evidence"]["compact_retry"])
+        self.assertNotIn("BORRADOR INCOMPLETO", str(events))
+
+    def test_technical_team_dialogue_uses_review_allowance_even_without_a_command_match(self):
+        order = "@equipo contrastad esta propuesta para las oleadas"
+        self.assertFalse(dialogue_runner.is_discovery_request(order))
+        gateway = Mock()
+        gateway.chat_completion.side_effect = [
+            {"state": "completed", "finish_reason": "length", "text": "SALIDA DESCARTADA"},
+            {"state": "completed", "text": "Falta revisar la oleada en Spawner.cs."},
+        ]
+        result = engine.handle_chat_message(
+            self.room, text=order, message_id=self.room.human(order), max_hops=0, team_discussion=True,
+            allow_auto_execute=False, paperclip_client=Mock(), hermes_client=gateway)
+        first, retry = gateway.chat_completion.call_args_list
+        self.assertGreater(first.kwargs["max_tokens"], 700)
+        self.assertLess(len(str(retry.args[2])), len(str(first.args[2])))
+        self.assertNotIn("SALIDA DESCARTADA", str(self.room.events()))
+        self.assertEqual(len(result["replies"]), 1)
+
+    def test_manual_pause_during_truncated_reply_defers_retry_until_resumed(self):
+        order = "Mejóralo todo"
+        gateway = Mock()
+
+        def pause(*args, **kwargs):
+            self.room.d["blocked"] = True
+            return {"state": "completed", "finish_reason": "length", "text": "DESCARTADO"}
+
+        gateway.chat_completion.side_effect = pause
+        client = Mock()
+        review = engine.handle_chat_message(
+            self.room, text=order, message_id=self.room.human(order), max_hops=0,
+            allow_auto_execute=False, paperclip_client=client, hermes_client=gateway)
+        self.assertTrue(review["paused"])
+        self.assertEqual(gateway.chat_completion.call_count, 1)
+        self.room.d["blocked"] = False
+        gateway.chat_completion.side_effect = None
+        gateway.chat_completion.return_value = {"state": "completed", "text": "Comprueba Spawner.cs."}
+        result = dialogue_runner.resume_review(self.room, review_id=review["review_id"],
+                                               paperclip_client=client, hermes_client=gateway)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(gateway.chat_completion.call_count, 2)
+        self.assertTrue(gateway.chat_completion.call_args.args[0].endswith("-compact"))
+        self.assertNotIn("DESCARTADO", str(self.room.events()))
+
+    def test_commit_review_gives_each_speaker_one_retry_and_requires_the_reviewers_verdict(self):
+        order = "@equipo haced una aportación y haced un commit"
+        message = self.room.human(order)
+        limited = {"state": "completed", "finish_reason": "length", "text": "BORRADOR DESCARTADO"}
+        proposal = {"text": "Limita la oleada en Spawner.cs.", "proposal": {
+            "path": "Spawner.cs", "goal": "Limitar la oleada", "criteria": ["La oleada se detiene en 3."]}}
+        gateway = Mock()
+        gateway.chat_completion.side_effect = [
+            limited, {"state": "completed", "text": json.dumps(proposal)},
+            limited, {"state": "completed", "text": "He visto Spawner.cs."},
+        ]
+        call = dict(text=order, message_id=message, allow_auto_execute=True,
+                    paperclip_client=Mock(), hermes_client=gateway)
+        with patch.object(engine, "submit_request") as submit:
+            res = engine.handle_chat_message(self.room, **call)
+            self.assertEqual(res["status"], "incomplete")
+            self.assertTrue(engine.handle_chat_message(self.room, **call)["duplicate"])
+            submit.assert_not_called()
+        self.assertEqual(gateway.chat_completion.call_count, 4)
+        reviewer_request = json.loads(gateway.chat_completion.call_args_list[-1].args[2][1]["content"])
+        self.assertEqual((reviewer_request["path"], reviewer_request["revision"]), ("Spawner.cs", self.revision))
+        self.assertEqual(reviewer_request["criteria"], proposal["proposal"]["criteria"])
+        self.assertIn("public class Spawner", reviewer_request["evidence"]["content"])
+        self.assertNotIn("BORRADOR DESCARTADO", str(reviewer_request) + str(self.room.events()))
+        last = self.room.events()[-1]["evidence"]
+        self.assertEqual(last["finish_reason"], "missing_review_verdict")
+        self.assertIsNone(self.room.d["paperclip"].get("active_task"))
+
+    def test_legacy_recovery_follows_the_latest_owner_request_and_reply_chain(self):
+        original = self.room.human("@equipo haced una aportación y haced un commit")
+        first = self.room.event("Sofía", "Verifiquemos el cambio.", reply=original)
+        self.room.event("MASTER IA", "El turno se cortó.", reply=first,
+                        evidence={"kind": "incomplete_chat_reply", "finish_reason": "length"})
+        follow = self.room.human("Sigue")
+        self.assertEqual(dialogue_runner.interrupted_commit_request(self.room, follow)["id"], original)
+        self.room.human("Solo revisa el estado.")
+        self.room.event("MASTER IA", "El turno se cortó.", reply=first,
+                        evidence={"kind": "incomplete_chat_reply", "finish_reason": "length"})
+        self.assertIsNone(dialogue_runner.interrupted_commit_request(self.room, self.room.human("Sigue")))
 
     def test_only_a_grounded_search_can_open_an_improvement(self):
         propose = "En Spawner.cs, línea 1, probaría el límite de la oleada."

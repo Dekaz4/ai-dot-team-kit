@@ -1,4 +1,6 @@
 """Paperclip + Hermes workflow engine for Dot Chat (single queue, recovery, teams, evidence & integration)."""
+from contextlib import ExitStack, contextmanager
+from copy import copy
 import hashlib
 import json
 from pathlib import Path
@@ -18,22 +20,25 @@ from .gitops import git, list_tracked_files, source
 from .hermes import (
     HermesClient,
     HermesError,
+    NvidiaHermesClient,
     OpenRouterFreeClient,
     assert_profile_permissions,
     execute_patch_locally,
     profile_policy,
     validate_private_hermes_url,
 )
-from .paperclip import MASTER_MODEL, PaperclipClient, PaperclipError, hermes_gateway_adapter_config
-from .router import estimate_cost_usd, master_model_for, select_route
+from .paperclip import MASTER_MODEL, PaperclipClient, PaperclipError, hermes_gateway_adapter_config, recording_adapter_config
+from .nvidia import NVIDIA_BASE_URL, NvidiaNemotronClient
+from .router import bound_free_turn, estimate_cost_usd, master_model_for, select_route
 from .store import check, default_paperclip_state, safe, uid
-from . import chat_dialogue, ideation, memory, teams, workspec
+from . import chat_dialogue, ideation, memory, opencode_pilot, opencode_settings, teams, turn_lease, workspec
 
 _LOCK_GUARD = threading.Lock()
 _REPO_LOCKS = {}
 _CHAT_RUN_POLL_INTERVAL = 0.5
 _CHAT_RUN_WAIT_SECONDS = 120
 _SPECIALIST_RUN_WAIT_SECONDS = 120
+DIRECT_LLM_PROVIDERS = ("openrouter", "nvidia")
 
 
 def _repo_lock(common_key):
@@ -56,20 +61,103 @@ def _pc(room):
     return pc
 
 
+def _combined(room):
+    return (room.d.get("opencode", {}).get("use_hermes") is True
+            and opencode_settings.is_enabled(room))
+
+
+def _record_only(room, provider):
+    return provider in DIRECT_LLM_PROVIDERS or _combined(room)
+
+
 def room_llm_provider(room):
-    """Resolve active Studio LLM mode for this room ('openai' GPT-6 cascade or 'openrouter' $0 :free cascade)."""
+    """Keep accepted runs on their original Studio provider until their outcome is known."""
     pc = _pc(room)
+    for run in ((pc.get("active_task") or {}).get("active_run"), pc.get("chat_run"), pc.get("specialist_run")):
+        if run and run.get("provider") in (*DIRECT_LLM_PROVIDERS, "openai", "hermes"):
+            return "openai" if run["provider"] == "hermes" else run["provider"]
     explicit = (pc.get("llm_provider") or "").strip().lower()
-    if explicit in ("openrouter", "openai"):
+    if _combined(room) and explicit != "openai":
+        if explicit or room.store.preferred_agent_provider() != "openai":
+            return "nvidia"
+    if explicit in (*DIRECT_LLM_PROVIDERS, "openai"):
         return explicit
     pref = (room.store.preferred_agent_provider() or "openai").strip().lower()
-    if pref == "openrouter" or (pref == "free" and room.store.get_prefs().get("free_primary", "openrouter") == "openrouter"):
+    if pref in DIRECT_LLM_PROVIDERS:
+        return pref
+    if pref == "free" and room.store.get_prefs().get("free_primary", "openrouter") == "openrouter":
         return "openrouter"
     return "openai"
 
 
-def room_master_model(room):
-    return master_model_for(room_llm_provider(room))
+def _worker_model(worker, preferred_model, *, automatic):
+    resolve = getattr(worker, "resolve_model", None)
+    if getattr(worker, "provider_label", None) == "nvidia" and callable(resolve):
+        return resolve(preferred_model, automatic=automatic)
+    return preferred_model
+
+
+def resolve_worker_route(worker, route, *, pinned_model=None):
+    """Choose from the worker's catalog before recording or submitting a new NVIDIA turn."""
+    if getattr(worker, "provider_label", None) != "nvidia":
+        return route
+    chosen = pinned_model or _worker_model(worker, route["primary_model"], automatic=route["auto"])
+    return {**route, "primary_model": chosen, "candidates": [chosen]}
+
+
+def room_master_model(room, worker=None):
+    return _worker_model(worker, master_model_for(room_llm_provider(room)), automatic=True)
+
+
+def room_nvidia_uses_hermes(room):
+    """Keep an accepted NVIDIA turn on its original transport across Studio changes."""
+    pc = _pc(room)
+    for run in ((pc.get("active_task") or {}).get("active_run"), pc.get("chat_run"), pc.get("specialist_run")):
+        if not run or run.get("provider") != "nvidia":
+            continue
+        if run.get("nvidia_transport") in ("direct", "hermes"):
+            return run["nvidia_transport"] == "hermes"
+        previous = run.get("worker_url")
+        if previous:
+            return previous != NVIDIA_BASE_URL and previous == _private_hermes_adapter_url(room)
+    if _combined(room):
+        return True
+    prefs = getattr(room.store, "get_prefs", None)
+    return bool(prefs and prefs().get("nvidia_transport") == "hermes")
+
+
+def set_room_provider(room, provider, *, requested_model=None, previous_provider=None):
+    """Keep accepted runs bound to their transport while recording the next Studio configuration."""
+    pc = _pc(room)
+    previous = previous_provider or room_llm_provider(room)
+    for run in ((pc.get("active_task") or {}).get("active_run"), pc.get("chat_run"), pc.get("specialist_run")):
+        if run:
+            run.setdefault("provider", previous)
+    pc["llm_provider"] = provider
+    pc["pending_provider_sync"] = {"provider": provider, "requested_model": requested_model}
+    pc["team_synced"] = False
+    room.save()
+
+
+def _worker_adapter_needs_sync(profile, provider, *, combined=False):
+    adapter = profile.get("adapter") or {}
+    if (provider in DIRECT_LLM_PROVIDERS or combined) and adapter.get("adapterType") != "process":
+        return True
+    if adapter and profile.get("provider") and profile["provider"] != provider:
+        return True
+    heartbeat = (adapter.get("runtimeConfig") or {}).get("heartbeat") or {}
+    return bool(adapter) and heartbeat.get("wakeOnDemand") is not False
+
+
+def apply_pending_turn_provider(room, *, paperclip_client=None, hermes_client=None):
+    pc = _pc(room)
+    provider = room_llm_provider(room)
+    migrated = any(_worker_adapter_needs_sync(profile, provider, combined=_combined(room))
+                   for profile in (pc.get("agent_map") or {}).values())
+    if pc.get("pending_provider_sync") or migrated:
+        sync_team(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+        check(not pc.get("pending_provider_sync") and pc.get("team_synced"),
+              "Hay perfiles pendientes de sincronización con el proveedor seleccionado.")
 
 
 def _private_hermes_adapter_url(room):
@@ -82,21 +170,104 @@ def _private_hermes_adapter_url(room):
         return "http://127.0.0.1:8642"
 
 
-def make_clients(room, *, paperclip_client=None, hermes_client=None):
+def _paperclip_client(room):
+    pk, purl, _ = room.store.get_api_key("paperclip", "DEFAULT")
+    base_url = _pc(room).get("base_url") or purl or "http://127.0.0.1:3100"
+    return PaperclipClient(base_url=base_url, api_key=pk, record_only=_record_only(room, room_llm_provider(room)))
+
+
+def _nvidia_scope(room, provider, worker=None):
+    """Require a grant bound to this repository and room, even behind a local gateway."""
+    uses_nvidia = (provider == "nvidia" if worker is None else getattr(worker, "provider_label", None) == "nvidia")
+    if not uses_nvidia or not (room.d.get("studio_project") or _combined(room)):
+        return ""
+    consent = opencode_settings.public_settings(room)["consent"]
+    if not (consent.get("approved") is True and consent.get("data_scope", {}).get("code") is True):
+        raise HermesError("permission", "Abre Conexiones y autoriza el envío de código de esta sala a NVIDIA Build.")
+    return opencode_settings.session_scope(room)
+
+
+def make_clients(room, *, paperclip_client=None, hermes_client=None, inference=True):
     pc = _pc(room)
+    provider = room_llm_provider(room)
+    if inference:
+        if _combined(room):
+            from .local_services import studio_gateway_problem
+            problem = studio_gateway_problem(room)
+            if problem:
+                raise HermesError("permission", problem)
+        _nvidia_scope(room, provider, hermes_client)
     if paperclip_client is None:
-        pk, purl, _ = room.store.get_api_key("paperclip", "DEFAULT")
-        base_url = pc.get("base_url") or purl or "http://127.0.0.1:3100"
-        paperclip_client = PaperclipClient(base_url=base_url, api_key=pk)
+        paperclip_client = _paperclip_client(room)
+    elif isinstance(paperclip_client, PaperclipClient):
+        paperclip_client.record_only = _record_only(room, provider)
     if hermes_client is None:
-        if room_llm_provider(room) == "openrouter":
+        if provider == "openrouter":
             orkey, orurl, _ = room.store.get_api_key("openrouter", "DEFAULT")
             hermes_client = OpenRouterFreeClient(api_key=orkey, base_url=orurl or "https://openrouter.ai/api/v1")
+        elif provider == "nvidia" and not room_nvidia_uses_hermes(room):
+            nvidia_key, nvidia_url, _ = room.store.get_api_key("nvidia", "DEFAULT")
+            hermes_client = NvidiaNemotronClient(api_key=nvidia_key, base_url=nvidia_url or NVIDIA_BASE_URL)
         else:
             hk, hurl, _ = room.store.get_api_key("hermes", "DEFAULT")
             h_base = pc.get("hermes_url") or hurl or "http://127.0.0.1:8642"
-            hermes_client = HermesClient(base_url=h_base, api_key=hk)
+            client_type = NvidiaHermesClient if provider == "nvidia" else HermesClient
+            hermes_client = client_type(base_url=h_base, api_key=hk)
+    for run in ((pc.get("active_task") or {}).get("active_run"), pc.get("chat_run"), pc.get("specialist_run")):
+        if not run:
+            continue
+        for field, client in (("paperclip_url", paperclip_client), ("worker_url", hermes_client)):
+            previous = run.get(field)
+            if previous and previous != getattr(client, "base_url", ""):
+                raise HermesError("endpoint_changed", "El destino del turno ha cambiado. Restaura la URL anterior para reconciliar.")
     return paperclip_client, hermes_client
+
+
+def bind_turn_profile(room, paperclip, worker, actor, model, *, run=None):
+    """Keep the Paperclip card and the room card on the route used for this turn."""
+    if not isinstance(paperclip, PaperclipClient):
+        return
+    pc = _pc(room)
+    profile = (pc.get("agent_map") or {}).get(actor.get("profile_id"))
+    if not profile or profile.get("agent_id") != actor.get("agent_id"):
+        return
+
+    def check_active():
+        if run is not None:
+            task = pc.get("active_task")
+            if not task or not _current_turn(room, task, run):
+                raise PaperclipError("revoked", "El turno se ha detenido.")
+
+    def update(candidate):
+        if run is not None:
+            with _repo_lock(room.d["common"]):
+                check_active()
+        current = profile.get("adapter") or {}
+        config = current.get("adapterConfig") or {}
+        if paperclip.record_only or isinstance(worker, (OpenRouterFreeClient, NvidiaNemotronClient, NvidiaHermesClient)):
+            adapter = recording_adapter_config(worker.base_url, candidate)
+        else:
+            if current.get("adapterType") != "hermes_gateway":
+                return
+            adapter = {**current, "adapterConfig": {**config, "model": candidate, "payloadTemplate": {"model": candidate}}}
+        if adapter == current and profile.get("model") == candidate:
+            return
+        wire = {**adapter, "adapterConfig": dict(adapter["adapterConfig"])}
+        if wire["adapterType"] == "hermes_gateway" and isinstance(worker, HermesClient) and worker.api_key:
+            wire["adapterConfig"]["apiKey"] = worker.api_key
+        spec = {**profile, **wire, "model": candidate, "room_id": room.id, "project_id": pc.get("project_id")}
+        result = paperclip.sync_agent(pc.get("company_id"), spec)
+        if result.get("agent_id") != actor["agent_id"] or result.get("approval_required"):
+            raise PaperclipError("approval", "Paperclip no confirmó la ficha del agente para este turno.")
+        with _repo_lock(room.d.get("common", room.id)):
+            check_active()
+            profile.update(model=candidate, adapter=adapter)
+            room.save()
+
+    if isinstance(worker, OpenRouterFreeClient):
+        worker.before_candidate = update
+    elif isinstance(worker, (HermesClient, NvidiaNemotronClient)):
+        update(model)
 
 
 def normalize_request_key(room, request_id=None, *, title="", path="", base_sha="", message_id=None):
@@ -193,17 +364,18 @@ def record_run_cost(room, run_id, usage=None, *, model=""):
         "partial": partial,
         "at": int(time.time()),
     }
+    if usage.get("candidate_attempts"):
+        entry["candidate_attempts"] = usage["candidate_attempts"]
     if rid:
         accounted[rid] = entry
-    room.store.record_run_spend(
-        rid,
-        cost_usd=entry["usd"],
-        tokens=entry["tokens"],
-        cached_tokens=entry["cached_tokens"],
-        model=entry["model"],
-        partial=partial,
-        room=room,
-    )
+    try:
+        room.store.record_run_spend(
+            rid, cost_usd=entry["usd"], tokens=entry["tokens"], cached_tokens=entry["cached_tokens"],
+            model=entry["model"], partial=partial, room=room,
+        )
+    except Exception:
+        accounted.pop(rid, None)
+        raise
     return entry
 
 
@@ -211,8 +383,9 @@ def record_run_cost(room, run_id, usage=None, *, model=""):
 
 def check_health(room, *, paperclip_client=None, hermes_client=None, required_model=None):
     pc = _pc(room)
-    pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
-    result = {"paperclip": None, "hermes": None, "ok": False, "checked_at": int(time.time())}
+    pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client, inference=False)
+    result = {"paperclip": None, "hermes": None, "provider": room_llm_provider(room),
+              "ok": False, "checked_at": int(time.time())}
     try:
         result["paperclip"] = {"ok": True, "url": pclient.base_url, "data": pclient.health()}
     except PaperclipError as exc:
@@ -228,18 +401,30 @@ def check_health(room, *, paperclip_client=None, hermes_client=None, required_mo
     return result
 
 
-def render_team_markdown(project_name, profiles):
+def render_team_markdown(project_name, profiles, *, config=None):
     lines = [
         f"# Equipo sincronizado · {project_name}",
         "",
-        "Generado desde la configuración activa de Paperclip + Hermes (`sessionKeyStrategy: run`, concurrencia `1`).",
+        "Generado desde la configuración de Dot Chat y Paperclip. Los perfiles se activan según la tarea.",
         "",
     ]
+    if config and config.get("limits"):
+        limits = config["limits"]
+        lines.extend([
+            f"Planificación del proyecto · {config['cost']} de {config['brief']['budget']} unidades.",
+            f"Límites del kit · {limits['max_active']} mejora activa, {limits['concurrency']} turno simultáneo, "
+            f"{limits['max_attempts']} intentos, {limits['max_cycles']} ciclos, "
+            f"{limits['max_runs']} ejecuciones y {limits['lease_minutes']} minutos por turno.",
+            "",
+        ])
     for p in profiles:
         role_mode = "Solo lectura" if p["policy"]["read_only"] else "Propuesta de parches acotados"
         lines.extend([
             f"## {p['name']} (`{p['profile_id']}`)",
             f"- **Motivo**: {p['reason']}",
+            f"- **Responsabilidad**: {p['responsibility']}",
+            f"- **Competencias**: {', '.join(p.get('skills') or [])}",
+            f"- **Origen**: {p.get('source', 'proyecto')} · **Prioridad**: {p.get('priority', 'según la tarea')}",
             f"- **Entregable**: {p['deliverable']}",
             f"- **Activación**: {p['activation']}",
             f"- **Modelo**: `{p['model']}` · **Permisos**: {role_mode}",
@@ -262,7 +447,7 @@ def cleanup_orphan_agents(store_or_rooms, *, company_id="", paperclip_client=Non
             if isinstance(entry, dict) and entry.get("agent_id"):
                 active_ids.add(entry["agent_id"])
         if pclient is None and hasattr(r, "store"):
-            pclient, _ = make_clients(r)
+            pclient, _ = make_clients(r, inference=False)
     if pclient is None:
         pclient = PaperclipClient()
     cid = pclient.ensure_company(company_id or "")
@@ -330,6 +515,8 @@ def team_sync_needed(room):
             continue
         req = (p.get("requested_model") or "auto").strip().lower()
         mod = str(p.get("model") or "")
+        if _worker_adapter_needs_sync(p, cur_prov, combined=_combined(room)):
+            return True
         if req in ("auto", "smart") and mod:
             if cur_prov == "openrouter" and not (mod == "openrouter/free" or mod.endswith(":free")):
                 stale_auto_model = True
@@ -346,10 +533,15 @@ def team_sync_needed(room):
 def configure_coordinator(room):
     check(room.engine() == "paperclip", "Selecciona una sala de Paperclip + Hermes.")
     pc = _pc(room)
-    pclient, _ = make_clients(room)
-    hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
-    receipt = pclient.configure_dotchat_coordinator(company_id=pc.get("company_id", ""),
-                                                      hermes_url=_private_hermes_adapter_url(room), hermes_key=hk)
+    pclient, worker = make_clients(room, inference=False)
+    provider = room_llm_provider(room)
+    gateway = {}
+    if not _record_only(room, provider):
+        key, _, _ = room.store.get_api_key("hermes", "DEFAULT")
+        gateway = {"hermes_url": _private_hermes_adapter_url(room), "hermes_key": key}
+    receipt = pclient.configure_dotchat_coordinator(company_id=pc.get("company_id", ""), worker_provider=provider,
+                                                    model=room_master_model(room, worker), worker_endpoint=worker.base_url,
+                                                    **gateway)
     pc["coordinator"] = receipt
     room.event("MASTER IA", f"Soy el agente principal de Paperclip. {receipt['assigned']} perfiles del equipo quedaron vinculados a la coordinación.",
                coordination=True, engine="paperclip")
@@ -364,8 +556,13 @@ def sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=
 
 def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md=False):
     pc = _pc(room)
-    pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
-    _, state = room.state()
+    pending = pc.get("pending_provider_sync")
+    room_prov = room_llm_provider(room)
+    if pending and any(((pc.get("active_task") or {}).get("active_run"), pc.get("chat_run"), pc.get("specialist_run"))):
+        return {"project_id": pc.get("project_id"), "profiles": list((pc.get("agent_map") or {}).values()),
+                "pending_approvals": list(pc.get("pending_approvals") or []), "pending_provider_sync": pending}
+    pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client, inference=False)
+    status, state = room.state()
     described = teams.describe_team(room, state)
     company_id = pclient.ensure_company(pc.get("company_id") or "")
 
@@ -379,8 +576,8 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
     pc["company_id"] = company_id
     pc["project_id"] = project_id
 
-    _, repo_active = _active_repo_task(room)
-    is_idle = repo_active is None
+    is_idle = not teams.team_busy(room, status)
+    brief = state["config"]["brief"]
 
     old_map = dict(pc.get("agent_map") or {})
     new_map = {}
@@ -389,12 +586,17 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
     needed_ids = set()
     now_ts = int(time.time())
 
-    profiles = list(described.get("profiles") or [])
+    # While an issue is open we may need to refresh a connection. Freeze the entire
+    # roster (including the rejected version's reviewer) until the next boundary.
+    profiles = list(described.get("profiles") or []) if is_idle else []
     for prof in profiles:
-        prof["role_kind"] = "verify" if "verify" in prof["phases"] else "execute"
+        may_write = "execute" in prof["phases"] and not profile_policy(prof["id"], role_kind="execute")["read_only"]
+        prof["role_kind"] = "verify" if "verify" in prof["phases"] else "execute" if may_write else "specialist"
     roster_versions = _roster_versions(room)
     represented = {prof.get("mid") for prof in profiles}
-    for mid in room.d["members"]:
+    represented.update(p.get("member_id") for p in old_map.values()
+                       if p.get("pinned") and not p["profile_id"].startswith("member-"))
+    for mid in room.d["members"] if is_idle else ():
         if mid in represented:
             continue
         member = room.store.members[mid]
@@ -415,11 +617,12 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
     for pid, previous in old_map.items():
         # A visible member has one current role above. Only non-member or still-present pinned profiles can be retained separately.
         prev_mid = previous.get("member_id")
-        if (pid not in assigned and previous.get("pinned") and not pid.startswith("member-")
-                and (not prev_mid or prev_mid in room.d["members"]) and is_idle):
+        retained = (not is_idle or (previous.get("pinned") and not pid.startswith("member-")
+                                    and (not prev_mid or prev_mid in room.d["members"])))
+        if pid not in assigned and retained:
             profiles.append({
                 **previous,
-                "id": pid, "mid": prev_mid,
+                "id": pid, "mid": prev_mid, "retained": True,
                 "agent": previous.get("name"),
                 "name": previous.get("role") or pid,
                 "activate": previous.get("activation"),
@@ -435,7 +638,7 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
                                  reason=sp["reason"], deliverable=sp.get("deliverable", "Diagnóstico técnico"),
                                  responsibility=f"Soporte en {skill}", activate="Permanente (alta entre tareas)"))
             assigned.add(pid)
-        profiles = teams.complete_paperclip_roster(state["config"]["brief"], profiles)
+        profiles = teams.complete_paperclip_roster(brief, profiles)
 
     used_names = [room.store.members[mid]["name"] for mid in room.d["members"]]
     learned = pc.get("specialist_profiles") or {}
@@ -443,14 +646,15 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
         pid = prof["id"]
         needed_ids.add(pid)
         prev_entry = old_map.get(pid)
-        is_review = pid in ("review", "qa", "security") or prof.get("role_kind") == "verify"
-        role_kind = "specialist" if prof.get("role_kind") == "specialist" else ("verify" if is_review else "execute")
+        role_kind = prof["role_kind"]
         mid = prof.get("mid")
         member = room.store.members.get(mid, {}) if mid in room.d["members"] else {}
+        if mid and not member and prof.get("retained"):
+            member = {**prof, "name": prof["agent"], "model": prof.get("requested_model", "auto")}
         if member and re.sub(r"[\s_-]+", "", member["name"].casefold()) == "masteria":
             mid = None
             member = {}
-        previous_profile = prof if prof.get("pinned") else {}
+        previous_profile = prof if prof.get("pinned") or prof.get("retained") else {}
         role = prof.get("name", pid)
         previous_identity = prev_entry or (learned.get(pid) if prof.get("pinned") else None)
         identity = ({k: member[k] for k in ("name", "avatar", "color")} if member else
@@ -460,35 +664,26 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
         responsibility = prof.get("responsibility", "")
         instructions = member.get("instructions", "") if member else previous_profile.get("instructions", "")
         requested_model = (member.get("model") if member else previous_profile.get("requested_model")) or "auto"
-        room_prov = room_llm_provider(room)
-        provider = room_prov if requested_model.strip().lower() in ("auto", "smart") else ((member if member else previous_profile).get("provider") or room_prov)
+        provider = room_prov
+        if pending and pending.get("requested_model"):
+            requested_model = pending["requested_model"]
         role_profile_id = prof.get("role_profile_id") or pid
         route = select_route(provider=room_prov, phase="advice" if role_kind == "specialist" else role_kind,
                              profile=role_profile_id, requested_model=requested_model, paperclip_worker=True)
-        model = route["primary_model"]
+        model = resolve_worker_route(hclient, route)["primary_model"]
         policy = profile_policy(role_profile_id, role_kind=role_kind)
         runtime_instructions = _agent_instructions(role, responsibility, instructions, policy)
-        adapter_url = _private_hermes_adapter_url(room)
-        hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
-        adapter_wire = hermes_gateway_adapter_config(
-            adapter_url,
-            model,
-            policy,
-            concurrency=1,
-            api_key=hk if room_prov == "openai" else "",
-            paperclip_url=pclient.base_url,
-            instructions=runtime_instructions,
-        )
-        # Never persist raw apiKey in room.d; store redacted adapter metadata locally
-        adapter_stored = hermes_gateway_adapter_config(
-            adapter_url,
-            model,
-            policy,
-            concurrency=1,
-            api_key="",
-            paperclip_url=pclient.base_url,
-            instructions=runtime_instructions,
-        )
+        if _record_only(room, room_prov):
+            adapter_wire = recording_adapter_config(hclient.base_url, model)
+        else:
+            adapter_url = _private_hermes_adapter_url(room)
+            hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
+            adapter_wire = hermes_gateway_adapter_config(
+                adapter_url, model, policy, api_key=hk, paperclip_url=pclient.base_url,
+                instructions=runtime_instructions,
+            )
+        adapter_stored = {**adapter_wire, "adapterConfig": {k: v for k, v in adapter_wire["adapterConfig"].items()
+                                                            if k != "apiKey"}}
 
         spec = {
             "profile_id": pid,
@@ -514,9 +709,15 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
         }
         resp = pclient.sync_agent(company_id, spec)
         agent_id = resp.get("agent_id") or (resp.get("agent") or {}).get("id")
+        check(is_idle or (prev_entry and prev_entry["agent_id"] == agent_id),
+              "Paperclip cambió la identidad de un participante durante la tarea. Revisa la conexión.")
         check(bool(agent_id), "Paperclip no devolvió la identidad del compañero.")
         check(not resp.get("approval_required") or bool(resp.get("approval_id")),
               "Paperclip no devolvió la solicitud de aprobación del compañero.")
+        pinned = bool(prof.get("pinned") or (prev_entry or {}).get("pinned"))
+        source = ("fijado" if pinned or pid in brief.get("require", ()) else
+                  "preferencia" if pid in brief.get("prefer", ()) or pid.startswith("member-") else
+                  "análisis del proyecto")
         entry = {
             "agent_id": agent_id,
             "room_id": room.id,
@@ -533,7 +734,11 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
             "deliverable": spec["deliverable"],
             "activation": spec["activation"],
             "duration": "permanente",
-            "pinned": bool(prof.get("pinned") or (prev_entry or {}).get("pinned")),
+            "pinned": pinned,
+            "source": source,
+            "priority": ("revisión independiente" if role_kind == "verify" else
+                         "primera tarea" if set(spec["skills"]).intersection(brief.get("task_needs", ())) else "bajo demanda"),
+            "limits": dict(state["config"].get("limits") or {}),
             "added_at": (prev_entry or {}).get("added_at", now_ts),
             "model": model,
             "requested_model": requested_model,
@@ -597,9 +802,21 @@ def _sync_team(room, *, paperclip_client=None, hermes_client=None, write_team_md
     pc["agent_map"] = new_map
     pc["pending_approvals"] = pending_approvals
     pc["team_synced"] = len(pending_approvals) == 0
-    pc["roster_versions"] = roster_versions
+    if pc.get("pending_provider_sync") == pending and pc["team_synced"]:
+        pc.pop("pending_provider_sync", None)
+    if pc.get("pending_provider_sync"):
+        pc["team_synced"] = False
+    active = pc.get("active_task") or {}
+    if not active.get("active_run"):
+        for key in ("implementer", "reviewer"):
+            actor = active.get(key) or {}
+            entry = new_map.get(actor.get("profile_id"))
+            if entry and actor.get("agent_id") == entry.get("agent_id"):
+                actor.update(provider=entry["provider"], model=entry["model"], requested_model=entry["requested_model"])
+    if is_idle:
+        pc["roster_versions"] = roster_versions
     pc["named_roster"] = True
-    team_md = render_team_markdown(room.d["name"], synced_profiles)
+    team_md = render_team_markdown(room.d["name"], synced_profiles, config=state["config"])
     if write_team_md:
         target_md = Path(room.root) / ".team" / "TEAM.md"
         target_md.parent.mkdir(parents=True, exist_ok=True)
@@ -650,7 +867,7 @@ def approve_pending_onboarding(room, *, paperclip_client=None):
 
 def _approve_pending_onboarding(room, *, paperclip_client=None):
     pc = _pc(room)
-    pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+    pclient, _ = make_clients(room, paperclip_client=paperclip_client, inference=False)
     company_id = pc.get("company_id") or "default"
     approved = []
     for item in list(pc.get("pending_approvals") or []):
@@ -745,10 +962,17 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
     assert_profile_permissions(policy, "read")
 
     room_prov = room_llm_provider(room)
-    prov_label = getattr(hclient, "provider_label", "openrouter" if room_prov == "openrouter" else "hermes")
+    raw_lbl = getattr(hclient, "provider_label", None)
+    prov_label = raw_lbl if isinstance(raw_lbl, str) and raw_lbl and raw_lbl != "hermes" else room_prov
+    requested_model = existing.get("requested_model") or "auto"
     route = select_route(provider=room_prov, phase="advice", profile=key, user_text=question,
-                         requested_model=existing.get("requested_model") or "auto",
+                         requested_model=requested_model,
                          paperclip_worker=not coordinator)
+    if coordinator and requested_model in ("auto", "smart"):
+        model = room_master_model(room, hclient)
+        route.update(primary_model=model, candidates=[model])
+    else:
+        route = resolve_worker_route(hclient, route)
     run_id = "spec-" + uid()[:12]
     mem = memory.build_context_bundle(room.store, room.id, memory_key, room_limit=10 if coordinator else 4, agent_limit=4)
     messages = [
@@ -771,32 +995,38 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
         if not coordinator:
             pool = pc.setdefault("specialist_profiles", {})
             last_revision = pool.pop(key, {}).get("last_revision", "")
-            entry = pool[key] = dict(profile_id=key, name=name, role=skill, role_kind="specialist", provider="hermes",
+            entry = pool[key] = dict(profile_id=key, name=name, role=skill, role_kind="specialist", provider=prov_label,
                                      model=route["primary_model"], reason=reason, deliverable=deliverable,
                                      responsibility=f"Consulta acotada de {skill}", activation="Bajo demanda · solo lectura",
                                      last_revision=last_revision, avatar=avatar, color=color, status="running")
             while len(pool) > 16:
                 del pool[next(iter(pool))]
             room.save()
-        pc["specialist_run"] = {"name": name, "role": skill, "model": route["primary_model"], "coordinator": coordinator,
+        pc["specialist_run"] = {"name": name, "role": skill, "model": route["primary_model"], "provider": prov_label, "coordinator": coordinator,
                                 "reply": reply_to, "run_id": run_id, "avatar": avatar, "color": color,
                                 "member": existing.get("member_id")}
+        if room_prov == "nvidia":
+            pc["specialist_run"].update(nvidia_transport="hermes" if isinstance(hclient, NvidiaHermesClient) else "direct",
+                                        worker_url=hclient.base_url, paperclip_url=pclient.base_url)
+            room.save()
         _notify(on_progress)
         try:
+            if room_prov == "nvidia" and existing.get("agent_id"):
+                bind_turn_profile(room, pclient, hclient, existing, route["primary_model"])
             if coordinator or visible or task_scope is False:
                 resp = hclient.chat_completion(
                     run_id,
                     route["primary_model"],
                     messages,
-                    max_tokens=700 if coordinator else min(700, route["max_tokens"]),
+                    max_tokens=route["max_tokens"],
                     reasoning_effort="low" if coordinator else "minimal",
                     idempotency_key=run_id,
                     toolsets=[],
-                    on_delta=on_delta if visible else None,
+                    on_delta=on_delta if visible and not coordinator else None,
                 )
             else:
                 resp = hclient.start_run(run_id, route["primary_model"], messages, policy,
-                                         max_tokens=900 if product_ideas else min(700, route["max_tokens"]), idempotency_key=run_id,
+                                         max_tokens=900 if product_ideas else route["max_tokens"], idempotency_key=run_id,
                                          reasoning_effort="minimal",
                                          metadata={"kind": "coordination" if coordinator else "specialist", "skill": skill,
                                                    "issue_id": active["issue_id"] if active else ""})
@@ -821,10 +1051,15 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
             raw = raw_text.strip() if isinstance(raw_text, str) else ""
             check(raw and not re.search(r"(?i)^(?:error.*\b402\b|insufficient credits\b)", raw), _specialist_error(resp))
             ideas = ideation.parse_ideas(raw) if product_ideas else []
-            consultation = _bounded_specialist_request(chat_dialogue.parse_dialogue_response(raw)["ask_specialist"]) if allow_consultation else None
+            dialogue = chat_dialogue.parse_dialogue_response(raw)
+            consultation = _bounded_specialist_request(dialogue["ask_specialist"]) if allow_consultation else None
             if consultation:
                 visible = False  # The owner receives the synthesized reply, not the routing payload.
                 raw = f"Consulta interna solicitada a {consultation['skill']}: {consultation['question']}"
+            elif visible and not ideas:
+                raw = dialogue["text"]
+                if coordinator:
+                    raw = master_orchestrator.grounded_answer(room, raw)
             limit = 4000 if coordinator else 2000
             if not ideas and len(raw) > limit:
                 raw = raw[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
@@ -887,13 +1122,10 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
             "status": "deferred_until_between_tasks",
         })
     if active:
-        pclient.post_comment(
-            active["issue_id"],
-            author=name,
-            body=text[:2000],
-            evidence={"kind": "specialist_advice", "run_id": run_id, "skill": skill, "read_only": True},
-            idempotency_key=f"comment:{run_id}",
-        )
+        _queue_run_evidence(pc, active["issue_id"], run_id, None, {
+            "author": name, "body": text[:2000],
+            "evidence": {"kind": "specialist_advice", "run_id": run_id, "skill": skill, "read_only": True},
+        })
     record["event_id"] = emit_evidence_message(
         room, name, text,
         kind="master_answer" if coordinator else "specialist_advice",
@@ -906,6 +1138,7 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
             "read_only": True,
             "terminated": True,
             "revision": revision,
+            **{k: dialogue[k] for k in ("proposal", "stance", "incomplete_metadata") if dialogue.get(k)},
         },
         key=f"pc-spec-{run_id}",
         reply=reply_to,
@@ -926,6 +1159,8 @@ def consult_specialist(room, *, skill, reason, question, evidence_text, delivera
         memory.remember_agent(room.store, room.id, memory_key, text[:740], kind="previous_advice", ref=revision or run_id)
     if not visible:
         room.save()
+    if active:
+        _flush_run_evidence(room, pclient)
     _notify(on_progress)
     return record
 
@@ -941,7 +1176,6 @@ def _resolve_roles(pc, *, path="", goal=""):
 
 
 def _prototype_author(room, pc, pclient, hclient):
-    _ = hclient
     profiles = pc.get("agent_map") or {}
     for entry in profiles.values():
         if entry.get("role_kind") == "execute" and (entry.get("role_profile_id") or entry.get("profile_id")) in ("frontend", "prototype-web"):
@@ -950,16 +1184,22 @@ def _prototype_author(room, pc, pclient, hclient):
     policy = profile_policy(profile, "execute", ["prototype.html"])
     instructions = "Implementa un prototipo interactivo y usable en un HTML autónomo. Representa las hipótesis con datos de ejemplo; no añadas dependencias."
     room_prov = room_llm_provider(room)
-    proto_model = select_route(provider=room_prov, phase="execute", profile="frontend", has_work_spec=True, paperclip_worker=True)["primary_model"]
-    hk, _, _ = room.store.get_api_key("hermes", "DEFAULT")
+    route = select_route(provider=room_prov, phase="execute", profile="frontend", has_work_spec=True, paperclip_worker=True)
+    proto_model = resolve_worker_route(hclient, route)["primary_model"]
+    if _record_only(room, room_prov):
+        adapter = recording_adapter_config(hclient.base_url, proto_model)
+    else:
+        key, _, _ = room.store.get_api_key("hermes", "DEFAULT")
+        adapter = hermes_gateway_adapter_config(_private_hermes_adapter_url(room), proto_model, policy,
+                                                api_key=key, paperclip_url=pclient.base_url, instructions=instructions)
     spec = dict(profile_id=profile, role_profile_id="frontend", name="Vega Web", role="Prototipado web", role_kind="execute",
                 room_id=room.id, project_id=pc["project_id"], provider=room_prov, model=proto_model, requested_model="auto",
-                responsibility=instructions, skills=["frontend"],
-                **hermes_gateway_adapter_config(_private_hermes_adapter_url(room), proto_model, policy,
-                                                api_key=hk if room_prov == "openai" else "", paperclip_url=pclient.base_url, instructions=instructions))
+                responsibility=instructions, skills=["frontend"], **adapter)
     synced = pclient.sync_agent(pc.get("company_id", ""), spec)
     entry = {**{k: spec[k] for k in ("profile_id", "role_profile_id", "role_kind", "name", "role", "provider", "model", "requested_model", "responsibility", "skills")},
              "agent_id": synced["agent_id"], "pinned": True, "instructions": instructions, "policy": policy,
+             "adapter": {"adapterType": spec["adapterType"], "runtimeConfig": spec["runtimeConfig"],
+                         "adapterConfig": {k: v for k, v in spec["adapterConfig"].items() if k != "apiKey"}},
              "activation": "Al encargar un prototipo web"}
     pc.setdefault("agent_map", {})[profile] = entry
     if synced.get("approval_required"):
@@ -972,7 +1212,7 @@ def _prototype_author(room, pc, pclient, hclient):
 
 
 def submit_request(room, *, title, criteria, path, request_id=None, message_id=None, source_channel="master",
-                   symbol="", extra_paths=None, expected_base=None, prototype=False, work_spec=None,
+                   symbol="", extra_paths=None, expected_base=None, prototype=False, create_path=False, work_spec=None,
                    paperclip_client=None, hermes_client=None):
     """Atomically reserve the single improvement slot for a repo (across all rooms) with strict idempotency."""
     check(room.engine() == "paperclip", "Este proyecto usa el motor DotKit. Cámbialo a Paperclip entre tareas.")
@@ -989,7 +1229,9 @@ def submit_request(room, *, title, criteria, path, request_id=None, message_id=N
                 check(valid_scope_path(nep), "Ruta adicional fuera del alcance permitido o sensible: " + nep)
                 allowed_paths.append(nep)
         check(len(allowed_paths) <= 5, "La entrega incluye demasiados archivos; máximo 5 por turno.")
-        st = room.status()
+        # Keep a single validated snapshot for role selection and the scope check.
+        snapshot = room.state() if room.d.get("managed_team") else None
+        st = snapshot[0] if snapshot else room.status()
         target = st["target"]
         base_sha = git(room.root, "rev-parse", "refs/heads/" + target)
         check(not expected_base or expected_base == base_sha, "El repositorio cambió desde la propuesta. Pulsa Buscar mejoras para revisarlo de nuevo.")
@@ -999,12 +1241,17 @@ def submit_request(room, *, title, criteria, path, request_id=None, message_id=N
             for ap in allowed_paths:
                 if git(room.root, "ls-tree", base_sha, "--", ap):
                     safe(source(room.root, base_sha, ap), max_len=260000)
+        elif create_path:
+            for ap in allowed_paths:
+                if git(room.root, "ls-tree", base_sha, "--", ap):
+                    safe(source(room.root, base_sha, ap), max_len=260000)
         else:
             for ap in allowed_paths:
                 safe(source(room.root, base_sha, ap), max_len=260000)
 
         req_key = normalize_request_key(room, request_id, title=title, path=norm_path, base_sha=base_sha, message_id=message_id)
         ledger = pc.setdefault("ledger", {})
+        req_key = (pc.get("request_aliases") or {}).get(req_key, req_key)
         if req_key in ledger:
             existing = ledger[req_key]
             active = pc.get("active_task")
@@ -1022,6 +1269,20 @@ def submit_request(room, *, title, criteria, path, request_id=None, message_id=N
 
         owner_room, active = _active_repo_task(room)
         if active:
+            local_candidates = ([active] if owner_room.id == room.id else []) + list(pc.get("pending_requests") or [])
+            for candidate in local_candidates:
+                # MASTER and Dekaz may relay the same open order under independent message IDs.
+                if {candidate.get("source_channel"), source_channel} != {"master", "dekaz"}:
+                    continue
+                scope = candidate.get("allowed_paths") or [candidate["path"], *(candidate.get("extra_paths") or [])]
+                if (candidate.get("title") == title and candidate.get("criteria") == list(criteria)
+                        and scope == allowed_paths and (candidate.get("symbol") or "") == (symbol or "")
+                        and (candidate.get("base_sha") or base_sha) == base_sha):
+                    canonical_key = candidate["request_key"]
+                    pc.setdefault("request_aliases", {})[req_key] = canonical_key
+                    room.save()
+                    return {"duplicate": True, "queued": candidate is not active, "request_key": canonical_key,
+                            "task": active, "entry": ledger.get(canonical_key)}
             check(not prototype, "Termina la mejora activa antes de encargar el prototipo.")
             queued_item = {
                 "request_key": req_key,
@@ -1049,7 +1310,7 @@ def submit_request(room, *, title, criteria, path, request_id=None, message_id=N
             return {"duplicate": False, "queued": True, "task": active, "queued_item": queued_item, "request_key": req_key}
 
         if room.d.get("managed_team"):
-            teams.refresh_if_changed(room)
+            teams.refresh_if_changed(room, _snapshot=snapshot)
         if not pc.get("pending_approvals") and (
             team_sync_needed(room) or not pc.get("project_id") or not pc.get("company_id")
         ):
@@ -1068,92 +1329,94 @@ def submit_request(room, *, title, criteria, path, request_id=None, message_id=N
         project_id = pc["project_id"]
         company_id = pc.get("company_id") or ""
 
-        # Query Paperclip before creating to protect against local restarts after send
-        found = pclient.find_issue_by_key(project_id, req_key, company_id=company_id)
-        if found:
-            issue = found
-        else:
-            issue = pclient.create_issue(
-                project_id,
-                title=safe(title, max_len=400),
-                criteria=[safe(c, max_len=600) for c in criteria],
-                path=norm_path,
-                base_sha=base_sha,
-                idempotency_key=req_key,
-                assignee_id=implementer["agent_id"],
-                reviewer_id=reviewer["agent_id"],
-                company_id=company_id,
-                metadata={
-                    "room_id": room.id,
-                    "target": target,
-                    "source_channel": source_channel,
-                    "symbol": symbol or "",
-                },
-            )
+        with turn_lease.opening(room, req_key):
+            # Query Paperclip before creating to protect against local restarts after send
+            found = pclient.find_issue_by_key(project_id, req_key, company_id=company_id)
+            if found:
+                issue = found
+            else:
+                issue = pclient.create_issue(
+                    project_id,
+                    title=safe(title, max_len=400),
+                    criteria=[safe(c, max_len=600) for c in criteria],
+                    path=norm_path,
+                    base_sha=base_sha,
+                    idempotency_key=req_key,
+                    assignee_id=implementer["agent_id"],
+                    reviewer_id=reviewer["agent_id"],
+                    company_id=company_id,
+                    metadata={
+                        "room_id": room.id,
+                        "allowed_paths": allowed_paths,
+                        "target": target,
+                        "source_channel": source_channel,
+                        "symbol": symbol or "",
+                    },
+                )
 
-        issue_id = issue.get("id") or issue.get("issue_id")
-        check(bool(issue_id), "Paperclip no devolvió un identificador de tarea válido.")
-        branch_ref = f"refs/heads/paperclip/{issue_id}"
-        compiled_spec = work_spec if isinstance(work_spec, dict) else workspec.build_local_work_spec(
-            room.root,
-            base_sha,
-            allowed_paths,
-            title,
-            criteria,
-            repo_files=_repo_tracked_files(room),
-        )
-        if isinstance(compiled_spec.get("next_steps"), list) and compiled_spec["next_steps"]:
-            pc["milestone_queue"] = list(compiled_spec["next_steps"])
-        task = {
-            "issue_id": issue_id,
-            "request_key": req_key,
-            "request_id": request_id or req_key,
-            "origin_message_id": message_id,
-            "source_channel": source_channel,
-            "title": safe(title, max_len=400),
-            "criteria": [safe(c, max_len=600) for c in criteria],
-            "path": norm_path,
-            "allowed_paths": allowed_paths,
-            "create_path": prototype,
-            "work_spec": compiled_spec,
-            "symbol": symbol or "",
-            "target": target,
-            "base_sha": base_sha,
-            "head_sha": base_sha,
-            "branch_ref": branch_ref,
-            "phase": "execute",
-            "state": "ready",
-            "implementer": {
-                "agent_id": implementer["agent_id"],
-                "profile_id": implementer["profile_id"],
-                "name": implementer["name"],
-                "model": implementer.get("model", "gpt-6.2-sol"),
-                "instructions": implementer.get("instructions", ""),
-                "routing_profile": implementer.get("role_profile_id") or implementer["profile_id"],
-                "requested_model": implementer.get("requested_model") or implementer.get("model", "auto"),
-            },
-            "reviewer": {
-                "agent_id": reviewer["agent_id"],
-                "profile_id": reviewer["profile_id"],
-                "name": reviewer["name"],
-                "model": reviewer.get("model", "gpt-6.2-astra"),
-                "instructions": reviewer.get("instructions", ""),
-                "routing_profile": reviewer.get("role_profile_id") or reviewer["profile_id"],
-                "requested_model": reviewer.get("requested_model") or reviewer.get("model", "auto"),
-            },
-            "active_run": None,
-            "attempts": 0,
-            "max_attempts": 2,
-            "rejections": [],
-            "approvals": [],
-            "deliveries": [],
-            "specialists": [],
-            "last_feedback": "",
-            "created_at": int(time.time()),
-        }
-        pc["active_task"] = task
-        ledger[req_key] = {"status": "active", "issue_id": issue_id, "at": task["created_at"]}
-        room.save()
+            issue_id = issue.get("id") or issue.get("issue_id")
+            check(bool(issue_id), "Paperclip no devolvió un identificador de tarea válido.")
+            branch_ref = f"refs/heads/paperclip/{issue_id}"
+            compiled_spec = work_spec if isinstance(work_spec, dict) else workspec.build_local_work_spec(
+                room.root,
+                base_sha,
+                allowed_paths,
+                title,
+                criteria,
+                repo_files=_repo_tracked_files(room),
+            )
+            if isinstance(compiled_spec.get("next_steps"), list) and compiled_spec["next_steps"]:
+                pc["milestone_queue"] = list(compiled_spec["next_steps"])
+            task = {
+                "issue_id": issue_id,
+                "request_key": req_key,
+                "request_id": request_id or req_key,
+                "origin_message_id": message_id,
+                "source_channel": source_channel,
+                "title": safe(title, max_len=400),
+                "criteria": [safe(c, max_len=600) for c in criteria],
+                "path": norm_path,
+                "allowed_paths": allowed_paths,
+                "create_path": bool(prototype or create_path),
+                "work_spec": compiled_spec,
+                "symbol": symbol or "",
+                "target": target,
+                "base_sha": base_sha,
+                "head_sha": base_sha,
+                "branch_ref": branch_ref,
+                "phase": "execute",
+                "state": "ready",
+                "implementer": {
+                    "agent_id": implementer["agent_id"],
+                    "profile_id": implementer["profile_id"],
+                    "name": implementer["name"],
+                    "model": implementer.get("model", "gpt-6.2-sol"),
+                    "instructions": implementer.get("instructions", ""),
+                    "routing_profile": implementer.get("role_profile_id") or implementer["profile_id"],
+                    "requested_model": implementer.get("requested_model") or implementer.get("model", "auto"),
+                },
+                "reviewer": {
+                    "agent_id": reviewer["agent_id"],
+                    "profile_id": reviewer["profile_id"],
+                    "name": reviewer["name"],
+                    "model": reviewer.get("model", "gpt-6.2-astra"),
+                    "instructions": reviewer.get("instructions", ""),
+                    "routing_profile": reviewer.get("role_profile_id") or reviewer["profile_id"],
+                    "requested_model": reviewer.get("requested_model") or reviewer.get("model", "auto"),
+                },
+                "active_run": None,
+                "attempts": 0,
+                "max_attempts": 2,
+                "rejections": [],
+                "approvals": [],
+                "deliveries": [],
+                "specialists": [],
+                "last_feedback": "",
+                "created_at": int(time.time()),
+            }
+            pc["active_task"] = task
+            ledger[req_key] = {"status": "active", "issue_id": issue_id, "at": task["created_at"]}
+            room.save()
 
         emit_evidence_message(
             room,
@@ -1189,7 +1452,146 @@ def _extract_json_object(text):
     return data
 
 
-def _process_execution_result(room, task, run_id, resp, *, pclient, test_command=None):
+def _note_attempt(task, run, **changes):
+    """Keep compact attempt metadata after the live run has been cleared or reloaded."""
+    run.update(changes)
+    history = task.setdefault("turn_history", {})
+    history[run["run_id"]] = {key: value for key, value in run.items() if key != "candidate"}
+
+
+def _finish_saved_receipt(room, pc, task):
+    """A phase transition may have reached disk just before the receipt was retired."""
+    receipt = pc.get("turn_receipt")
+    if not receipt or task.get("active_run"):
+        return
+    run_id = receipt["run_id"]
+    record = (task.get("turn_history") or {}).get(run_id)
+    if record and record.get("state") == "received":
+        record.update(state="discarded", outcome=task.get("last_error"))
+        for key, name in (("deliveries", "delivery"), ("stage_checkpoints", "checkpoint"),
+                          ("approvals", "approve"), ("rejections", "reject")):
+            if any(item.get("run_id") == run_id for item in task.get(key) or []):
+                record.update(state="applied", outcome=name)
+                break
+    pc.pop("turn_receipt")
+    room.save()
+
+
+def _queue_run_evidence(pc, issue_id, run_id, fields, comment=None, *, update_key=None):
+    """Commit this outbox with the local verdict, then mirror it using stable request keys."""
+    outbox = pc.setdefault("run_outbox", [])
+    record = ((pc.get("active_task") or {}).get("turn_history") or {}).get(run_id) or {}
+    destination = record.get("paperclip_url") or pc.get("base_url")
+    profiles = (pc.get("agent_map") or {}).values()
+    protected = bool(pc.get("team_synced") and pc.get("agent_map")) and all(
+        (((p.get("adapter") or {}).get("runtimeConfig") or {}).get("heartbeat") or {}).get("wakeOnDemand") is False
+        for p in profiles
+    )
+    target = {"issue_id": issue_id, "destination": destination, "direct_workers_synced": protected}
+    if fields is not None:
+        outbox.append({**target, "key": update_key or f"upd:{run_id}", "fields": fields})
+    if comment:
+        outbox.append({**target, "key": f"cmt:{run_id}", "comment": comment})
+
+
+def _flush_run_evidence(room, pclient):
+    # A local worker mirrors its delivery outside the repo lock so pause can still return.
+    # A second caller may hold that lock; it must not wait for the in-flight network request.
+    lock = _repo_lock(room.d["common"])
+    with lock:
+        if getattr(room, "_syncing_run_evidence", False):
+            return False
+        room._syncing_run_evidence = True
+    try:
+        return _drain_run_evidence(room, pclient, lock)
+    finally:
+        with lock:
+            room._syncing_run_evidence = False
+
+
+def _drain_run_evidence(room, pclient, lock):
+    outbox = _pc(room).get("run_outbox") or []
+    while outbox:
+        entry = outbox[0]
+        if entry.get("retry_at", 0) > time.time():
+            return False
+        if pclient is None:
+            pclient = _paperclip_client(room)
+        if isinstance(pclient, PaperclipClient) and entry.get("destination") and pclient.base_url.rstrip("/") != entry["destination"].rstrip("/"):
+            room.event("Sistema", "La evidencia espera a que se restablezca el destino original de Paperclip.",
+                       engine="paperclip", key=f"pc-outbox-host-{entry['key']}")
+            return False
+        try:
+            if isinstance(pclient, PaperclipClient) and not entry.get("direct_workers_synced"):
+                pclient.prepare_legacy_evidence(entry["issue_id"], room.id)
+            if "fields" in entry:
+                pclient.update_issue(entry["issue_id"], entry["fields"], idempotency_key=entry["key"])
+            else:
+                pclient.post_comment(entry["issue_id"], **entry["comment"], idempotency_key=entry["key"])
+        except PaperclipError as exc:
+            with lock:
+                retries = min(entry.get("retries", 0) + 1, 5)
+                entry.update(retries=retries, retry_at=time.time() + 2 ** retries, last_error=str(exc))
+                room.save()
+                room.event("Sistema", "La evidencia está guardada. Paperclip tiene una actualización pendiente de sincronización.",
+                           engine="paperclip", technical=True, key=f"pc-outbox-{entry['key']}")
+            return False
+        with lock:
+            outbox.pop(0)
+            room.save()
+    return True
+
+
+def _publish_saved_candidate(room, task, candidate):
+    """Finish the Git/SQLite handoff using the validated commit and a compare-and-swap."""
+    sha, parent, ref = candidate["sha"], task["head_sha"], task["branch_ref"]
+    check(git(room.root, "rev-parse", sha + "^") == parent, "La entrega guardada parte de otra revisión.")
+    current = git(room.root, "for-each-ref", "--format=%(objectname)", ref)
+    if current != sha:
+        check(not current or current == parent, "La rama de trabajo cambió durante la entrega.")
+        git(room.root, "update-ref", ref, sha, current or ("0" * len(parent)))
+    return candidate
+
+
+def _prepare_delivery(room, task, run_id, payload, test_command, *, publish, checkpoint=None, test_runner=None):
+    target_path = payload.get("path") or task["path"]
+    policy = profile_policy(task["implementer"]["profile_id"], "execute", allowed_paths=task["allowed_paths"])
+    wspec = task.get("work_spec") or {}
+    focal_tests = wspec.get("focal_tests") if (wspec.get("mode") == "master_architect" or task.get("run_focal_tests")) else None
+    return execute_patch_locally(
+        room.root, task["base_sha"], target_path, payload, task["allowed_paths"], policy,
+        branch_ref=task["branch_ref"] if publish else None, expected_head=task["head_sha"], test_command=test_command,
+        commit_message=f"paperclip {task['issue_id']} {run_id}",
+        goal=task.get("goal") or " ".join([task["title"], *task["criteria"]]),
+        intermediate=(task.get("creation_stage") == "minimal" or
+                      task.get("creation_stage") == "expand" and len(task.get("stage_groups") or []) > 1),
+        checkpoint=checkpoint, test_runner=test_runner,
+        create=bool(task.get("create_path") and task["head_sha"] == task["base_sha"]),
+        focal_tests=focal_tests,
+    )
+
+
+def _retry_incomplete_execution(room, task, run_id, reason):
+    task["active_run"] = None
+    task["last_error"] = reason
+    task["compact_retry"] = True
+    if task.get("creation_stage") == "expand" and not task.get("stage_groups"):
+        criteria = task.get("criteria") or [task["title"]]
+        midpoint = (len(criteria) + 1) // 2
+        task["stage_groups"] = [group for group in (criteria[:midpoint], criteria[midpoint:]) if group]
+    if task["attempts"] >= task["max_attempts"]:
+        task["state"] = "blocked"
+        task["last_error"] += " Reduce los criterios del paso o aumenta el presupuesto antes de intentarlo de nuevo."
+        room.save()
+        room.event("Dekaz", f"{reason} Se alcanzó el límite de reintentos del turno `{run_id}`.", coordination=True, engine="paperclip")
+        return {"accepted": False, "reason": "max_attempts", "error": reason, "task": task}
+    task["state"] = "retry_pending"
+    room.save()
+    room.event("Dekaz", f"{reason} Conservo el último SHA y reduzco el alcance del siguiente intento.", coordination=True, engine="paperclip")
+    return {"accepted": False, "reason": "retry_pending", "error": reason, "task": task}
+
+
+def _process_execution_result(room, task, run_id, resp, *, test_command=None):
     pc = _pc(room)
     if run_id in (pc.get("revoked_runs") or []):
         room.event(
@@ -1205,23 +1607,26 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
     record_run_cost(room, run_id, resp.get("usage"), model=model)
 
     text = (resp.get("text") or "").strip()
-    if finish_reason in ("length", "max_tokens") or not text:
-        reason = "Respuesta truncada por límite de salida." if finish_reason in ("length", "max_tokens") else "Respuesta vacía del modelo."
-        task["active_run"] = None
-        task["last_error"] = reason
-        task["compact_retry"] = True
-        if task["attempts"] >= task["max_attempts"]:
-            task["state"] = "blocked"
-            room.save()
-            room.event("Dekaz", f"{reason} Se alcanzó el límite de reintentos del turno `{run_id}`.", coordination=True, engine="paperclip")
-            return {"accepted": False, "reason": "max_attempts", "error": reason, "task": task}
-        task["state"] = "retry_pending"
-        room.save()
-        room.event("Dekaz", f"{reason} El turno `{run_id}` terminó sin entrega vacía; listo para reintento compacto.", coordination=True, engine="paperclip")
-        return {"accepted": False, "reason": "retry_pending", "error": reason, "task": task}
+    if finish_reason not in ("stop", "completed", "end_turn") or not text:
+        reason = ("Respuesta truncada por límite de salida." if finish_reason in ("length", "max_tokens")
+                  else "El proveedor no confirmó una respuesta completa.")
+        return _retry_incomplete_execution(room, task, run_id, reason)
 
     try:
-        payload = _extract_json_object(text)
+        strategy = (task.get("active_run") or {}).get("strategy")
+        if (strategy == "minimal_compact" and task["path"].lower().endswith((".htm", ".html"))
+                and re.match(r"(?is)^<!doctype\s+html\b", text)):
+            check(text.lower().endswith("</html>"), "El documento HTML mínimo está incompleto.")
+            payload = {"base_sha": task["head_sha"], "path": task["path"], "content": resp["text"]}
+        else:
+            payload = _extract_json_object(text)
+        if task.get("creation_stage") in ("minimal", "expand"):
+            check(payload.get("base_sha"), "Falta el SHA de esta etapa.")
+        if task.get("creation_stage") == "expand":
+            edits = payload.get("edits")
+            check(isinstance(edits, list) and 1 <= len(edits) <= 4 and
+                  not any(k in payload for k in ("content", "changes", "files")),
+                  "Amplía la base con uno a cuatro bloques edits sobre la versión indicada.")
     except Exception as exc:
         task["active_run"] = None
         task["last_error"] = f"Formato JSON no válido: {exc}"
@@ -1239,26 +1644,21 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
         room.event("Sistema", f"Parche rechazado antes de escribir: {task['last_error']}", engine="paperclip", key=f"pc-rej-base-{run_id}")
         return {"accepted": False, "reason": "stale_base", "error": task["last_error"], "task": task}
 
-    target_path = payload.get("path") or task["path"]
-    policy = profile_policy(task["implementer"]["profile_id"], "execute", allowed_paths=task["allowed_paths"])
     try:
-        wspec = task.get("work_spec") or {}
-        focal_tests = wspec.get("focal_tests") if (wspec.get("mode") == "master_architect" or task.get("run_focal_tests")) else None
-        applied = execute_patch_locally(
-            room.root,
-            task["base_sha"],
-            target_path,
-            payload,
-            task["allowed_paths"],
-            policy,
-            branch_ref=task["branch_ref"],
-            expected_head=task["head_sha"],
-            test_command=test_command,
-            commit_message=f"paperclip {task['issue_id']} {run_id}",
-            create=bool(task.get("create_path") and task["head_sha"] == task["base_sha"]),
-            focal_tests=focal_tests,
-        )
+        receipt = pc.get("turn_receipt") or {}
+
+        def checkpoint(candidate):
+            check(_current_turn(room, task, task["active_run"]), "El turno ha perdido su reserva.")
+            receipt["candidate"] = candidate
+            room.save()
+
+        if receipt.get("candidate"):
+            applied = _publish_saved_candidate(room, task, receipt["candidate"])
+        else:
+            applied = _prepare_delivery(room, task, run_id, payload, test_command, publish=True, checkpoint=checkpoint)
     except (HermesError, ValueError) as exc:
+        if run_id in pc["revoked_runs"]:
+            return {"accepted": False, "reason": "revoked"}
         msg_low = str(exc).casefold()
         is_scope_or_perm = isinstance(exc, HermesError) or any(
             w in msg_low for w in ("alcance", "sensible", "permiso", "outside", "versionado", "secret")
@@ -1290,6 +1690,11 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
         room.event("Sistema", f"Parche rechazado antes de escribir: {exc}", engine="paperclip", key=f"pc-rej-patch-{run_id}")
         return {"accepted": False, "reason": "patch_rejected", "error": str(exc), "task": task}
 
+    return _record_delivery(room, task, run_id, payload, applied, model)
+
+
+def _record_delivery(room, task, run_id, payload, applied, model):
+    pc = _pc(room)
     new_sha = applied["sha"]
     parent_sha = task["head_sha"]
     test_info = applied.get("tests") or {"ok": True, "summary": applied.get("summary", "Validación estática correcta")}
@@ -1314,27 +1719,31 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
         "summary": payload.get("text") or "Cambio aplicado en rama aislada.",
         "at": int(time.time()),
     }
+    stage = task.get("creation_stage")
+    if stage == "minimal" or (stage == "expand" and len(task.get("stage_groups") or []) > 1):
+        if stage == "expand":
+            task["stage_groups"].pop(0)
+        task["creation_stage"] = "expand"
+        task["phase"] = "execute"
+        task["last_feedback"] = ""
+        delivery["intermediate"] = True
+        task.setdefault("stage_checkpoints", []).append(delivery)
+        _queue_run_evidence(pc, task["issue_id"], run_id, {"phase": "execute", "head_sha": new_sha,
+                            "branch_ref": task["branch_ref"], "state": "in_progress"})
+        room.event(task["implementer"]["name"], f"Etapa comprobada en `{new_sha[:10]}`. Amplío esa versión con un parche.",
+                   engine="paperclip", key=f"pc-stage-{run_id}", revision=new_sha,
+                   evidence={"kind": "stage", "sha": new_sha, "tests": test_info, "file": task["path"]})
+        return {"accepted": True, "intermediate": True, "delivery": delivery, "task": task}
+    if stage == "expand":
+        task["creation_stage"] = "complete"
+        delivery["diff"] = git(room.root, "diff", "--no-ext-diff", "--no-textconv",
+                               task["base_sha"], new_sha, "--", *task["allowed_paths"])
     task.setdefault("deliveries", []).append(delivery)
-    room.save()
-
-    pclient.update_issue(
-        task["issue_id"],
+    _queue_run_evidence(pc, task["issue_id"], run_id,
         {"phase": "verify", "head_sha": new_sha, "branch_ref": task["branch_ref"], "state": "in_review"},
-        idempotency_key=f"upd:{run_id}",
-    )
-    pclient.post_comment(
-        task["issue_id"],
-        author=task["implementer"]["name"],
-        body=delivery["summary"],
-        evidence={
-            "kind": "fix",
-            "branch": task["branch_ref"],
-            "sha": new_sha,
-            "diff_event": diff_event,
-            "test_ref": test_info.get("summary", ""),
-        },
-        idempotency_key=f"cmt:{run_id}",
-    )
+        {"author": task["implementer"]["name"], "body": delivery["summary"],
+         "evidence": {"kind": "fix", "branch": task["branch_ref"], "sha": new_sha,
+                      "diff_event": diff_event, "test_ref": test_info.get("summary", "")}})
     # Persist optional private agent note / shared room decision from structured execution output
     if isinstance(payload.get("memory_note"), str) and payload["memory_note"].strip():
         memory.remember_agent(room.store, room.id, task["implementer"]["name"], payload["memory_note"], ref=new_sha[:10])
@@ -1370,14 +1779,17 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
         avatar=imp_av,
         color=imp_col,
         profile=imp_role,
-        provider="openrouter" if room_llm_provider(room) == "openrouter" else "hermes",
+        provider=(task.get("turn_history", {}).get(run_id) or {}).get("provider") or room_llm_provider(room),
         model=model,
         revision=new_sha,
     )
     task["last_delivery_event_id"] = msg_ev_id
+    diff_text = f"{task['branch_ref'][11:]} · {new_sha}\n{test_info.get('summary', '')}\n{applied['diff']}"
+    if len(diff_text) > 140000:
+        diff_text = diff_text[:139930] + "\nVista abreviada. El commit contiene el diff completo."
     room.event(
         "Git",
-        f"{task['branch_ref'][11:]} · {new_sha}\n{test_info.get('summary', '')}\n{applied['diff']}",
+        diff_text,
         key=diff_event,
         diff_card=True,
         technical=True,
@@ -1390,7 +1802,7 @@ def _process_execution_result(room, task, run_id, resp, *, pclient, test_command
     return {"accepted": True, "delivery": delivery, "task": task}
 
 
-def _process_review_result(room, task, run_id, resp, *, pclient):
+def _process_review_result(room, task, run_id, resp):
     pc = _pc(room)
     if run_id in (pc.get("revoked_runs") or []):
         room.event(
@@ -1403,6 +1815,11 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
 
     model = resp.get("model") or task["reviewer"]["model"]
     record_run_cost(room, run_id, resp.get("usage"), model=model)
+    if str(resp.get("finish_reason") or "stop").lower() not in ("stop", "completed", "end_turn"):
+        task.update(active_run=None, compact_retry=True, last_error="El proveedor no confirmó un dictamen completo.",
+                    state="retry_pending" if task["attempts"] < task["max_attempts"] else "blocked")
+        room.save()
+        return {"accepted": False, "reason": "truncated_review", "error": task["last_error"], "task": task}
     text = (resp.get("text") or "").strip()
     try:
         verdict = _extract_json_object(text)
@@ -1414,7 +1831,7 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
         return {"accepted": False, "reason": "invalid_json", "error": task["last_error"], "task": task}
 
     # Reviewer MUST be strictly read-only: reject any attempt to sneak code writes into a review
-    if any(k in verdict for k in ("edits", "content", "files")):
+    if any(k in verdict for k in ("edits", "content", "files", "changes")):
         policy = profile_policy(task["reviewer"]["profile_id"], "verify")
         try:
             assert_profile_permissions(policy, "propose_patch", task["path"])
@@ -1428,6 +1845,8 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
     try:
         check(verdict.get("sha") == task["head_sha"],
               f"El dictamen apunta a otra versión ({str(verdict.get('sha', ''))[:10]} != {task['head_sha'][:10]}).")
+        check(git(room.root, "rev-parse", "--verify", task["branch_ref"]) == task["head_sha"],
+              "La rama de trabajo cambió tras la entrega. Presenta la nueva versión para revisión.")
         checked = validate_review(
             room.root,
             task["base_sha"],
@@ -1466,25 +1885,11 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
         task["approved_sha"] = checked["sha"]
         task["phase"] = "close"
         task["state"] = "approved"
-        room.save()
-        pclient.update_issue(
-            task["issue_id"],
+        _queue_run_evidence(pc, task["issue_id"], run_id,
             {"phase": "close", "state": "approved", "approved_sha": checked["sha"]},
-            idempotency_key=f"upd:{run_id}",
-        )
-        pclient.post_comment(
-            task["issue_id"],
-            author=task["reviewer"]["name"],
-            body=checked["text"],
-            evidence={
-                "kind": "approval",
-                "decision": "approve",
-                "sha": checked["sha"],
-                "reviewer": task["reviewer"]["name"],
-                "test_results": test_summary,
-            },
-            idempotency_key=f"cmt:{run_id}",
-        )
+            {"author": task["reviewer"]["name"], "body": checked["text"],
+             "evidence": {"kind": "approval", "decision": "approve", "sha": checked["sha"],
+                          "reviewer": task["reviewer"]["name"], "test_results": test_summary}})
         rev_mid, rev_av, rev_col, rev_role = _member_visuals(
             room, task["reviewer"]["name"], task["reviewer"]["profile_id"]
         )
@@ -1511,7 +1916,7 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
             avatar=rev_av,
             color=rev_col,
             profile=rev_role,
-            provider="openrouter" if room_llm_provider(room) == "openrouter" else "hermes",
+            provider=(task.get("turn_history", {}).get(run_id) or {}).get("provider") or room_llm_provider(room),
             model=model,
             revision=checked["sha"],
             verified_decision=True,
@@ -1533,13 +1938,17 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
     }
     task.setdefault("rejections", []).append(rejection)
     task["last_feedback"] = checked["text"]
-    pclient.post_comment(
-        task["issue_id"],
-        author=task["reviewer"]["name"],
-        body=checked["text"],
-        evidence={"kind": "objection", "sha": checked["sha"], "criterion": rejection["criterion"]},
-        idempotency_key=f"cmt:{run_id}",
-    )
+    stopped = len(task["rejections"]) >= 2
+    task["phase"] = "verify" if stopped else "execute"
+    task["state"] = "review_stop" if stopped else "ready"
+    if stopped:
+        motives = [f"Rechazo {r['cycle']} ({r['sha'][:10]}): {r['text']}" for r in task["rejections"]]
+        task["review_stop_reason"] = "Dos rechazos independientes. Requiere decisión humana o cancelación.\n" + "\n".join(motives)
+    fields = ({"state": "review_stop", "reason": task["review_stop_reason"]} if stopped else
+              {"phase": "execute", "state": "changes_requested", "feedback": checked["text"]})
+    _queue_run_evidence(pc, task["issue_id"], run_id, fields,
+                        {"author": task["reviewer"]["name"], "body": checked["text"],
+                         "evidence": {"kind": "objection", "sha": checked["sha"], "criterion": rejection["criterion"]}})
     rev_mid, rev_av, rev_col, rev_role = _member_visuals(
         room, task["reviewer"]["name"], task["reviewer"]["profile_id"]
     )
@@ -1565,23 +1974,13 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
         avatar=rev_av,
         color=rev_col,
         profile=rev_role,
-        provider="openrouter" if room_llm_provider(room) == "openrouter" else "hermes",
+        provider=(task.get("turn_history", {}).get(run_id) or {}).get("provider") or room_llm_provider(room),
         model=model,
         revision=checked["sha"],
     )
     task["last_review_event_id"] = rev_ev_id
 
-    if len(task["rejections"]) >= 2:
-        task["state"] = "review_stop"
-        task["phase"] = "verify"
-        motives = [f"Rechazo {r['cycle']} ({r['sha'][:10]}): {r['text']}" for r in task["rejections"]]
-        task["review_stop_reason"] = "Dos rechazos independientes. Requiere decisión humana o cancelación.\n" + "\n".join(motives)
-        room.save()
-        pclient.update_issue(
-            task["issue_id"],
-            {"state": "review_stop", "reason": task["review_stop_reason"]},
-            idempotency_key=f"stop:{run_id}",
-        )
+    if stopped:
         room.event(
             "Dekaz",
             task["review_stop_reason"],
@@ -1603,60 +2002,167 @@ def _process_review_result(room, task, run_id, resp, *, pclient):
         return {"accepted": True, "decision": "reject", "stopped": True, "task": task}
 
     # First rejection -> back to execute keeping same reviewer & frozen criteria
-    task["phase"] = "execute"
-    task["state"] = "ready"
-    room.save()
-    pclient.update_issue(
-        task["issue_id"],
-        {"phase": "execute", "state": "changes_requested", "feedback": checked["text"]},
-        idempotency_key=f"chg:{run_id}",
-    )
     return {"accepted": True, "decision": "reject", "stopped": False, "task": task}
+
+
+@contextmanager
+def _provider_call(room, lock):
+    """Release our single repo-lock acquisition around I/O, never while mutating the journal."""
+    done = threading.Event()
+    room._remote_call = done
+    lock.release()
+    try:
+        yield
+    finally:
+        lock.acquire()
+        room._remote_call = None
+        done.set()
+
+
+def _current_turn(room, task, run, *, published=False):
+    pc = _pc(room)
+    if (pc.get("active_task") is not task or task.get("active_run") is not run
+            or run["run_id"] in pc["revoked_runs"] or task["state"] not in ("running", "uncertain")):
+        return False
+    if not run.get("lease_generation"):
+        # A legacy receipt can be polled before the first post-migration reservation.
+        return True
+    consent_current = (not run.get("nvidia_scope")
+                       or run["nvidia_scope"] == opencode_settings.session_scope(room))
+    if (published or consent_current) and turn_lease.current(room, task, run, published=published):
+        return True
+    turn_lease.revoke(room, task, run)
+    pc["revoked_runs"].append(run["run_id"])
+    _note_attempt(task, run, state="revoked", outcome="lease_lost")
+    reason = ("Venció la reserva o cambió el alcance del turno. Revisa antes de reanudar." if consent_current
+              else "Cambió la autorización de NVIDIA Build. Revisa Conexiones antes de reanudar.")
+    task.update(state="paused", active_run=None, pause_reason=reason)
+    _queue_run_evidence(pc, task["issue_id"], "fenced-" + run["run_id"], {"state": "paused"})
+    room.save()
+    return False
+
+
+def _revoked(run):
+    return {"accepted": False, "reason": "revoked", "status": "revoked", "run_id": run["run_id"]}
+
+
+def _cancel_provider(client, run_id, reason):
+    try:
+        client.cancel_run(run_id, reason=reason)
+    except (HermesError, PaperclipError):
+        pass  # The local revocation is durable even if the worker has disconnected.
 
 
 def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_command=None):
     """Execute one phase turn (execute or verify) through Paperclip + Hermes with disconnect safety."""
+    initial = _pc(room).get("active_task") or {}
+    cursor = (initial.get("issue_id"), initial.get("phase"), initial.get("head_sha"), initial.get("attempts"))
     lock = _repo_lock(room.d["common"])
-    with lock:
+    with ExitStack() as guard:
+        guard.enter_context(lock)
         pc = _pc(room)
         task = pc.get("active_task")
         check(task and task.get("state") not in ("closed", "cancelled", "idle"), "No hay una mejora activa.")
+        _finish_saved_receipt(room, pc, task)
+        if pc.get("run_outbox"):
+            if not _flush_run_evidence(room, paperclip_client):
+                return {"waiting": True, "reason": "paperclip_sync", "task": task}
+        if cursor != (task.get("issue_id"), task.get("phase"), task.get("head_sha"), task.get("attempts")):
+            return {"duplicate": True, "task": task}
+        if task.get("retry_after_until", 0) > time.time():
+            return {"waiting": True, "retry_after_until": task["retry_after_until"], "task": task}
         check(task.get("state") not in ("uncertain", "paused", "review_stop", "blocked"),
               f"La tarea está detenida ({task.get('state')}). Reconcilia o reanuda antes de lanzar otro turno.")
-        check(not task.get("active_run"), "Ya hay un turno activo en curso.")
+        if task.get("active_run"):
+            return {"duplicate": True, "running": True, "run_id": task["active_run"]["run_id"], "task": task}
+        check(not getattr(room, "_remote_call", None), "El turno anterior aún está terminando.")
         check(task["phase"] in ("execute", "verify"), f"La fase actual ({task['phase']}) no requiere turno de agente.")
 
-        pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+        if int(task.get("attempts") or 0) >= int(task.get("max_attempts") or 2):
+            task["state"] = "blocked"
+            room.save()
+            return {"blocked": True, "reason": "exhausted", "task": task}
+        opencode_pilot.check_available(room)
+        options = None
+        if task["phase"] == "execute" and opencode_settings.is_enabled(room):
+            try:
+                options = opencode_settings.execution_settings(room, task["implementer"]["agent_id"])
+            except ValueError as exc:
+                task.update(state="blocked", last_error=str(exc))
+                room.save()
+                room.event("Sistema", str(exc), engine="paperclip", key=f"oc-config-{task['issue_id']}-{task['head_sha']}")
+                return {"accepted": False, "reason": "opencode_settings", "error": str(exc), "task": task}
+        if options is None:
+            try:
+                pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+            except HermesError as exc:
+                if exc.kind != "permission":
+                    raise
+                task.update(state="blocked", last_error=str(exc))
+                room.save()
+                room.event("Sistema", str(exc), engine="paperclip", key=f"pc-consent-{task['issue_id']}-{task['head_sha']}")
+                return {"accepted": False, "reason": "consent", "error": str(exc), "task": task}
+            apply_pending_turn_provider(room, paperclip_client=pclient, hermes_client=hclient)
+        else:
+            pclient, hclient = paperclip_client or _paperclip_client(room), None
+            if isinstance(pclient, PaperclipClient):
+                # Assignment and status belong to Paperclip. Only the local executor sends this model call.
+                pclient = copy(pclient)
+                pclient.record_only = True
         phase = task["phase"]
+        check(task["implementer"]["agent_id"] != task["reviewer"]["agent_id"],
+              "La implementación necesita un revisor independiente.")
         actor = task["implementer"] if phase == "execute" else task["reviewer"]
         policy = profile_policy(actor["profile_id"], phase, allowed_paths=task["allowed_paths"])
         run_id = f"run-{task['issue_id']}-{phase}-{uid()[:8]}"
-        idem_key = f"turn:{task['issue_id']}:{phase}:{task['head_sha']}:{task['attempts'] + 1}"
+        idem_key = f"turn:{run_id}"
+        worker_label = getattr(hclient, "provider_label", None)
+        provider = worker_label if worker_label in DIRECT_LLM_PROVIDERS else room_llm_provider(room)
+        if worker_label == "hermes":
+            provider = "openai"
 
-        task["attempts"] = int(task.get("attempts") or 0) + 1
-        task["active_run"] = {
+        run = {
             "run_id": run_id,
             "phase": phase,
             "actor_id": actor["agent_id"],
             "actor_name": actor["name"],
             "sha": task["head_sha"],
             "idempotency_key": idem_key,
-            "state": "running",
+            "provider": provider,
+            "worker_url": getattr(hclient, "base_url", ""),
+            "paperclip_url": getattr(pclient, "base_url", ""),
+            "state": "preparing",
             "started_at": int(time.time()),
         }
-        task["state"] = "running"
-        task["last_error"] = ""
+        if provider == "nvidia":
+            run["nvidia_transport"] = "hermes" if isinstance(hclient, NvidiaHermesClient) else "direct"
+            if options is None:
+                scope = _nvidia_scope(room, provider, hclient)
+                if scope:
+                    run["nvidia_scope"] = scope
+        turn_lease.reserve(room, task, run)
+        task.update(active_run=run, attempts=int(task.get("attempts") or 0) + 1, state="running", last_error="")
+        if options is not None:
+            run.update(provider="nvidia_build", worker_url="", strategy=workspec.delivery_strategy(task, phase))
+            if not isinstance(run["paperclip_url"], str):
+                run["paperclip_url"] = ""
+            run.pop("nvidia_transport", None)
+            worker = opencode_pilot.reserve(room, task, run, options)
+            guard.close()
+            return opencode_pilot.execute(room, task, run, worker, options, pclient, test_command)
+        _note_attempt(task, run)
         room.save()
 
         # Build bounded, non-duplicated prompt for Hermes with WorkSpec context slicing & filtered memory
         creating = phase == "execute" and task.get("create_path") and task["head_sha"] == task["base_sha"]
+        strategy = workspec.delivery_strategy(task, phase)
         allowed_paths = [str(p).strip().replace('\\','/') for p in (task.get('allowed_paths') or [task['path']]) if str(p).strip()]
         wspec = task.get("work_spec") if isinstance(task.get("work_spec"), dict) else None
         file_blocks = []
         total_raw_len = 0
-        for ap in allowed_paths[:5]:
+        for ap in (allowed_paths[:5] if phase == "execute" else []):
             try:
-                raw_content = "" if (creating and not git(room.root, "ls-tree", task["head_sha"], "--", ap)) else source(room.root, task["head_sha"], ap)
+                raw_content = workspec.source_at_sha(room.root, task["head_sha"], ap)
             except Exception:
                 raw_content = ""
             total_raw_len += len(raw_content)
@@ -1666,11 +2172,13 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             )
             file_blocks.append(sliced_entry)
 
-        mem_raw = memory.build_context_bundle(room.store, room.id, actor["name"])
+        mem_raw = memory.build_context_bundle(room.store, room.id, actor)
         mem_bundle = workspec.filter_relevant_memories(mem_raw, allowed_paths, task["title"], max_items=3)
         prompt_payload = {
             "issue_id": task["issue_id"],
             "phase": phase,
+            "delivery_stage": task.get("creation_stage") or phase,
+            "strategy": strategy,
             "title": task["title"],
             "criteria": task["criteria"],
             "path": task["path"],
@@ -1688,29 +2196,52 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
                 "do_not_touch": wspec.get("do_not_touch") or [],
                 "acceptance_checks": wspec.get("acceptance_checks") or [],
             }
+        if strategy.startswith("minimal"):
+            prompt_payload["criteria"] = ["Base mínima ejecutable que permita completar el encargo en la siguiente etapa."]
+            prompt_payload.pop("work_spec", None)
+        if strategy.startswith("expand") and task.get("stage_groups"):
+            prompt_payload["criteria"] = task["stage_groups"][0]
+            prompt_payload.pop("work_spec", None)
         # Avoid sending both 'content' and 'files' with identical text (cuts input tokens by ~40%)
         if len(file_blocks) == 1 and not file_blocks[0].get("sliced"):
             prompt_payload["content"] = file_blocks[0].get("content", "")
-        else:
+        elif file_blocks:
             prompt_payload["files"] = file_blocks
         if task.get("last_feedback"):
             prompt_payload["last_feedback"] = task["last_feedback"]
         if phase == "verify" and task.get("deliveries"):
-            prompt_payload["diff"] = task["deliveries"][-1]["diff"]
+            prompt_payload["diff"] = git(room.root, "diff", "--no-ext-diff", "--no-textconv",
+                                         task["base_sha"], task["head_sha"], "--", *allowed_paths)
             prompt_payload["tests"] = task["deliveries"][-1]["tests"]
-        room_prov = room_llm_provider(room)
         route = select_route(
-            provider=room_prov, phase=phase, profile=actor.get("routing_profile") or actor["profile_id"],
+            provider=provider, phase=phase, profile=actor.get("routing_profile") or actor["profile_id"],
             requested_model=actor.get("requested_model") or "auto",
             user_text=task["title"], source_len=total_raw_len,
             diff_len=len(prompt_payload.get("diff") or ""),
             rejections=len(task.get("rejections") or []) + (1 if task.get("compact_retry") else 0),
-            limit_output=4000, has_work_spec=bool(wspec), paperclip_worker=True,
+            limit_output=2000 if strategy.startswith("minimal") else 4000, has_work_spec=bool(wspec), paperclip_worker=True,
             work_spec_risk=(wspec or {}).get("risk", "normal"),
             **_project_routing_context(room),
         )
+        try:
+            with _provider_call(room, lock):
+                route = resolve_worker_route(hclient, route)
+            if not _current_turn(room, task, run):
+                return _revoked(run)
+        except HermesError as exc:
+            if not _current_turn(room, task, run):
+                return _revoked(run)
+            _note_attempt(task, run, state="not_sent", error_kind=exc.kind, error=str(exc))
+            task.update(active_run=None, state="blocked", attempts=task["attempts"] - 1,
+                        last_error=f"No se pudo seleccionar el modelo de NVIDIA: {exc}")
+            room.save()
+            raise
+        if strategy.startswith(("minimal", "expand")):
+            route["reasoning_effort"] = "low"
+        run.update(route_model=route["primary_model"], strategy=strategy)
+        if provider == "openrouter":
+            run.update(bound_free_turn(route, task.get("turn_history") or {}, phase))
         actor["model"] = route["primary_model"]
-        task["active_run"]["route_model"] = route["primary_model"]
         room.save()
         messages = [
             {
@@ -1727,52 +2258,110 @@ def run_next_turn(room, *, paperclip_client=None, hermes_client=None, test_comma
             },
             {"role": "user", "content": json.dumps(prompt_payload, ensure_ascii=False)},
         ]
+        stage_prompt = workspec.stage_instruction(strategy, task["path"])
+        if stage_prompt:
+            messages[0]["content"] = f"Eres {actor['name']}. {stage_prompt}"
 
+        record_only = isinstance(pclient, PaperclipClient) and pclient.record_only
+        _note_attempt(task, run, budget=route["max_tokens"], reasoning_effort=route["reasoning_effort"],
+                      route_model=route["primary_model"], strategy=run.get("strategy") or "standard",
+                      state="preparing" if record_only else "dispatching")
+        room.save()
         try:
-            pclient.claim_issue(task["issue_id"], actor["agent_id"], run_id, phase)
-            pclient.start_run(
-                task["issue_id"],
-                agent_id=actor["agent_id"],
-                run_id=run_id,
-                phase=phase,
-                idempotency_key=idem_key,
-                payload={"path": task["path"], "base_sha": task["head_sha"]},
-            )
-            resp = hclient.start_run(
-                run_id,
-                actor["model"],
-                messages,
-                policy,
-                max_tokens=route["max_tokens"],
-                reasoning_effort=route["reasoning_effort"],
-                idempotency_key=idem_key,
-                metadata={"issue_id": task["issue_id"], "phase": phase},
-            )
+            with _provider_call(room, lock):
+                bind_turn_profile(room, pclient, hclient, actor, actor["model"], run=run)
+            if not _current_turn(room, task, run):
+                return _revoked(run)
+            with _provider_call(room, lock):
+                flags = {"room_id": room.id} if record_only else {}
+                pclient.claim_issue(task["issue_id"], actor["agent_id"], run_id, phase, **flags)
+            if not _current_turn(room, task, run):
+                return _revoked(run)
+            with _provider_call(room, lock):
+                pclient.start_run(
+                    task["issue_id"],
+                    agent_id=actor["agent_id"],
+                    run_id=run_id,
+                    phase=phase,
+                    idempotency_key=idem_key,
+                    payload={"path": task["path"], "base_sha": task["head_sha"]},
+                )
+            if not _current_turn(room, task, run):
+                return _revoked(run)
+            _note_attempt(task, run, coordinator_acknowledged=True, state="dispatching")
+            room.save()
+            with _provider_call(room, lock):
+                resp = hclient.start_run(
+                    run_id,
+                    actor["model"],
+                    messages,
+                    policy,
+                    max_tokens=route["max_tokens"],
+                    reasoning_effort=route["reasoning_effort"],
+                    idempotency_key=idem_key,
+                    metadata={"issue_id": task["issue_id"], "phase": phase,
+                              **{k: run[k] for k in ("allowed_models", "candidate_limit") if k in run}},
+                )
+            if not _current_turn(room, task, run):
+                if run_id in pc["revoked_runs"] and resp.get("run_id") and resp["run_id"] != run_id:
+                    guard.close()
+                    _cancel_provider(hclient, resp["run_id"], "Turno revocado")
+                return _revoked(run)
         except (HermesError, PaperclipError) as exc:
-            if exc.kind in ("interrupted", "timeout", "uncertain", "connection"):
+            if not _current_turn(room, task, run):
+                return _revoked(run)
+            attempts = getattr(exc, "candidate_attempts", None)
+            if record_only and (run["state"] == "preparing" or (exc.kind == "profile_sync" and not attempts)):
+                # The issue or first candidate's card failed before any inference was dispatched.
+                _note_attempt(task, run, state="not_sent", error_kind=exc.kind, http_status=exc.status,
+                              error=str(exc))
+                task.update(active_run=None, state="blocked", attempts=max(0, task["attempts"] - 1),
+                            last_error=f"Fallo antes de enviar el turno al proveedor: {exc}")
+                room.save()
+                raise
+            if attempts:
+                _note_attempt(task, run, candidate_attempts=attempts)
+            if exc.kind == "truncated":
+                usage = getattr(exc, "usage", None) or getattr(exc, "partial_usage", None)
+                return ingest_run_result(room, run_id, {
+                    "state": "completed", "finish_reason": "truncated", "text": "",
+                    "usage": usage if isinstance(usage, dict) else {"partial_usage": True},
+                    "candidate_attempts": attempts or [],
+                }, paperclip_client=pclient, test_command=test_command)
+            status = getattr(exc, "status", 0) or 0
+            if exc.kind != "profile_sync" and (exc.kind in ("interrupted", "timeout", "uncertain", "connection")
+                    or status == 408 or status >= 500 or (exc.kind == "unknown" and not status)):
                 task["state"] = "uncertain"
-                if task.get("active_run"):
-                    task["active_run"]["state"] = "uncertain"
+                _note_attempt(task, run, state="uncertain", error_kind=exc.kind)
                 task["last_error"] = str(exc)
                 room.save()
                 room.event(
                     "Sistema",
-                    f"Conexión interrumpida tras enviar el turno `{run_id}`. No se repite el trabajo; usa reconciliar para comprobar si terminó.",
+                    f"Envío o resultado sin confirmar para el turno `{run_id}`. Usa Reconciliar para recuperar su estado.",
                     engine="paperclip",
                     key=f"pc-unc-{run_id}",
                 )
                 return {"uncertain": True, "run_id": run_id, "error": str(exc), "task": task}
+            _note_attempt(task, run, state="rejected", error_kind=exc.kind)
+            retry_after = getattr(exc, "retry_after", 0) or 0
             task["active_run"] = None
             task["state"] = "blocked"
             task["last_error"] = str(exc)
+            if exc.kind == "quota" and retry_after:
+                task["retry_after_until"] = time.time() + float(retry_after)
+                if task["attempts"] < task["max_attempts"]:
+                    task["state"] = "retry_pending"
+                room.save()
+                return {"waiting": True, "retry_after_until": task["retry_after_until"], "task": task}
             room.save()
             raise
 
         # If Hermes returned an async in-progress run, keep running state (with server remote_run_id) until poll/reconcile fetches it
         remote_rid = resp.get("run_id") or run_id
-        if task.get("active_run"):
-            task["active_run"]["remote_run_id"] = remote_rid
+        _note_attempt(task, run, remote_run_id=remote_rid, effective_model=resp.get("model") or actor["model"],
+                      candidate_attempts=resp.get("candidate_attempts") or [])
         if (resp.get("state") or resp.get("status") or "").lower() in ("queued", "running", "started"):
+            _note_attempt(task, run, state="running")
             room.save()
             return {"running": True, "run_id": run_id, "remote_run_id": remote_rid, "task": task}
 
@@ -1794,28 +2383,78 @@ def ingest_run_result(room, run_id, resp, *, paperclip_client=None, test_command
             return {"accepted": False, "reason": "revoked"}
 
         task = pc.get("active_task")
-        check(task is not None, "No hay una mejora activa para recibir el resultado.")
+        if task is None:
+            return {"accepted": False, "reason": "stale_run"}
         active_run = task.get("active_run") or {}
-        if active_run and active_run.get("run_id") != run_id:
+        if active_run.get("executor") == "opencode":
+            return {"accepted": False, "reason": "stale_run"}
+        if not active_run or active_run.get("run_id") != run_id:
+            if run_id in (task.get("turn_history") or {}) or any(
+                item.get("run_id") == run_id for key in ("deliveries", "approvals", "rejections", "stage_checkpoints")
+                for item in (task.get(key) or [])
+            ):
+                return {"accepted": False, "reason": "duplicate", "run_id": run_id}
             return {"accepted": False, "reason": "stale_run"}
 
-        pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+        receipt = pc.get("turn_receipt")
+        candidate = (receipt or {}).get("candidate")
+        published = (bool(candidate) and receipt["run_id"] == run_id and
+                     git(room.root, "for-each-ref", "--format=%(objectname)", task["branch_ref"]) == candidate["sha"])
+        if not _current_turn(room, task, active_run, published=published):
+            return _revoked(active_run)
+        if not active_run.get("lease_generation"):
+            turn_lease.claim_task(room, task)
+        if active_run.get("lease_generation") and not active_run.get("coordinator_acknowledged"):
+            return {"accepted": False, "reason": "unconfirmed_assignment"}
+        if not receipt or receipt["run_id"] != run_id:
+            # Keep the first terminal response across callbacks and process restarts.
+            response = {k: resp[k] for k in ("state", "status", "text", "model", "finish_reason",
+                                              "usage", "error", "candidate_attempts") if k in resp}
+            receipt = {"run_id": run_id, "response": response, "test_command": test_command}
+            pc["turn_receipt"] = receipt
+        resp = receipt["response"]
+        _note_attempt(task, active_run, state="received",
+                      effective_model=resp.get("model") or active_run.get("effective_model") or active_run.get("route_model"),
+                      finish_reason=resp.get("finish_reason") or "",
+                      candidate_attempts=resp.get("candidate_attempts") or active_run.get("candidate_attempts") or [])
+        room.save()
         phase = active_run.get("phase") or task["phase"]
-        if phase == "execute":
-            return _process_execution_result(room, task, run_id, resp, pclient=pclient, test_command=test_command)
-        return _process_review_result(room, task, run_id, resp, pclient=pclient)
+        if (resp.get("state") or resp.get("status") or "").lower() in ("failed", "error", "rejected"):
+            record_run_cost(room, run_id, resp.get("usage"), model=active_run.get("effective_model") or "")
+            task.update(active_run=None, state="blocked", last_error=resp.get("error") or "El proveedor rechazó el turno.")
+            result = {"accepted": False, "reason": "remote_failure", "error": task["last_error"], "task": task}
+        elif phase == "execute":
+            result = _process_execution_result(room, task, run_id, resp, test_command=receipt.get("test_command"))
+        else:
+            result = _process_review_result(room, task, run_id, resp)
+        _note_attempt(task, active_run, state="applied" if result.get("accepted") else "discarded",
+                      outcome=result.get("reason") or result.get("decision") or "delivery")
+        pc.pop("turn_receipt", None)
+        room.save()
+        if not _flush_run_evidence(room, paperclip_client):
+            result["paperclip_sync_pending"] = True
+        return result
 
 
 def reconcile(room, *, paperclip_client=None, hermes_client=None, test_command=None):
     """Recover after disconnect or restart by querying Hermes/Paperclip before ever repeating work."""
+    pilot = opencode_pilot.reconcile(room, paperclip_client)
+    if pilot is not None:
+        return pilot
     lock = _repo_lock(room.d["common"])
     with lock:
         pc = _pc(room)
         task = pc.get("active_task")
+        if pc.get("run_outbox"):
+            if not _flush_run_evidence(room, paperclip_client):
+                return {"status": "paperclip_sync_pending", "task": task}
         if not task:
             return {"status": "idle"}
         active_run = task.get("active_run")
+        if active_run and getattr(room, "_remote_call", None):
+            return {"status": "running", "run_id": active_run["run_id"], "task": task}
         if not active_run:
+            _finish_saved_receipt(room, pc, task)
             if task.get("state") == "reopened":
                 head_sha = task.get("head_sha") or ""
                 approved_before = bool(head_sha) and any(
@@ -1845,42 +2484,75 @@ def reconcile(room, *, paperclip_client=None, hermes_client=None, test_command=N
             room.save()
             return {"status": "revoked", "run_id": run_id, "task": task}
 
-        pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
-        remote = None
+        receipt = pc.get("turn_receipt") or {}
+        if receipt.get("run_id") == run_id:
+            return ingest_run_result(room, run_id, receipt["response"], paperclip_client=paperclip_client)
+        if not _current_turn(room, task, active_run):
+            return _revoked(active_run)
+        if active_run.get("state") == "preparing":
+            # The dispatch transition is committed before the first outbound request.
+            _note_attempt(task, active_run, state="not_sent")
+            task.update(active_run=None, state="ready", attempts=max(0, task["attempts"] - 1))
+            room.save()
+            return {"status": "not_sent", "run_id": run_id, "task": task}
+
+        def uncertain(message):
+            if not _current_turn(room, task, active_run):
+                return _revoked(active_run)
+            _note_attempt(task, active_run, state="uncertain")
+            task.update(state="uncertain", last_error=message)
+            room.save()
+            return {"status": "uncertain", "error": message, "run_id": run_id, "task": task}
+
         try:
-            remote = hclient.get_run(remote_run_id)
+            pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client, inference=False)
         except HermesError as exc:
+            if exc.kind == "endpoint_changed":
+                return uncertain(str(exc))
+            raise
+
+        coordinator_only = False
+        try:
+            with _provider_call(room, lock):
+                remote = hclient.get_run(remote_run_id)
+        except HermesError as exc:
+            if not _current_turn(room, task, active_run):
+                return _revoked(active_run)
             if exc.kind == "not_found":
-                # Not admitted in Hermes; check Paperclip as well
+                # Direct clients may have lost their in-memory receipt; ask the coordinator.
+                coordinator_only = True
                 try:
-                    remote = pclient.get_run(run_id)
+                    with _provider_call(room, lock):
+                        remote = pclient.get_run(run_id)
                 except PaperclipError as pexc:
                     if pexc.kind == "not_found":
-                        task["active_run"] = None
-                        task["state"] = "ready"
-                        task["attempts"] = max(0, int(task.get("attempts") or 1) - 1)
-                        room.save()
-                        room.event(
-                            "Sistema",
-                            f"Confirmado que el turno `{run_id}` no llegó a ejecutarse. Puedes continuar sin duplicados.",
-                            engine="paperclip",
-                            key=f"pc-notadmit-{run_id}",
-                        )
-                        return {"status": "not_admitted", "run_id": run_id, "task": task}
-                    raise
+                        return uncertain(f"Turno `{run_id}` sin recibo recuperable. Comprueba el historial del proveedor antes de repetirlo.")
+                    return uncertain(str(pexc))
             else:
-                return {"status": "uncertain", "error": str(exc), "run_id": run_id, "task": task}
+                return uncertain(str(exc))
 
-        rstate = (remote.get("state") or "").lower()
+        if not _current_turn(room, task, active_run):
+            return _revoked(active_run)
+        rstate = (remote.get("state") or remote.get("status") or "").lower()
         if rstate in ("running", "queued", "started"):
+            if coordinator_only:
+                return uncertain(f"Paperclip registra el turno `{run_id}`; falta confirmación del proveedor.")
+            if active_run.get("state") != "running" or task.get("state") != "running":
+                _note_attempt(task, active_run, state="running", effective_model=remote.get("model") or active_run.get("route_model"))
+                task.update(state="running", last_error="")
+                room.save()
             return {"status": "running", "run_id": run_id, "task": task}
         if rstate == "cancelled":
+            turn_lease.revoke(room, task, active_run)
+            _note_attempt(task, active_run, state="cancelled")
             pc.setdefault("revoked_runs", []).append(run_id)
             task["active_run"] = None
             task["state"] = "paused"
             room.save()
             return {"status": "cancelled", "run_id": run_id, "task": task}
         if rstate in ("completed", "done", "succeeded"):
+            if "text" not in remote and not remote.get("finish_reason"):
+                return uncertain(f"El turno `{run_id}` figura como terminado, pero falta su respuesta.")
             room.event(
                 "Sistema",
                 f"Recuperado el resultado exacto del turno `{run_id}` tras el corte, sin repetir trabajo.",
@@ -1889,13 +2561,9 @@ def reconcile(room, *, paperclip_client=None, hermes_client=None, test_command=N
             )
             return ingest_run_result(room, run_id, remote, paperclip_client=pclient, test_command=test_command)
 
-        # Failed remotely
-        record_run_cost(room, run_id, remote.get("usage"), model=remote.get("model") or "")
-        task["active_run"] = None
-        task["last_error"] = remote.get("error") or "El turno terminó con error remoto."
-        task["state"] = "retry_pending" if task["attempts"] < task["max_attempts"] else "blocked"
-        room.save()
-        return {"status": "failed", "error": task["last_error"], "task": task}
+        if rstate in ("failed", "error", "rejected"):
+            return ingest_run_result(room, run_id, remote, paperclip_client=pclient, test_command=test_command)
+        return uncertain(f"El proveedor no ha confirmado el resultado del turno `{run_id}`.")
 
 
 def pause_task(room, *, reason="Pausado por el operador", paperclip_client=None, hermes_client=None):
@@ -1905,30 +2573,44 @@ def pause_task(room, *, reason="Pausado por el operador", paperclip_client=None,
         pc = _pc(room)
         task = pc.get("active_task")
         check(task and task.get("state") not in ("closed", "cancelled"), "No hay una mejora activa para pausar.")
-        pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+        if (task.get("active_run") or {}).get("executor") == "opencode" or opencode_pilot.owns_task(room, task):
+            return opencode_pilot.pause(room, task, reason, paperclip_client)
         revoked = None
         active_run = task.get("active_run")
+        in_flight = bool(getattr(room, "_remote_call", None))
+        try:
+            pclient, hclient = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client, inference=False)
+        except (ValueError, HermesError, PaperclipError):
+            # A changed endpoint or missing credential must not prevent a local pause.
+            pclient = hclient = None
         if active_run:
             run_id = active_run["run_id"]
             remote_run_id = active_run.get("remote_run_id") or run_id
             revoked = run_id
             if run_id not in pc.setdefault("revoked_runs", []):
                 pc["revoked_runs"].append(run_id)
-            for fn in (lambda: hclient.cancel_run(remote_run_id, reason=reason), lambda: pclient.cancel_run(run_id, reason=reason)):
-                try:
-                    fn()
-                except (HermesError, PaperclipError):
-                    pass
+            turn_lease.revoke(room, task, active_run)
+            _note_attempt(task, active_run, state="revoked")
             task["active_run"] = None
         task["state"] = "paused"
         task["pause_reason"] = reason
+        _queue_run_evidence(pc, task["issue_id"], f"pause-{uid()}", {"state": "paused", "reason": reason})
         room.save()
-        try:
-            pclient.update_issue(task["issue_id"], {"state": "paused", "reason": reason})
-        except PaperclipError:
-            pass
         room.event("Sistema", f"Mejora `{task['issue_id']}` pausada. {reason}", engine="paperclip")
-        return {"paused": True, "revoked_run": revoked, "task": task}
+    if active_run and pclient is not None:
+        cancellations = []
+        for client, rid in ((hclient, remote_run_id), (pclient, run_id)):
+            worker = threading.Thread(target=_cancel_provider, args=(client, rid, reason), daemon=True)
+            worker.start()
+            cancellations.append(worker)
+        if not in_flight:
+            # Give a responsive gateway time to acknowledge, never wait on its network timeout.
+            deadline = time.monotonic() + 0.35
+            for worker in cancellations:
+                worker.join(max(0, deadline - time.monotonic()))
+    elif pclient is not None and not in_flight:
+        _flush_run_evidence(room, pclient)
+    return {"paused": True, "revoked_run": revoked, "task": task}
 
 
 def cancel_task(room, *, reason="Cancelada por el operador", paperclip_client=None, hermes_client=None):
@@ -1938,18 +2620,18 @@ def cancel_task(room, *, reason="Cancelada por el operador", paperclip_client=No
         pc = _pc(room)
         task = pc.get("active_task")
         check(task is not None, "No hay una mejora activa para cancelar.")
-        if task.get("active_run") or task.get("state") not in ("paused", "review_stop", "blocked", "approved", "ready"):
+        if (opencode_pilot.owns_task(room, task) or task.get("active_run")
+                or task.get("state") not in ("paused", "review_stop", "blocked", "approved", "ready")):
             pause_task(room, reason=reason, paperclip_client=paperclip_client, hermes_client=hermes_client)
-        pclient, _ = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client)
+        pclient, _ = make_clients(room, paperclip_client=paperclip_client, hermes_client=hermes_client, inference=False)
         task["state"] = "cancelled"
         task["cancel_reason"] = reason
         task["closed_at"] = int(time.time())
-        try:
-            pclient.update_issue(task["issue_id"], {"state": "cancelled", "reason": reason})
-        except PaperclipError:
-            pass
+        _queue_run_evidence(pc, task["issue_id"], f"cancel-{uid()}", {"state": "cancelled", "reason": reason})
         board = pc.get("idea_board")
         if isinstance(board, dict) and (board.get("prototype_issue") == task["issue_id"] or task.get("create_path")):
+            if board.get("prototype_issue") == task["issue_id"]:
+                board["cancelled_selection"] = board.get("selected")
             board.pop("prototype_issue", None)
             board.pop("prototype_block", None)
             board.pop("prototype_retry_pending", None)
@@ -1961,7 +2643,18 @@ def cancel_task(room, *, reason="Cancelada por el operador", paperclip_client=No
             board.pop("prototype_retry_pending", None)
         pc.setdefault("history", []).append(dict(task))
         pc["active_task"] = None
+        # A cancelled first milestone without a delivery leaves the original
+        # scaffold available for a *new* order. Keep the existing receipts.
+        handoff = pc.get("studio_handoff") or {}
+        if (handoff.get("issue_id") == task["issue_id"] and task.get("state") == "cancelled"
+                and not task.get("deliveries") and not task.get("integrated_sha")):
+            handoff["state"] = "cancelled"
+            if pc.get("studio_launch"):
+                pc["studio_launch"].update(state="cancelled", detail="Primer hito cancelado sin entregas.")
         room.save()
+        turn_lease.release_task(room, task)
+        if not opencode_pilot.owns_task(room, task) and not getattr(room, "_remote_call", None):
+            _flush_run_evidence(room, pclient)
         try:
             memory.remember_room(
                 room.store,
@@ -1988,15 +2681,41 @@ def resume_task(room, *, paperclip_client=None):
         pc = _pc(room)
         task = pc.get("active_task")
         prev_state = task.get("state") if task else ""
+        if prev_state in ("ready", "running", "approved"):
+            return {"resumed": False, "duplicate": True, "task": task}
         check(task and prev_state in ("paused", "blocked", "retry_pending", "reopened"),
               "No hay una mejora pausada para reanudar.")
         check(not task.get("active_run"), "Confirma primero la parada del turno en curso.")
-        pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+        check(not getattr(room, "_remote_call", None), "El turno anterior aún está terminando.")
+        check(not task.get("recovery_incomplete"), "Recupera el registro local completo antes de reanudar.")
+        check(not opencode_pilot.winding_down(room), "OpenCode o las pruebas siguen deteniéndose.")
+        if task.get("retry_after_until", 0) > time.time():
+            return {"resumed": False, "reason": "rate_limited", "error": task.get("last_error"), "task": task}
+        attempts = int(task.get("attempts") or 0)
+        exhausted = attempts >= int(task.get("max_attempts") or 2)
+        legacy_creation = (exhausted and task.get("create_path") and task.get("phase") == "execute"
+                           and task.get("base_sha") == task.get("head_sha") and not task.get("turn_history")
+                           and not task.get("strategy_changes") and "truncad" in str(task.get("last_error")).lower())
+        if exhausted and not legacy_creation:
+            return {"resumed": False, "reason": "exhausted", "task": task,
+                    "error": "Se agotaron los intentos para esta revisión. Divide el encargo o modifica sus criterios antes de enviarlo de nuevo."}
+        pclient, _ = make_clients(room, paperclip_client=paperclip_client, inference=False)
         remote = pclient.get_issue(task["issue_id"])
-        if remote.get("head_sha"):
-            task["head_sha"] = remote["head_sha"]
-        if remote.get("phase") in ("execute", "verify", "close"):
-            task["phase"] = remote["phase"]
+        branch_sha = git(room.root, "for-each-ref", "--format=%(objectname)", task["branch_ref"])
+        check((branch_sha or task["base_sha"]) == task["head_sha"],
+              "La rama de trabajo y la última revisión registrada difieren. Comprueba el SHA antes de reanudar.")
+        if remote.get("head_sha") and remote["head_sha"] != task["head_sha"]:
+            check(remote["head_sha"] in {task["base_sha"], *(d.get("parent_sha") for d in task.get("deliveries") or []),
+                                         *(d.get("parent_sha") for d in task.get("stage_checkpoints") or [])},
+                  "Paperclip registra otra revisión del encargo. Reconcilia la rama antes de reanudar.")
+        if legacy_creation:
+            task.setdefault("strategy_changes", []).append({
+                "at": int(time.time()), "sha": task["head_sha"], "from": "full_file", "to": "minimal_compact",
+                "previous_attempts": attempts, "reason": task["last_error"],
+            })
+            task.update(attempts=0, compact_retry=True, creation_stage="minimal")
+            room.event("Sistema", f"Tras {attempts} intentos truncados cambio a una versión mínima sobre `{task['head_sha'][:10]}`.",
+                       key=f"pc-minimal-{task['issue_id']}-{task['head_sha']}", engine="paperclip")
         if prev_state == "reopened":
             head_sha = task.get("head_sha") or ""
             approved_before = bool(head_sha) and any(
@@ -2023,6 +2742,7 @@ def resume_task(room, *, paperclip_client=None):
                 task["state"] = "ready"
         else:
             task["state"] = "ready"
+        task["last_error"] = ""
         task.pop("pause_reason", None)
         room.save()
         room.event("Sistema", f"Mejora `{task['issue_id']}` reanudada en fase `{task['phase']}` (`{task['head_sha'][:10]}`).", engine="paperclip")
@@ -2031,15 +2751,30 @@ def resume_task(room, *, paperclip_client=None):
 
 def rebuild_cache(room, *, paperclip_client=None):
     """Rebuild local Paperclip room cache from Paperclip API + Git branches."""
+    with _repo_lock(room.d["common"]):
+        return _rebuild_cache(room, paperclip_client)
+
+
+def _rebuild_cache(room, paperclip_client):
     pc = _pc(room)
-    pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+    pclient, _ = make_clients(room, paperclip_client=paperclip_client, inference=False)
     check(bool(pc.get("project_id")), "Falta project_id de Paperclip en la sala.")
     listing = pclient.list_issues(pc["project_id"], company_id=pc.get("company_id") or "")
     issues = listing.get("issues") or listing.get("items") or []
-    active_found = None
-    history = []
+    active_found = pc.get("active_task")
+    history = list(pc.get("history") or [])
+    known_ids = {t["issue_id"] for t in history}
+    if active_found:
+        known_ids.add(active_found["issue_id"])
     for item in issues:
-        st = (item.get("state") or "").lower()
+        metadata = item.get("metadata") or {}
+        if (not item.get("id") or item["id"] in known_ids
+                or metadata.get("room_id") not in (None, room.id)):
+            # Issue summaries cannot replace local run receipts or independent verdicts.
+            continue
+        st = (item.get("state") or item.get("status") or "").lower()
+        if st == "done":
+            st = "closed"
         branch_ref = item.get("branch_ref") or f"refs/heads/paperclip/{item.get('id')}"
         head_sha = item.get("head_sha") or item.get("base_sha") or ""
         try:
@@ -2054,7 +2789,8 @@ def rebuild_cache(room, *, paperclip_client=None):
             "title": item.get("title", ""),
             "criteria": list(item.get("criteria") or []),
             "path": item.get("path", ""),
-            "allowed_paths": [item.get("path", "")] if item.get("path") else [],
+            "allowed_paths": list(item.get("allowed_paths") or metadata.get("allowed_paths")
+                                  or ([item["path"]] if item.get("path") else [])),
             "target": (item.get("metadata") or {}).get("target") or room.status()["target"],
             "base_sha": item.get("base_sha", ""),
             "head_sha": head_sha,
@@ -2063,15 +2799,20 @@ def rebuild_cache(room, *, paperclip_client=None):
             "state": st or "ready",
             "approved_sha": item.get("approved_sha", ""),
             "active_run": None,
-            "attempts": 0,
-            "max_attempts": 2,
+            "attempts": item.get("attempts"),
+            "max_attempts": item.get("max_attempts"),
             "rejections": list(item.get("rejections") or []),
             "approvals": list(item.get("approvals") or []),
             "deliveries": list(item.get("deliveries") or []),
         }
         if st in ("closed", "cancelled"):
             history.append(rebuilt)
-        else:
+        elif not active_found:
+            # An issue summary is not the local attempt ledger, even if it says "approved".
+            # Preserve the evidence for the owner without granting a fresh retry budget.
+            rebuilt.update(state="blocked", recovery_incomplete=True,
+                           last_error="Faltan los recibos locales. Restaura la copia de la sala o cancela el encargo.")
+            turn_lease.claim_task(room, rebuilt)
             active_found = rebuilt
     pc["active_task"] = active_found
     pc["history"] = history
@@ -2089,7 +2830,7 @@ def configure_external_pairing(room, *, public_paperclip_url, channel="chatgpt-d
           "El enlace externo exige HTTPS público hacia Paperclip.")
     # Ensure Hermes remains strictly private
     validate_private_hermes_url(pc.get("hermes_url") or "http://127.0.0.1:8642")
-    pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+    pclient, _ = make_clients(room, paperclip_client=paperclip_client, inference=False)
     handshake = pclient.test_pairing_event(channel=channel, room_id=room.id)
     check(bool(handshake.get("ok")), "El evento de prueba de enlace externo no confirmó recepción.")
     pc["pairing"] = {
@@ -2264,13 +3005,33 @@ def _chat_evidence(room, request, *, include_source):
     return revision, ordered, snippets
 
 
+def _needs_pilot_integration_decision(room, task):
+    if task.get("master_approved_sha") == task["head_sha"]:
+        return False
+    used_pilot = any(run.get("executor") == "opencode" for run in (task.get("turn_history") or {}).values())
+    if not used_pilot and not room.d.get("studio_project") and not _combined(room):
+        return False
+    from .automation import delegated
+    return not delegated(room)
+
+
+def _await_integration_decision(room, task, sha):
+    task["state"] = "awaiting_integration"
+    room.save()
+    orchestrator_announce(
+        room, f"El cambio en `{task['path']}` está revisado en `{sha[:10]}`. Puedes integrarlo en `{task['target']}`.",
+        reply=task.get("last_review_event_id"), evidence={"kind": "integration_decision", "sha": sha},
+        key=f"pc-integration-decision-{sha}")
+    return {"acted": True, "integrated": False, "state": task["state"], "sha": sha}
+
+
 def orchestrator_auto_close(room, *, paperclip_client=None, test_command=None):
     """Called automatically by MASTER IA once independent review approves a delivery."""
     lock = _repo_lock(room.d["common"])
     with lock:
         pc = _pc(room)
         task = pc.get("active_task")
-        if not task or task.get("state") != "approved" or task.get("phase") != "close":
+        if room.d.get("blocked") or not task or task.get("state") != "approved" or task.get("phase") != "close":
             return {"acted": False}
         sha = task.get("approved_sha") or task.get("head_sha")
         is_large, large_reasons = assess_large_change(room, task)
@@ -2289,7 +3050,10 @@ def orchestrator_auto_close(room, *, paperclip_client=None, test_command=None):
             )
             return {"acted": True, "state": "awaiting_master_approval", "large_change_reasons": large_reasons}
 
-        # Small verified change -> MASTER IA integrates and verifies automatically!
+        if _needs_pilot_integration_decision(room, task):
+            return _await_integration_decision(room, task, sha)
+
+        # Small verified change with delegated integration.
         orchestrator_announce(
             room,
             f"@{task['reviewer']['name']} aprobó `{sha[:10]}` en `{task['path']}` y el cambio es acotado. "
@@ -2303,7 +3067,7 @@ def orchestrator_auto_close(room, *, paperclip_client=None, test_command=None):
             sha,
             paperclip_client=paperclip_client,
             test_command=test_command,
-            origin_channel="master",
+            origin_channel="master_ia",
         )
         return {"acted": True, "integration": res}
 
@@ -2319,7 +3083,8 @@ def start_chat_proposal(room, revision, event_id, *, origin_channel="master", pa
               "La propuesta ha cambiado. Consulta de nuevo el panel de proyecto.")
         check(not _active_repo_task(room)[1], "Termina la mejora activa antes de iniciar la propuesta.")
         result = submit_request(room, title=proposal["title"][:240], criteria=proposal["criteria"], path=proposal["path"],
-                                extra_paths=proposal.get("extra_paths"), work_spec=proposal.get("work_spec"),
+                                extra_paths=proposal.get("extra_paths"), create_path=bool(proposal.get("create_path")),
+                                work_spec=proposal.get("work_spec"),
                                 message_id=event_id, expected_base=revision, source_channel=origin_channel,
                                 paperclip_client=paperclip_client, hermes_client=hermes_client)
         if not result.get("duplicate"):
@@ -2434,6 +3199,13 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
         check(task is not None, "No hay una mejora activa para integrar.")
         check(task.get("approved_sha") == sha and task.get("head_sha") == sha,
               "Solo la aprobación de la última versión entregada habilita la integración.")
+        check(not task.get("recovery_incomplete"), "Falta el registro local de la revisión independiente.")
+        turn_lease.claim_task(room, task)
+        if git(room.root, "rev-parse", "--verify", task["branch_ref"]) != sha:
+            task.update(state="blocked", phase="verify", approved_sha="",
+                        last_error="La rama de trabajo cambió tras el dictamen. Presenta el nuevo SHA para revisión.")
+            room.save()
+            return {"integrated": False, "state": "blocked", "reason": task["last_error"], "sha": sha}
 
         is_large, large_reasons = assess_large_change(room, task, publish_external=publish_external)
         if is_large and task.get("master_approved_sha") != sha:
@@ -2458,6 +3230,8 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
             task["master_approved_sha"] = sha
             task["large_change_reasons"] = large_reasons
 
+        if origin_channel != "master" and _needs_pilot_integration_decision(room, task):
+            return _await_integration_decision(room, task, sha)
         if github_pr_checks_pending:
             task["state"] = "awaiting_pr_checks"
             room.save()
@@ -2469,7 +3243,9 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
             )
             return {"integrated": False, "state": "awaiting_pr_checks", "sha": sha}
 
-        pclient, _ = make_clients(room, paperclip_client=paperclip_client)
+        pclient, _ = make_clients(room, paperclip_client=paperclip_client, inference=False)
+        if not _flush_run_evidence(room, pclient):
+            return {"integrated": False, "state": "paperclip_sync_pending", "sha": sha}
         target = task["target"]
         target_ref = "refs/heads/" + target
         current_head = git(room.root, "rev-parse", target_ref)
@@ -2522,12 +3298,13 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
             if isinstance(pc.get("auto_chain"), dict):
                 pc["auto_chain"]["finishing"] = False
                 pc["auto_chain"]["active"] = False
-            room.save()
-            pclient.update_issue(
-                task["issue_id"],
+            _queue_run_evidence(
+                pc, task["issue_id"], f"reopen-{sha}",
                 {"phase": "verify", "state": "reopened", "reason": verification["reason"]},
-                idempotency_key=f"reopen:{sha}",
+                update_key=f"reopen:{sha}",
             )
+            room.save()
+            mirrored = _flush_run_evidence(room, pclient)
             emit_evidence_message(
                 room,
                 "Sistema",
@@ -2550,17 +3327,18 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
                 reply=task.get("last_review_event_id"),
                 evidence={"kind": "integration_reopen_notice", "issue_id": task["issue_id"], "file": task["path"]},
             )
-            return {"integrated": False, "reopened": True, "verification": verification, "task": task}
+            return {"integrated": False, "reopened": True, "verification": verification, "task": task,
+                    "paperclip_sync_pending": not mirrored}
 
         verified_sha = verification["target_sha"]
         task["state"] = "closed"
         task["integrated_sha"] = verified_sha
         task["integration_mode"] = verification["mode"]
         task["closed_at"] = int(time.time())
-        pclient.update_issue(
-            task["issue_id"],
+        _queue_run_evidence(
+            pc, task["issue_id"], f"close-{verified_sha}",
             {"state": "closed", "integrated_sha": verified_sha, "integration_mode": verification["mode"]},
-            idempotency_key=f"close:{verified_sha}",
+            update_key=f"close:{verified_sha}",
         )
         board = pc.get("idea_board")
         if isinstance(board, dict):
@@ -2569,6 +3347,8 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
         pc.setdefault("history", []).append(dict(task))
         pc["active_task"] = None
         room.save()
+        turn_lease.release_task(room, task)
+        mirrored = _flush_run_evidence(room, pclient)
         try:
             memory.remember_room(
                 room.store,
@@ -2621,7 +3401,8 @@ def integrate_delivery(room, sha, *, paperclip_client=None, test_command=None,
         if delivery_sha and task["implementer"]["agent_id"] != task["reviewer"]["agent_id"]:
             room.queue_github_delivery(sha=delivery_sha, base=delivery_base, target=target, task=task["issue_id"],
                                        writers=[task["implementer"]["name"]])
-        return {"integrated": True, "verification": verification, "closed_task": task}
+        return {"integrated": True, "verification": verification, "closed_task": task,
+                "paperclip_sync_pending": not mirrored}
 
 
 # --- Fase 3 & 4: Separated Status View (Available vs Participants vs Active Execution) ---
@@ -2632,13 +3413,16 @@ def status_view(room, *, config=None, files=None):
     pc = _pc(room)
     ideation_flow.reconcile_idea_board(room)
     task = pc.get("active_task")
-    available_profiles = list((pc.get("agent_map") or {}).values())
+    available_profiles = [p for p in (pc.get("agent_map") or {}).values() if not p.get("approval_required")]
     learned_profiles = list((pc.get("specialist_profiles") or {}).values())
     if config and room.engine() == "paperclip":
         local = [room.store.members[mid] for mid in room.d["members"] if mid in room.store.members]
         learned_profiles = teams.reserve_profiles(config["brief"], available_profiles, local, learned_profiles)
     participants = []
+    responsibilities = {}
     if task:
+        responsibilities = dict(define=ORCHESTRATOR_NAME, execute=task["implementer"]["name"],
+                                verify=task["reviewer"]["name"], close=ORCHESTRATOR_NAME)
         participants.append({"role": "execute", **task["implementer"]})
         participants.append({"role": "verify", **task["reviewer"]})
         for sp in task.get("specialists") or []:
@@ -2654,7 +3438,7 @@ def status_view(room, *, config=None, files=None):
             "delivery_event": task.get("last_delivery_event_id"),
             "delivery_files": ((task.get("deliveries") or [{}])[-1]).get("paths") or [],
             "state": task["state"],
-            "owner": task["implementer"]["name"] if task["phase"] == "execute" else task["reviewer"]["name"],
+            "owner": responsibilities.get(task["phase"], ORCHESTRATOR_NAME),
             "head_sha": task["head_sha"],
             "approved_sha": task.get("approved_sha", ""),
             "branch_ref": task["branch_ref"],
@@ -2664,7 +3448,7 @@ def status_view(room, *, config=None, files=None):
             "large_change_reasons": list(task.get("large_change_reasons") or []),
             "awaiting_master_approval": task.get("state") == "awaiting_master_approval",
             "rejections": len(task.get("rejections") or []),
-            "can_integrate": bool(task.get("approved_sha") and task["approved_sha"] == task["head_sha"] and task["state"] in ("approved", "awaiting_master_approval")),
+            "can_integrate": bool(task.get("approved_sha") and task["approved_sha"] == task["head_sha"] and task["state"] in ("approved", "awaiting_master_approval", "awaiting_integration")),
             "work_spec": {
                 "mode": (task.get("work_spec") or {}).get("mode", "local_ast"),
                 "risk": (task.get("work_spec") or {}).get("risk", "normal"),
@@ -2682,6 +3466,13 @@ def status_view(room, *, config=None, files=None):
         "internal_cap_disabled": True,
     }
     chat_run = pc.get("chat_run")
+    running = []
+    for phase, run in (((task or {}).get("phase"), (task or {}).get("active_run")),
+                       ("chat", chat_run), ("advice", pc.get("specialist_run"))):
+        if not run or not run.get("run_id") or run.get("state", "running") not in ("running", "started", "dispatching"):
+            continue
+        name = run.get("actor_name") or run.get("agent") or run.get("name") or responsibilities.get(phase)
+        running.append(dict(run_id=run["run_id"], name=name, phase=phase, state=run.get("state", "running")))
     ok_switch, switch_reason = room.engine_idle_check()
     step = _seed_step(room, config, files) if files and not task and room.engine() == "paperclip" else None
     if step and step["kind"] in ("choose", "prototype") and delegated(room):
@@ -2756,6 +3547,7 @@ def status_view(room, *, config=None, files=None):
     return {
         "engine": room.engine(),
         "llm_provider": room_llm_provider(room),
+        "nvidia_transport": "hermes" if room_nvidia_uses_hermes(room) else "direct",
         "can_switch_engine": ok_switch,
         "switch_block_reason": switch_reason,
         "base_url": pc.get("base_url", "http://127.0.0.1:3100"),
@@ -2766,6 +3558,9 @@ def status_view(room, *, config=None, files=None):
         "pending_approvals": list(pc.get("pending_approvals") or []),
         "available_profiles": available_profiles,
         "specialist_profiles": learned_profiles,
+        "reserve_profiles": learned_profiles,
+        "task_responsibilities": responsibilities,
+        "running_executions": running,
         "next_step": step,
         "last_delivery": ({"title": last_delivery.get("title") or "Última entrega integrada",
                            "path": last_delivery.get("path"), "event_id": last_delivery.get("last_delivery_event_id"),
@@ -2779,7 +3574,9 @@ def status_view(room, *, config=None, files=None):
         "active_execution": active_execution,
         "proposal": {k: pc["last_proposal"].get(k) for k in ("path", "title", "criteria", "revision", "based_on", "important", "detail")}
         if pc.get("last_proposal") and pc["last_proposal"].get("revision") else None,
-        "chat_run": chat_run if (chat_run and chat_run.get("state") == "running") else None,
+        "chat_run": {k: v for k, v in chat_run.items()
+                     if k not in ("compact_prompt", "route", "receipts", "diagnostic", "quota_retries")}
+        if (chat_run and chat_run.get("state") == "running") else None,
         "chat_recovering": bool(chat_run and chat_run.get("state") == "pending_recovery"),
         "team_history": list(pc.get("team_history") or [])[-20:],
         "memory": memory.summary_for_room(room.store, room.id),

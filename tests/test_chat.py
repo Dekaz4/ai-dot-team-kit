@@ -1,5 +1,6 @@
 """The providers here are test doubles. Git, SQLite and child processes are real."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import socket
 import urllib.error
@@ -46,6 +47,19 @@ class ChatTest(unittest.TestCase):
         self.db.close()
         self.db = StoreDB(self.home / "private")
         self.r = self.db.rooms[key]
+
+    def test_concurrent_spend_counts_each_turn_once_and_rolls_back_on_save_failure(self):
+        run_ids = [f"turn-{n}" for n in range(10)] * 2
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda rid: self.db.record_run_spend(rid, tokens=11, model="free"), run_ids))
+        with patch.object(self.r, "_save", side_effect=RuntimeError("interrupted")), self.assertRaises(RuntimeError):
+            self.db.record_run_spend("interrupted", tokens=3, room=self.r)
+        self.assertEqual(self.db.get_budget_summary()["tokens"], 110)
+        self.reset()
+        self.db.record_run_spend("interrupted", tokens=3, room=self.r)
+        self.db.record_run_spend(run_ids[0], tokens=11)
+        summary = self.db.get_budget_summary()
+        self.assertEqual((summary["calls"], summary["tokens"]), (11, 113))
 
     def start(self):
         self.r.start("Validar", ["Cero válido", "Rechazar negativos"], ["backend"], "api.py",

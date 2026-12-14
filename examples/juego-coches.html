@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tramo nocturno</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #10191c; color: #f3efe3; font: 16px system-ui, sans-serif }
+  main { width: min(94vw, 430px); padding: 14px 0 }
+  header, .score { display: flex; justify-content: space-between; align-items: baseline; gap: .5em }
+  h1 { font-size: 1.55rem; margin: .25em 0; letter-spacing: -.03em }
+  .score, output { font-variant-numeric: tabular-nums }
+  canvas { width: 100%; max-height: 69vh; aspect-ratio: 360 / 480; display: block; background: #172528; border: 1px solid #637873; object-fit: contain }
+  output { color: #ffda84 }
+  p { color: #c8d4cd; margin: .6em 0; font-size: .9rem }
+  button { background: #ffdc8a; color: #102324; border: 0; padding: .5em 1em; font: inherit; border-radius: 4px; cursor: pointer }
+</style>
+<main>
+  <header><h1>Tramo nocturno</h1><span>Contrarreloj</span></header>
+  <div class="score"><span>Puntos <output id="score">0</output></span><span><output id="speed">0</output> km/h</span></div>
+  <canvas width="360" height="480" tabindex="0" aria-label="Carretera con tres carriles y tráfico. Usa las flechas o WASD para conducir."></canvas>
+  <p>← → o A/D para girar. ↑ ↓ o W/S para acelerar y frenar. R reinicia.</p>
+  <button type="button" id="restart">Reiniciar</button> <span id="status" role="status">En carrera</span>
+</main>
+<script>
+"use strict";
+const canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d");
+const score = document.getElementById("score");
+const speed = document.getElementById("speed");
+const statusText = document.getElementById("status");
+const keys = new Set();
+const drivingKeys = ["arrowleft", "arrowright", "arrowup", "arrowdown", "a", "d", "w", "s"];
+const lanes = [92, 180, 268];
+const playerY = 399;
+let playerX, pace, distance, passes, nextCar, traffic, crashed, lastTime;
+
+function reset() {
+  playerX = 180;
+  pace = 90;
+  distance = passes = 0;
+  nextCar = 0.9;
+  traffic = [];
+  crashed = false;
+  lastTime = null;
+  keys.clear();
+  statusText.textContent = "En carrera";
+  draw();
+}
+
+function update(dt) {
+  const steering = Number(keys.has("arrowright") || keys.has("d")) - Number(keys.has("arrowleft") || keys.has("a"));
+  const throttle = Number(keys.has("arrowup") || keys.has("w")) - Number(keys.has("arrowdown") || keys.has("s"));
+  playerX = Math.max(61, Math.min(299, playerX + steering * 205 * dt));
+  pace = Math.min(300, Math.max(55, pace + (5 + throttle * 70) * dt));
+  distance += pace * dt;
+  nextCar -= dt;
+  if (nextCar <= 0) {
+    const lane = Math.floor(Math.random() * lanes.length);
+    traffic.push({x: lanes[lane], y: -42, paint: ["#e78962", "#9d9bd6", "#f1c96e"][lane]});
+    nextCar += Math.max(0.82, 1.48 - pace / 600);
+  }
+  for (const car of traffic) {
+    car.y += (pace + 45) * dt;
+    if (Math.abs(playerX - car.x) < 24 && Math.abs(playerY - car.y) < 41) {
+      crashed = true;
+      statusText.textContent = "Colisión. Pulsa R para volver a jugar.";
+      break;
+    }
+  }
+  while (traffic.length && traffic[0].y > canvas.height + 42) {
+    traffic.shift();
+    passes++;
+  }
+}
+
+function car(x, y, paint) {
+  ctx.fillStyle = "#10181d";
+  ctx.fillRect(x - 15, y - 16, 30, 34);
+  ctx.fillStyle = paint;
+  ctx.fillRect(x - 12, y - 22, 24, 44);
+  ctx.fillStyle = "#22373e";
+  ctx.fillRect(x - 9, y - 10, 18, 12);
+  ctx.fillStyle = "#f8efc6";
+  ctx.fillRect(x - 10, y - 21, 5, 3);
+  ctx.fillRect(x + 5, y - 21, 5, 3);
+}
+
+function draw() {
+  ctx.fillStyle = "#203b36";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#303b40";
+  ctx.fillRect(44, 0, 272, canvas.height);
+  ctx.fillStyle = "#efd894";
+  for (const x of [44, 312]) ctx.fillRect(x, 0, 4, canvas.height);
+  ctx.fillStyle = "#c5cbc4";
+  for (let y = distance % 58 - 58; y < canvas.height; y += 58) {
+    for (const x of [135, 223]) ctx.fillRect(x, y, 3, 27);
+  }
+  for (const other of traffic) car(other.x, other.y, other.paint);
+  car(playerX, playerY, "#69e8c1");
+  score.value = String(Math.floor(distance / 10) + passes * 25);
+  speed.value = String(Math.round(pace));
+  if (crashed) {
+    ctx.fillStyle = "#122126df";
+    ctx.fillRect(0, 198, 360, 80);
+    ctx.fillStyle = "#f5edcf";
+    ctx.font = "bold 28px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillText("Fin de partida", 180, 235);
+    ctx.font = "16px system-ui";
+    ctx.fillText("Pulsa R para reiniciar", 180, 259);
+  }
+}
+
+function frame(timestamp) {
+  if (lastTime !== null && !crashed) {
+    let remaining = Math.min(0.1, Math.max(0, (timestamp - lastTime) / 1000));
+    while (remaining > 0 && !crashed) {
+      const step = Math.min(remaining, 1 / 120);
+      update(step);
+      remaining -= step;
+    }
+  }
+  lastTime = timestamp;
+  draw();
+  requestAnimationFrame(frame);
+}
+window.addEventListener("keydown", event => {
+  const key = event.key.toLowerCase();
+  if (key === "r" && !event.repeat) reset();
+  if (drivingKeys.includes(key)) {
+    event.preventDefault();
+    keys.add(key);
+  }
+});
+window.addEventListener("keyup", event => keys.delete(event.key.toLowerCase()));
+window.addEventListener("blur", () => keys.clear());
+document.getElementById("restart").addEventListener("click", () => { reset(); canvas.focus(); });
+reset();
+requestAnimationFrame(frame);
+</script>
+</html>

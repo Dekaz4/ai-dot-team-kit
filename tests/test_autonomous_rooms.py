@@ -95,6 +95,24 @@ class AutonomousRoomsTests(unittest.TestCase):
         self.assertFalse(q2["duplicate"])
         self.assertNotEqual(q1["request_key"], q2["request_key"])
 
+    def test_open_order_relayed_by_dekaz_with_a_new_message_id_keeps_both_authors(self):
+        text = "Corrige el saludo #app.py"
+        master = self.room.human(text, request_id="master-1")
+        first = paperclip_engine.orchestrate_from_chat(self.room, text=text, message_id=master, request_id="master-1")
+        issue_id = first["result"]["task"]["issue_id"]
+        channel = personal_dot.Channel(self.room)
+        self.addCleanup(channel.close)
+        self.assertIn("encargar", channel.snapshot["acciones"])
+        dot_link.write(channel.inbox, {"turno": channel.turn, "accion": "encargar", "texto": text, "id": "dekaz-1"},
+                       exclusive=True)
+        channel._receive(None, channel.snapshot)
+        pc = self.room.d["paperclip"]
+        self.assertEqual(len(self.pc_srv.issues), 1)
+        self.assertEqual(pc["active_task"]["issue_id"], issue_id)
+        self.assertFalse(pc.get("pending_requests"))
+        senders = [e["author"] for e in self.room.events() if e["text"] == text]
+        self.assertEqual(senders, ["MASTER", "Dekaz"])
+
     def test_chat_accepts_reply_after_old_twenty_second_limit_without_resubmitting(self):
         agent = next(iter(self.room.d["paperclip"]["agent_map"].values()))["name"]
         message = f"@{agent} Revisa esta consulta."
@@ -270,7 +288,10 @@ class AutonomousRoomsTests(unittest.TestCase):
     def test_4_adaptive_team_pin_retire_and_idempotent_second_sync(self):
         # Inject one pinned extra profile and one unpinned surplus profile
         amap = self.room.d["paperclip"]["agent_map"]
-        self.assertTrue(3 <= len(amap) <= 5)
+        self.assertEqual(set(amap), set(self.room.state()[1]["config"]["profiles"]))
+        self.assertEqual({p["role_kind"] for p in amap.values()}, {"execute", "verify"})
+        self.assertEqual(len({p["agent_id"] for p in amap.values()}), len(amap))
+        initial = {pid: p["agent_id"] for pid, p in amap.items()}
         self.assertEqual(len({p["name"].casefold() for p in amap.values()}), len(amap))
         self.assertTrue(all(p["agent_id"] and p["avatar"] and p["role"] for p in amap.values()))
         self.assertEqual({e["author"] for e in self.room.events()
@@ -283,6 +304,8 @@ class AutonomousRoomsTests(unittest.TestCase):
 
         # Sync between tasks -> keeps custom_pinned, retires obsolete_extra!
         s1 = paperclip_engine.sync_team(self.room)
+        self.assertEqual({pid: self.room.d["paperclip"]["agent_map"][pid]["agent_id"] for pid in initial},
+                         initial)
         self.assertIn("obsolete_extra", s1["retired"])
         self.assertIn("custom_pinned", self.room.d["paperclip"]["agent_map"])
         self.assertNotIn("obsolete_extra", self.room.d["paperclip"]["agent_map"])
@@ -296,6 +319,31 @@ class AutonomousRoomsTests(unittest.TestCase):
         self.assertEqual(s2["added"], [])
         self.assertEqual(s2["retired"], [])
         self.assertEqual([p["agent_id"] for p in s2["profiles"]], [p["agent_id"] for p in s1["profiles"]])
+        self.assertIn("Responsabilidad", s2["team_markdown"])
+        self.assertIn("Límites del kit", s2["team_markdown"])
+
+    def test_team_snapshot_stays_frozen_during_corrections_and_separates_live_runs(self):
+        pc = self.room.d["paperclip"]
+        paperclip_engine.submit_request(self.room, title="Saludo", criteria=["Probar saludo"],
+                                        path="app.py", request_id="team-frozen")
+        task = pc["active_task"]
+        frozen = {key: p["agent_id"] for key, p in pc["agent_map"].items()}
+        reviewer = task["reviewer"]["agent_id"]
+        task["state"] = "review_stop"
+        pc["pending_permanent_specialists"] = [dict(skill="SQLite", reason="Verificar bloqueo")]
+        paperclip_engine.sync_team(self.room)
+        self.assertEqual(frozen, {key: p["agent_id"] for key, p in pc["agent_map"].items()})
+        self.assertEqual(task["reviewer"]["agent_id"], reviewer)
+        self.assertEqual(len(pc["pending_permanent_specialists"]), 1)
+        cfg = self.room.state()[1]["config"]
+        view = paperclip_engine.status_view(self.room, config=cfg)
+        self.assertEqual(view["running_executions"], [])
+        self.assertEqual(set(view["task_responsibilities"]), {"define", "execute", "verify", "close"})
+        self.assertEqual(view["task_responsibilities"]["verify"], task["reviewer"]["name"])
+        self.assertTrue(set(frozen).isdisjoint(p["profile_id"] for p in view["reserve_profiles"]))
+        pc["specialist_run"] = dict(run_id="consult", name="Elena")
+        self.assertEqual(paperclip_engine.status_view(self.room)["running_executions"], [
+            dict(run_id="consult", name="Elena", phase="advice", state="running")])
 
     # 5. Large changes strictly reserved to MASTER (Dekaz cannot bypass)
     def test_5_large_change_gate_reserved_strictly_to_master(self):

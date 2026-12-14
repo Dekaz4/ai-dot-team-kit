@@ -11,10 +11,13 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
-from dotchat import automation, backup, dot_link, hermes, paperclip, paperclip_engine, preview, providers, webapp
+from dotchat import automation, backup, dot_link, hermes, paperclip, paperclip_engine, preview, providers, runtime, webapp
 from dotchat.gitops import git
+from dotchat.nvidia import NvidiaNemotronClient
+from dotchat.router import NVIDIA_DEFAULT_MODEL, NVIDIA_SUPER_MODEL
 from dotchat.store import StoreDB
 from dotkit import cli as dotkit_cli
 from dotkit import validators
@@ -42,6 +45,17 @@ def _init_git_repo(repo: Path):
     run_git("add", ".")
     run_git("commit", "-m", "initial commit")
     return run_git("rev-parse", "HEAD")
+
+
+class CandidateTestFeedbackTests(unittest.TestCase):
+    def test_summary_retains_the_failing_case_and_protects_test_values(self):
+        output = "FAIL: test_display (tests.test_user.Name)\nAssertionError: 'private value' != 'private value!'"
+        failure = hermes.CandidateTestFailure("unit", {"stdout": output}, "app.py")
+        self.assertEqual(failure.test_name, "test_display")
+        self.assertIn("índice 13", failure.detail)
+        self.assertNotIn("private", str(failure))
+        numeric = hermes.CandidateTestFailure("unit", {"stdout": "AssertionError: 2 != 1"}, "app.py")
+        self.assertIn("2 != 1", numeric.detail)
 
 
 class MockHermesServer:
@@ -305,6 +319,204 @@ class PaperclipHermesAcceptanceTests(unittest.TestCase):
     def _enable_paperclip(self):
         self.room.set_engine("paperclip", {"base_url": self.pc_srv.url, "hermes_url": self.hermes_srv.url})
         paperclip_engine.sync_team(self.room)
+
+    def _restart_session(self):
+        room_id = self.room.id
+        self.db.close()
+        self.db = StoreDB(self.home)
+        self.room = self.db.rooms[room_id]
+
+    def test_nvidia_catalog_binds_chat_and_execution_before_dispatch(self):
+        worker = NvidiaNemotronClient("fixture")
+        self.room.set_engine("paperclip", {"base_url": self.pc_srv.url, "hermes_url": self.hermes_srv.url})
+        paperclip_engine.set_room_provider(self.room, "nvidia", requested_model="auto")
+        with patch.object(worker, "models", return_value=[NVIDIA_DEFAULT_MODEL]):
+            paperclip_engine.apply_pending_turn_provider(self.room, hermes_client=worker)
+            pc = self.room.d["paperclip"]
+            profile = next(p for p in pc["agent_map"].values() if p["role_kind"] == "execute")
+            text = f"@{profile['name']} hola"
+            message = self.room.human(text)
+
+            def answer(run_id, model, *args, **kwargs):
+                self.assertEqual(pc["chat_run"]["route_model"], model)
+                return {"run_id": run_id, "state": "completed", "model": model, "text": '{"text":"Hola."}'}
+
+            with patch.object(worker, "chat_completion", side_effect=answer) as chat:
+                paperclip_engine.handle_chat_message(self.room, text=text, message_id=message, max_hops=0,
+                                                     hermes_client=worker)
+                self.assertEqual([call.args[1] for call in chat.call_args_list], [NVIDIA_DEFAULT_MODEL])
+
+            task = paperclip_engine.submit_request(self.room, title="Saludo", criteria=["Editar saludo"],
+                                                  path="app.py", hermes_client=worker)["task"]
+            task["implementer"]["requested_model"] = NVIDIA_SUPER_MODEL
+            with patch.object(worker, "start_run", return_value={"state": "running"}) as start:
+                with self.assertRaisesRegex(hermes.HermesError, NVIDIA_SUPER_MODEL):
+                    paperclip_engine.run_next_turn(self.room, hermes_client=worker)
+                start.assert_not_called()
+                self.assertEqual((task["active_run"], task["attempts"]), (None, 0))
+                task["implementer"]["requested_model"] = "auto"
+                paperclip_engine.resume_task(self.room)
+                result = paperclip_engine.run_next_turn(self.room, hermes_client=worker)
+                self.assertTrue(result["running"])
+                self.assertEqual(start.call_args.args[1], NVIDIA_DEFAULT_MODEL)
+                self.assertEqual(task["active_run"]["route_model"], NVIDIA_DEFAULT_MODEL)
+                self.assertEqual(task["turn_history"][result["run_id"]]["route_model"], NVIDIA_DEFAULT_MODEL)
+
+    def test_local_nvidia_job_resolves_agent_alias_before_reserving(self):
+        self.db.set_api_key("nvidia", "fixture-team", alias="TEAM")
+        mid = self.db.member("LocalIA", "backend", "nvidia", "TEAM", NVIDIA_SUPER_MODEL)
+        self.room.attach(mid)
+        message = self.room.human("Hola")
+        with patch.object(NvidiaNemotronClient, "models", autospec=True, return_value=[NVIDIA_DEFAULT_MODEL]) as catalog:
+            with self.assertRaisesRegex(hermes.HermesError, NVIDIA_SUPER_MODEL):
+                runtime.proposal(self.room, mid=mid, reply=message)
+            self.assertIsNone(self.room.d["job"])
+            self.assertEqual(self.room.d["reserved"], 0)
+            self.db.members[mid]["model"] = "auto"
+            job = runtime.proposal(self.room, mid=mid, reply=message)
+            self.assertEqual((job["alias"], job["model"], job["model_candidates"]),
+                             ("TEAM", NVIDIA_DEFAULT_MODEL, [NVIDIA_DEFAULT_MODEL]))
+            self.assertNotIn("fixture-team", str(job))
+            self.assertTrue(all(call.args[0].api_key == "fixture-team" for call in catalog.call_args_list))
+
+    def test_two_missing_receipts_after_restart_keep_unknown_dispatch(self):
+        self._enable_paperclip()
+        paperclip_engine.submit_request(self.room, title="Saludo", criteria=["Editar saludo"], path="app.py")
+        executor = Mock(base_url=self.hermes_srv.url)
+        executor.start_run.side_effect = hermes.HermesError("timeout", "timeout")
+        first = paperclip_engine.run_next_turn(self.room, hermes_client=executor)
+        run_id = first["run_id"]
+        record = first["task"]["turn_history"][run_id]
+        self.assertEqual((record["phase"], record["provider"], record["sha"]), ("execute", "openai", self.base_sha))
+        self.assertTrue(record["budget"] and record["route_model"] and record["strategy"])
+        self._restart_session()
+        coordinator = Mock(base_url=self.pc_srv.url)
+        coordinator.get_run.side_effect = paperclip.PaperclipError("not_found", "missing")
+        executor.get_run.side_effect = hermes.HermesError("not_found", "missing")
+        changed = Mock(base_url="http://127.0.0.1:10001")
+        switched = paperclip_engine.reconcile(self.room, paperclip_client=coordinator, hermes_client=changed)
+        self.assertEqual(switched["status"], "uncertain")
+        changed.get_run.assert_not_called()
+        coordinator.get_run.assert_not_called()
+        for _ in range(2):
+            res = paperclip_engine.reconcile(self.room, paperclip_client=coordinator, hermes_client=executor)
+            self.assertEqual(res["status"], "uncertain")
+            self.assertEqual(res["task"]["active_run"]["run_id"], run_id)
+            with self.assertRaises(ValueError):
+                paperclip_engine.run_next_turn(self.room, hermes_client=executor)
+        executor.start_run.assert_called_once()
+
+    def test_checkpoint_recovers_exact_commit_after_crash_before_or_after_ref_update(self):
+        for after_publish in (False, True):
+            with self.subTest(after_publish=after_publish):
+                self._enable_paperclip()
+                opened = paperclip_engine.submit_request(self.room, title="Saludo", criteria=["Editar saludo"], path="app.py")
+                task = opened["task"]
+                self.hermes_srv.next_response = {"state": "completed", "finish_reason": "stop",
+                    "text": json.dumps({"path": "app.py", "base_sha": self.base_sha,
+                                        "edits": [{"search": "'hola '", "replace": "'Hola '"}]}),
+                    "usage": {"total_tokens": 12}}
+                real_apply = paperclip_engine.execute_patch_locally
+
+                def stop_at_boundary(*args, **kwargs):
+                    if not after_publish:
+                        persist = kwargs["checkpoint"]
+                        def before_publish(data):
+                            persist(data)
+                            raise SystemExit("simulated close")
+                        kwargs["checkpoint"] = before_publish
+                    real_apply(*args, **kwargs)
+                    raise SystemExit("simulated close")
+
+                with patch.object(paperclip_engine, "execute_patch_locally", side_effect=stop_at_boundary):
+                    with self.assertRaises(SystemExit):
+                        paperclip_engine.run_next_turn(self.room)
+                pending = self.room.d["paperclip"]["turn_receipt"]
+                expected_sha = pending["candidate"]["sha"]
+                run_id = pending["run_id"]
+                self._restart_session()
+                with patch.object(paperclip_engine, "execute_patch_locally", side_effect=AssertionError("second commit")):
+                    recovered = paperclip_engine.reconcile(self.room)
+                self.assertEqual(recovered["delivery"]["sha"], expected_sha)
+                self.assertEqual(git(self.repo, "rev-parse", task["branch_ref"]), expected_sha)
+                late = paperclip_engine.ingest_run_result(self.room, run_id, {"text": "duplicate"})
+                self.assertEqual(late["reason"], "duplicate")
+                self.assertEqual(len(recovered["task"]["deliveries"]), 1)
+                self.assertEqual(recovered["task"]["turn_history"][run_id]["state"], "applied")
+                paperclip_engine.cancel_task(self.room)
+        self.assertEqual(self.hermes_srv.run_calls, 2)
+
+    def test_prepared_turn_and_exhausted_resume_are_idempotent(self):
+        self._enable_paperclip()
+        task = paperclip_engine.submit_request(self.room, title="Saludo", criteria=["Editar saludo"], path="app.py")["task"]
+        with patch.object(paperclip_engine.memory, "build_context_bundle", side_effect=SystemExit("close")):
+            with self.assertRaises(SystemExit):
+                paperclip_engine.run_next_turn(self.room)
+        self._restart_session()
+        recovered = paperclip_engine.reconcile(self.room)
+        self.assertEqual(recovered["status"], "not_sent")
+        task = recovered["task"]
+        self.assertEqual(task["attempts"], 0)
+        task.update(state="blocked", attempts=2, last_error="Respuesta truncada")
+        self.room.save()
+        for _ in range(2):
+            self.assertEqual(paperclip_engine.resume_task(self.room)["reason"], "exhausted")
+        self.assertEqual(self.hermes_srv.run_calls, 0)
+
+    def test_legacy_truncated_creation_changes_strategy_only_once(self):
+        self._enable_paperclip()
+        task = paperclip_engine.submit_request(self.room, title="Juego", criteria=["Controles"],
+                                               path="coche.html", create_path=True)["task"]
+        task.update(state="blocked", attempts=6, max_attempts=2, last_error="Respuesta truncada por límite de salida.")
+        self.room.save()
+        self._restart_session()
+        resumed = paperclip_engine.resume_task(self.room)
+        task = resumed["task"]
+        self.assertTrue(resumed["resumed"])
+        self.assertEqual((task["creation_stage"], task["attempts"]), ("minimal", 0))
+        self.assertEqual(task["strategy_changes"][0]["previous_attempts"], 6)
+        self.assertTrue(paperclip_engine.resume_task(self.room)["duplicate"])
+        task.update(state="blocked", attempts=2)
+        self.assertEqual(paperclip_engine.resume_task(self.room)["reason"], "exhausted")
+        self.assertEqual(len(task["strategy_changes"]), 1)
+        self.assertEqual(self.hermes_srv.run_calls, 0)
+
+    def test_rate_limit_deadline_survives_restart_and_manual_resume(self):
+        self._enable_paperclip()
+        paperclip_engine.submit_request(self.room, title="Saludo", criteria=["Editar saludo"], path="app.py")
+        executor = Mock(base_url=self.hermes_srv.url)
+        limit = hermes.HermesError("quota", "Espera 120 segundos", status=429)
+        limit.retry_after = 120
+        executor.start_run.side_effect = limit
+        waiting = paperclip_engine.run_next_turn(self.room, hermes_client=executor)
+        self.assertTrue(waiting["waiting"])
+        self._restart_session()
+        self.assertEqual(paperclip_engine.resume_task(self.room)["reason"], "rate_limited")
+        second = paperclip_engine.run_next_turn(self.room, hermes_client=executor)
+        self.assertEqual(second["retry_after_until"], waiting["retry_after_until"])
+        executor.start_run.assert_called_once()
+
+    def test_delivery_is_visible_before_remote_evidence_sync_and_survives_restart(self):
+        self._enable_paperclip()
+        paperclip_engine.submit_request(self.room, title="Saludo", criteria=["Editar saludo"], path="app.py")
+        self.hermes_srv.next_response = {"state": "completed", "finish_reason": "stop",
+            "text": json.dumps({"path": "app.py", "base_sha": self.base_sha,
+                                "edits": [{"search": "'hola '", "replace": "'Hola '"}]})}
+        coordinator = paperclip_engine.make_clients(self.room)[0]
+        with patch.object(coordinator, "update_issue", side_effect=paperclip.PaperclipError("connection", "sin red")):
+            result = paperclip_engine.run_next_turn(self.room, paperclip_client=coordinator)
+        self.assertTrue(result["accepted"] and result["paperclip_sync_pending"])
+        sha = result["delivery"]["sha"]
+        self.assertTrue(any((ev.get("evidence") or {}).get("sha") == sha for ev in self.room.events(100)))
+        self._restart_session()
+        pc = self.room.d["paperclip"]
+        self.assertEqual(len(pc["run_outbox"]), 2)
+        with patch("dotchat.paperclip_engine.time.time", return_value=time.time() + 120):
+            paperclip_engine.reconcile(self.room)
+        self.assertFalse(pc["run_outbox"])
+        self.assertEqual(self.hermes_srv.run_calls, 1)
+        self.assertEqual(self.pc_srv.issues[pc["active_task"]["issue_id"]]["head_sha"], sha)
+        self.assertEqual(sum(c.get("evidence", {}).get("sha") == sha for c in self.pc_srv.comments), 1)
 
     # --- Fase 0: Backup/Restore, Engine Switch Guard & Legacy Queue Guard ---
 
@@ -663,6 +875,14 @@ class PaperclipHermesAcceptanceTests(unittest.TestCase):
         self.assertEqual(good_rev["decision"], "approve")
         self.assertEqual(good_rev["approval"]["reviewer_id"], initial_reviewer)
         self.assertEqual(good_rev["approval"]["sha"], sha_v2)
+        task = self.room.d["paperclip"]["active_task"]
+        other = git(self.repo, "commit-tree", git(self.repo, "rev-parse", sha_v2 + "^{tree}"),
+                    "-p", sha_v2, "-m", "Otro commit tras el dictamen")
+        git(self.repo, "update-ref", task["branch_ref"], other, sha_v2)
+        drift = paperclip_engine.integrate_delivery(self.room, sha_v2)
+        self.assertFalse(drift["integrated"])
+        self.assertEqual(task["approved_sha"], "")
+        self.assertEqual(git(self.repo, "rev-parse", "main"), self.base_sha)
 
     # --- Acceptance Criterion 5: Stop/Cancel + Late Revoked Result Never Touches Branch ---
 

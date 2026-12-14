@@ -1,0 +1,186 @@
+/* Relative dimensions let Chromium size the desktop to the effective zoom. */
+:root {
+  --ui-scale: .9;
+  --chat-size: 16px;
+  --code-size: 15px;
+  --avatar-size: 42px;
+  --chat-width: .42;
+  --tests-height: 30%;
+  zoom: var(--ui-scale);
+}
+html body .app-shell { width: 100%; height: 100%; }
+#appearanceMount {
+  flex: none;
+  color: #eef5ff;
+  font-variant-numeric: tabular-nums;
+}
+#appearanceMount button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: none;
+  border: 0;
+  color: inherit;
+  font-size: inherit;
+  cursor: pointer;
+  border-radius: 6px;
+}
+#appearanceMount button:hover { background-color: #ffffff10; }
+#appearanceMount button:disabled { opacity: .43; cursor: default; }
+#appearanceMount button:focus-visible,
+#appearanceMount input:focus-visible { outline: 2px solid #65adff; outline-offset: 3px; }
+#appearanceMount #appearanceButton {
+  position: relative;
+  height: 36px;
+  padding: 0 11px;
+  font-size: 14px;
+  font-weight: 550;
+  border: 1px solid #58677f;
+  border-radius: 7px;
+}
+#appearanceButton .ui-icon:first-child { width: 18px; height: 18px; }
+#appearanceMount #appearanceButton[aria-expanded="true"] {
+  border-color: #268cff;
+  box-shadow: inset 0 0 0 1px #268cff;
+  background: #172941;
+}
+#appearanceButton[aria-expanded="true"]::after {
+  content: "";
+  position: absolute;
+  z-index: 81;
+  top: calc(100% + 6px);
+  width: 11px;
+  height: 11px;
+  transform: rotate(45deg);
+  background: #111f35;
+  border-top: 1px solid #536985;
+  border-left: 1px solid #536985;
+}
+#appearancePanel {
+  position: fixed;
+  z-index: 80;
+  width: min(332px, calc(100% - 24px));
+  max-height: calc(100% - 90px);
+  overflow: auto;
+  padding: 16px 21px 10px;
+  border: 1px solid #536985;
+  border-radius: 16px;
+  background: #111f35;
+  color: #f2f6ff;
+  box-shadow: 0 16px 42px #03091952, 0 2px 6px #03091936;
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+}
+.appearance-heading, .appearance-scale, #appearancePanel footer, .scale-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.appearance-heading { gap: 12px; }
+.appearance-heading .ui-icon { width: 21px; height: 21px; }
+.appearance-heading h2 { margin: 0 auto 0 0; color: inherit; font-size: 18px; font-weight: 680; }
+#appearanceMount #appearanceClose { font-size: 23px; font-weight: 350; width: 32px; height: 32px; }
+.appearance-scale { margin: 18px 0 14px; gap: 8px; flex-wrap: wrap; }
+.scale-controls { border-radius: 8px; border: 1px solid #62728b; }
+#appearanceMount .scale-controls button { width: 32px; height: 31px; font-size: 18px; }
+#appearanceScale { min-width: 62px; text-align: center; border-inline: 1px solid #526079; line-height: 31px; }
+.appearance-field {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 7px;
+  margin: 14px 0;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+}
+.appearance-field input[type="range"] {
+  grid-column: 1 / -1;
+  appearance: none;
+  width: 100%;
+  height: 23px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  cursor: pointer;
+  accent-color: #268cff;
+}
+.appearance-field input::-webkit-slider-runnable-track {
+  height: 5px;
+  background: linear-gradient(to right, #2081ff var(--progress), #52647e var(--progress));
+  border-radius: 99px;
+}
+.appearance-field input::-webkit-slider-thumb {
+  appearance: none;
+  margin-top: -5px;
+  width: 15px;
+  height: 15px;
+  background: white;
+  border-radius: 50%;
+  box-shadow: 0 1px 5px #0004;
+}
+.appearance-field input::-moz-range-track { height: 5px; background: #52647e; }
+.appearance-field input::-moz-range-progress { height: 5px; background: #2081ff; }
+.appearance-field input::-moz-range-thumb { background: white; border: 0; }
+#appearancePanel footer { border-top: 1px solid #41516a; padding-top: 7px; flex-wrap: wrap; }
+#appearancePanel footer button { font-size: 13px; padding: 8px 4px; }
+
+#paneSplitter, #testSplitter {
+  position: relative;
+  z-index: 9;
+  min-width: 0;
+  min-height: 0;
+  background: #344967;
+  user-select: none;
+  touch-action: none;
+}
+#paneSplitter { cursor: col-resize; background: #186ff3; }
+#testSplitter { cursor: row-resize; }
+#paneSplitter::before, #testSplitter::before {
+  content: "";
+  position: absolute;
+  inset: 0 -4px;
+}
+#testSplitter::before { inset: -4px 0; }
+#paneSplitter::after, #testSplitter::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 15px;
+  height: 40px;
+  border: 1px solid #758aa7;
+  border-radius: 12px;
+  background:
+    linear-gradient(#122138 6px, transparent 6px calc(100% - 6px), #122138 calc(100% - 6px)),
+    radial-gradient(circle, #dceaff 1.35px, transparent 1.7px) center / 5px 6px repeat-y #122138;
+  box-sizing: border-box;
+  box-shadow: 0 2px 6px #05122522;
+}
+#testSplitter::after { transform: translate(-50%, -50%) rotate(90deg); }
+:is(#paneSplitter, #testSplitter):is(:hover, :focus-visible, .dragging) {
+  background: #237bff;
+  outline: none;
+}
+:is(#paneSplitter, #testSplitter):is(:hover, :focus-visible, .dragging)::after {
+  border-color: #7ab8ff;
+  box-shadow: 0 0 0 2px #237bff;
+}
+@media (max-width: 850px) {
+  #appearanceMount #appearanceButton { padding: 0 9px; gap: 6px; }
+  #appearanceButton .ui-icon:last-child { display: none; }
+}
+@media (max-width: 560px) {
+  #appearancePercent { display: none; }
+  #appearanceMount #appearanceButton { border-color: transparent; padding: 0 6px; }
+  #appearanceMount #appearancePanel { right: 12px !important; }
+}
+@media (pointer: coarse) {
+  #paneSplitter::before { inset: 0 -8px; }
+  #testSplitter::before { inset: -8px 0; }
+  #appearanceMount button { min-height: 38px; }
+}

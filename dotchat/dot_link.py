@@ -134,7 +134,8 @@ def instruction(room_id):
             'Usa mensaje "conclusión" para dejar una nota. Solo si se necesita una segunda opinión, '
             'usa preguntar "@Nombre pregunta". Solo si lo pido expresamente usa '
             'debate "@equipo pregunta" o buscar para encargar una mejora. Comprueba el resultado con estado. '
-            'Cuando el usuario pida un cambio concreto, usa encargar "#archivo objetivo autorizado". '
+            'Para un proyecto independiente usa encargar "Crea una aplicación de facturas" con el objetivo real. '
+            'Para un cambio en este repositorio usa encargar "#archivo objetivo autorizado". '
             'El equipo ejecuta, revisa, corrige e integra los cambios acotados con la delegación existente. '
             'Consulta estado para comprobar responsable, siguiente acción y cierre o bloqueo; continúa la tarea '
             'sin pedir otro sigue. preguntar solo obtiene una opinión. '
@@ -190,6 +191,48 @@ def _version(link):
         return hashlib.sha256(row[0].encode("utf8")).hexdigest()
 
 
+def studio_local(room, text, message, request_id):
+    from . import studio_commands, studio_handoff, studio_instructions, studio_launch, studio_projects
+    action = studio_commands.command(text)
+    if action == "status":
+        studio_commands.status(room, text, message, "dekaz")
+        return {"resultado": room.events(1)[0]["text"], "studio": studio_commands.projection(room)}
+    if action:
+        check(action != "finish", "Abre Dot Chat para iniciar la revisión final con el equipo.")
+        outcome = studio_commands.once(room, message, action, lambda: studio_commands.control(
+            room, action, actor="Dekaz", launch=studio_launch.run))
+        return {"resultado": outcome.get("detail", "Consulta estado."), "studio": studio_commands.projection(room)}
+    if studio_commands.next_milestone(room, text):
+        ticket = studio_launch.request(room, message, "dekaz")
+        state = studio_launch.run(room, ticket) if ticket else None
+        detail = (state or {}).get("text") or studio_launch.projection(room).get("detail") or "Consulta el estado del encargo."
+        return {"resultado": detail, "studio": studio_commands.projection(room)}
+    project = studio_projects.handle_request(room, text, message_id=message, request_id=request_id, origin_channel="dekaz")
+    if not project:
+        from . import master_orchestrator
+        if master_orchestrator.check_commit_target(room, text, message):
+            return {"resultado": room.events(1)[0]["text"], "studio": studio_commands.projection(room)}
+        check(studio_instructions.available(room, text, message), "La sala tiene otro encargo o decisión pendiente.")
+        if studio_handoff.can_start(room):
+            ticket = studio_launch.request(room, message, "dekaz", interpret=True)
+            answer = studio_launch.run(room, ticket) if ticket else None
+        else:
+            answer = studio_instructions.respond(room, text=text, message_id=message,
+                                                request_id=request_id, origin_channel="dekaz")
+        detail = ((answer or {}).get("text") or studio_launch.projection(room).get("detail")
+                  or "Consulta el resultado del turno en esta sala.")
+        return {"resultado": detail, "studio": studio_commands.projection(room)}
+    if project["action"] in ("project_created", "project_reused") and project.get("message_id"):
+        target = room.store.rooms[project["room_id"]]
+        if project["action"] == "project_created" or target is room:
+            ticket = studio_launch.request(target, project["message_id"], "dekaz")
+            result = studio_launch.run(target, ticket) if ticket else None
+            detail = (result or {}).get("text") or studio_launch.projection(target).get("detail")
+            if detail:
+                return {"resultado": detail, "studio": project, "studio_launch": studio_launch.projection(target)}
+    return {"resultado": project["text"], "studio": project, "llamadas_api": 0}
+
+
 def _coordinate(link, text, *, request_id=""):
     """Own the existing store lock and drive one explicit task without a desktop or server."""
     from .personal_dot import Channel
@@ -204,7 +247,17 @@ def _coordinate(link, text, *, request_id=""):
         room = db.rooms.get(link["id"])
         check(room and registered(room) == link, "Este canal ya no está habilitado.")
         if room.engine() == "paperclip":
+            from . import studio_commands, studio_launch, studio_projects
+            studio_launch.recover(room)
+            if (studio_projects.matches_request(room, text, "dekaz") or studio_commands.command(text)
+                    or studio_commands.next_milestone(room, text)
+                    or request_id and studio_projects.has_receipt(room, request_id, "dekaz")):
+                msg_id = room.dekaz_message(text, request_id=request_id or None, dot_request=True)
+                return studio_local(room, text, msg_id, request_id or None)
             m_file = re.search(r"#([^\s#]+)", text)
+            if not m_file and automation.delegated(room):
+                msg_id = room.dekaz_message(text, request_id=request_id or None, dot_request=True)
+                return studio_local(room, text, msg_id, request_id or None)
             check(m_file, "Indica el archivo autorizado con #ruta en el encargo para Paperclip.")
             target_path = m_file.group(1)
             goal = re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
@@ -291,11 +344,15 @@ def run(action, text="", room_id=None, *, request_id=""):
             saved = read(receipt, 131072)
             if saved.get("generation") == link["generation"] and saved.get("version") == _version(link):
                 state = dict(saved["snapshot"], acciones=[])
-        keys = ("revision", "opciones", "ocupado", "pausa", "acciones", "resultado", "tarea", "flujo", "motor", "paperclip")
+        keys = ("revision", "opciones", "ocupado", "pausa", "acciones", "resultado", "tarea", "flujo", "motor",
+                "paperclip", "studio", "controles", "destinos")
         meta.update({k: state[k] for k in keys if k in state})
         return dict(meta, canal_activo=True, conectado=connected, nota_pendiente=(path / "nota.json").exists(),
                     mensajes=state.get("mensajes", [])[-5:])
-    check(not meta["pausa"] and not state.get("pausa"), "La sala está en pausa.")
+    from . import studio_commands
+    command = studio_commands.command(text) if action == "encargar" else None
+    control = command in state.get("controles", []) if state else command in ("status", "resume", "cancel")
+    check(control or not meta["pausa"] and not state.get("pausa"), "La sala está en pausa.")
     if action == "revisar":
         from .quiet_review import inspect_local
         return inspect_local(link["root"], text, target=link["target"])
@@ -307,9 +364,9 @@ def run(action, text="", room_id=None, *, request_id=""):
         return _ask_once(link, note_text(text))
     if action == "encargar" and not state:
         return _coordinate(link, note_text(text), request_id=request_id)
-    if action == "encargar" and state and "encargar" not in state["acciones"] and "buscar" in state["acciones"]:
+    if not control and action == "encargar" and state and "encargar" not in state["acciones"] and "buscar" in state["acciones"]:
         raise ValueError("La sesión abierta usa la versión anterior del canal. Reabre Dot Chat una vez para cargar el encargo automático.")
-    check(action in ("preguntar", "debate", "buscar", "encargar") and state and action in state["acciones"],
+    check(action in ("preguntar", "debate", "buscar", "encargar") and state and (control or action in state["acciones"]),
           "Los agentes no están disponibles. Puedes revisar el código local o dejar una nota.")
     if action == "buscar":
         check(not text, "Buscar no admite instrucciones adicionales.")

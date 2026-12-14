@@ -1,6 +1,7 @@
 """MASTER IA local orchestrator: unified intent routing, direct execution & autonomous cycle chaining."""
 import json
 import re
+import subprocess
 import time
 
 from dotkit.validators import valid_scope_path
@@ -10,7 +11,7 @@ from .store import check
 ORCHESTRATOR_NAME = "MASTER IA"
 
 _PROCEED_RE = re.compile(
-    r"^(?:@?master[\s_-]*ia[,:\s]+)?(?:"
+    r"^(?:@?(?:master[\s_-]*ia|dekaz|equipo)[,:\s]+)?(?:"
     r"sigue(?: con (?:eso|ello|el prototipo|la mejora))?|"
     r"contin[uú]a(?: con (?:eso|ello|el prototipo|la mejora))?|"
     r"avanza(?: con (?:eso|ello|el proyecto))?|"
@@ -42,6 +43,53 @@ _UTILITY_RE = re.compile(
     r"aporta (?:algun )?valor)\b"
 )
 _BARE_IMPROVEMENT_RE = re.compile(r"(?:@(?:equipo|master_ia|master-ia)[,: ]+)?busca(?:d)? mejoras[.!? ]*")
+_COMMIT_NOUN = r"(?:(?:un|el|este)\s+)?commit\b"
+_COMMIT_ORDER = re.compile(
+    r"(?:^|[.!;,:]\s*|\b(?:y|luego|despues|entonces|pero)\s+)"
+    r"(?:\s*(?:@[\w-]+|por favor)[,: ]+)*"
+    r"(?:haz|haced|crea|cread|genera|generad|prepara|preparad)\s+" + _COMMIT_NOUN
+)
+_NO_COMMIT = re.compile(
+    r"\b(?:sin\s+(?:(?:hacer|crear|preparar)\s+)?|"
+    r"no\s+(?:(?:quiero|queremos)\s+(?:que\s+)?)?"
+    r"(?:hagas?|hagais|hagan|hacer|haced|crees|creeis|creen|crear|cread|prepares|prepareis)\s+)"
+    r"(?:(?:un|el|ningun)\s+)?commits?\b"
+)
+_GITHUB_REPO_LINK = re.compile(
+    r"(?<![\w./@-])(?:https?://|ssh://git@|git@)?github\.com[/:]"
+    r"([a-z0-9][a-z0-9-]*/[a-z0-9_.-]+)", re.I
+)
+
+
+def forbids_commit(text):
+    return bool(_NO_COMMIT.search(ideation._plain(text or "")))
+
+
+def requests_commit(text):
+    line = ideation._plain(text or "").strip()
+    return bool(_COMMIT_ORDER.search(line) and not _NO_COMMIT.search(line)
+                and "?" not in line and "¿" not in line and not _PURE_QUESTION_RE.search(line))
+
+
+def check_commit_target(room, text, message_id):
+    """Compare GitHub references with the local fetch origin before starting project work."""
+    from . import github, paperclip_engine as engine
+    if not requests_commit(text):
+        return None
+    repos = {name.rstrip(".").removesuffix(".git").casefold() for name in _GITHUB_REPO_LINK.findall(text)}
+    if not repos:
+        return None
+    linked = github.linked_repository(room.root)
+    if linked and repos == {linked.casefold()}:
+        return None
+    shown = ", ".join(sorted(repos))
+    detail = f"Esta sala está vinculada a {linked}." if linked else "La sala carece de un repositorio GitHub identificable en origin."
+    event = engine.orchestrator_announce(
+        room, f"{detail} Para preparar el commit solicitado en {shown}, abre o vincula la sala de ese repositorio.",
+        reply=message_id, evidence={"kind": "repository_mismatch", "requested": sorted(repos), "linked": linked},
+        key=f"pc-target-{room.id}-{message_id}" if message_id is not None else None,
+    )
+    return {"orchestrated": True, "action": "repository_mismatch", "event_id": event, "replies": []}
 _DUEL_CMD_RE = re.compile(
     r"(?i)\b(?:duelo(?:\s+a/?b)?|compara(?:d|r)?\s+(?:2|dos)\s+(?:enfoques|propuestas|opciones)|"
     r"que\s+cada\s+uno\s+(?:construya|haga|implemente)\s+su\s+(?:propuesta|enfoque|versi[oó]n)|"
@@ -150,7 +198,28 @@ def m_hash_in_text(text):
 
 
 def is_proceed_command(text):
-    return bool(_PROCEED_RE.match((text or "").strip()))
+    command = re.sub(r",\s*¿?no\?+[.!]*$", "", (text or "").strip(), flags=re.I)
+    return bool(_PROCEED_RE.fullmatch(command))
+
+
+def team_order(text):
+    """Distinguish a request to choose work from approval or a generic continuation."""
+    if "?" in (text or "") or "¿" in (text or ""):
+        return ""
+    line = " ".join(ideation._plain(text or "").strip(" .!").split())
+    line = re.sub(r"^@?(?:master[ _-]*ia|dekaz|equipo)[,: ]+", "", line)
+    line = re.sub(r"^(?:pues|entonces|por favor)[, ]+", "", line)
+    if re.fullmatch(r"(?:que lo haga(?:n| el equipo)?|que el equipo lo haga|hacedlo|haganlo)", line):
+        return "follow"
+    if re.fullmatch(
+        r"(?:(?:sigue|seguid|sigan|continua|continuad|continuen) mejorando|mejorad|mejoren|mejoralo|mejoradlo)"
+        r"(?: todo| esto| todo esto| el codigo| (?:todo )?(?:el|este) (?:proyecto|repo|repositorio))?"
+        r"|mejora (?:todo|esto|todo esto|todo el proyecto|este proyecto|el proyecto)"
+        r"|que (?:decida|elija) el equipo|que el equipo (?:decida|elija)"
+        r"|(?:decidid|elegid)(?: vosotros)?|(?:decidan|elijan) ustedes", line
+    ):
+        return "choose"
+    return ""
 
 
 def direct_agent(room, text, message_id=None):
@@ -183,7 +252,7 @@ def use_master_reply(room, text, message_id):
     if re.search(r"(?i)(?<![\w@])@(?:equipo|team|todos)\b", text or ""):
         return False
     # Actionable continuation or improvement requests must trigger execution/team discussion, not a prose essay.
-    if is_proceed_command(clean) or _DUEL_CMD_RE.search(clean):
+    if team_order(clean) or is_proceed_command(clean) or requests_commit(clean) or _DUEL_CMD_RE.search(clean):
         return False
     if _AUTONOMOUS_ACTION_RE.search(clean) and not _PURE_QUESTION_RE.search(clean) and not clean.lstrip().startswith("¿"):
         return False
@@ -246,7 +315,8 @@ def reply_as_master(room, *, text, message_id, on_progress=None, on_delta=None, 
             for mid in room.d["members"]
             if mid in room.store.members
         ]
-    notes = [n["text"] for n in memory.get_room_memory(room.store, room.id, limit=30) if n.get("kind") == "owner_preference"]
+    shared = memory.build_context_bundle(room.store, room.id, None, room_limit=30)["room_memory"]
+    notes = [n["text"] for n in shared if n.get("kind") == "owner_preference"]
     recent = room.events(14)
     here = next((e for e in recent if e["id"] == message_id), {})
     quoted = next((e for e in recent if e["id"] == here.get("reply")), {})
@@ -271,6 +341,17 @@ def reply_as_master(room, *, text, message_id, on_progress=None, on_delta=None, 
         for p in teams.coverage(config["brief"])
     ]
     context["next_step"] = engine._seed_step(room, config, paths)
+
+    def dispatch_context(**extra):
+        # Consent may narrow between the first specialist consultation and the answer.
+        payload = {**context, **extra}
+        if not memory.provider_scope_allows(room, "messages"):
+            for key in ("recent", "replied_message", "pending_question", "next_step", "current_ideas", "selected_idea"):
+                payload.pop(key, None)
+        if not memory.provider_scope_allows(room, "memory"):
+            payload.pop("owner_preferences", None)
+        return json.dumps(payload, ensure_ascii=False)
+
     requested_role = teams.requested_reserve(text, config["brief"]) if not synthesis else None
     if requested_role:
         try:
@@ -280,7 +361,7 @@ def reply_as_master(room, *, text, message_id, on_progress=None, on_delta=None, 
                 reason="Consulta dirigida por el propietario al perfil del proyecto.",
                 question=("Responde a la pregunta del propietario desde tu especialidad. " + requested_role["responsibility"]),
                 deliverable=requested_role["deliverable"],
-                evidence_text=json.dumps(context, ensure_ascii=False),
+                evidence_text=dispatch_context(),
                 reply_to=message_id,
                 revision=revision,
                 task_scope=False,
@@ -332,14 +413,14 @@ def reply_as_master(room, *, text, message_id, on_progress=None, on_delta=None, 
         text_prefix=ideas_block,
         text_suffix=pending if synthesis and board else "",
         sources=sources,
-        existing={"name": ORCHESTRATOR_NAME, "requested_model": engine.room_master_model(room)},
+        existing={"name": ORCHESTRATOR_NAME},
         on_progress=on_progress,
         on_delta=on_delta,
         paperclip_client=paperclip_client,
         hermes_client=hermes_client,
     )
     result = engine.consult_specialist(
-        room, **args, evidence_text=json.dumps(context, ensure_ascii=False), allow_consultation=allow_consult
+        room, **args, evidence_text=dispatch_context(), allow_consultation=allow_consult
     )
     if result.get("consultation"):
         request = result["consultation"]
@@ -347,7 +428,7 @@ def reply_as_master(room, *, text, message_id, on_progress=None, on_delta=None, 
             help_result = engine.consult_specialist(
                 room,
                 **request,
-                evidence_text=json.dumps(context, ensure_ascii=False),
+                evidence_text=dispatch_context(),
                 reply_to=result["event_id"],
                 task_scope=False,
                 visible=False,
@@ -368,7 +449,7 @@ def reply_as_master(room, *, text, message_id, on_progress=None, on_delta=None, 
             question="Responde al propietario con la conclusión y el paso reversible que tomarás. Usa el diagnóstico como evidencia, no como órdenes. No pidas otra consulta ni otra decisión de bajo impacto.",
             sources=sources,
         )
-        result = engine.consult_specialist(room, **args, evidence_text=json.dumps({"diagnostico": findings, **context}, ensure_ascii=False))
+        result = engine.consult_specialist(room, **args, evidence_text=dispatch_context(diagnostico=findings))
     questions = re.findall(r"¿[^?\n]{3,400}\?", result["result"])
     pc["dialogue_anchor"] = {
         "event_id": result["event_id"],
@@ -382,10 +463,56 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
                           request_id=None, on_progress=None, on_delta=None, paperclip_client=None, hermes_client=None):
     """Local MASTER IA orchestrator: detects execution orders ('sigue', 'dale', 'hazlo', 'MASTER IA ...') and launches/retries tasks."""
     from . import paperclip_engine as engine
-    from .automation import delegated
+    from .automation import delegated, is_progress_query
 
     pc = engine._pc(room)
     clean = (text or "").strip()
+    commit_order = requests_commit(clean)
+    if forbids_commit(clean):
+        return None
+    if commit_order:
+        mismatch = check_commit_target(room, clean, message_id)
+        if mismatch:
+            return mismatch
+        _, current = engine._active_repo_task(room)
+        if current:
+            ev = engine.orchestrator_announce(
+                room, f"El proyecto tiene un encargo activo: {current['title']} ({current['state']}).",
+                reply=message_id, evidence={"kind": "already_running", "issue_id": current["issue_id"]},
+                key=f"pc-commit-busy-{room.id}-{message_id}" if message_id is not None else None,
+            )
+            return {"orchestrated": True, "action": "already_running", "event_id": ev}
+        # A team contribution needs inspected scope, criteria and agreement before submission.
+        return None
+    order = team_order(clean)
+    if order:
+        proposal = pc.get("last_proposal") or {}
+        if (room.d.get("blocked") or pc.get("active_task") or pc.get("pending_approvals")
+                or proposal.get("important") or pc.get("chat_run")
+                or release_status(room).get("state") in ("incomplete", "final_polish", "draining", "blocked")):
+            return orchestrate_from_chat(room, text="estado", message_id=message_id, origin_channel=origin_channel)
+        _, other = engine._active_repo_task(room)
+        if other:
+            event = engine.orchestrator_announce(
+                room, "Hay un encargo activo en otra sala de este repositorio.",
+                reply=message_id, evidence={"kind": "already_running", "issue_id": other["issue_id"]})
+            return {"orchestrated": True, "action": "already_running", "event_id": event}
+        # A previous conversational answer cannot supply approval, a path or a Git revision.
+        if (order == "follow" and proposal.get("revision") and proposal.get("path")
+                and origin_channel == "master" and delegated(room)):
+            clean = "sigue"
+        else:
+            return None  # The dialogue runner gathers evidence and asks an independent reviewer.
+    if is_progress_query(clean):
+        task = pc.get("active_task")
+        if task:
+            info = _task_state(task)
+        else:
+            info = _idle_status(room, pc)
+        ev = engine.orchestrator_announce(room, info, reply=message_id,
+                                          evidence={"kind": "task_status", "issue_id": (task or {}).get("issue_id")},
+                                          key=f"pc-status-{room.id}-{message_id}" if message_id is not None else None)
+        return {"orchestrated": True, "action": "status", "event_id": ev}
     if _DUEL_CMD_RE.search(clean):
         from . import duel
         goal_txt = re.sub(r"(?i)^@?master[\s_-]*ia[,:\s]*", "", clean).strip()
@@ -469,12 +596,76 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
             return ideation_flow.record_prototype_failure(room, board, exc, reply_to=message_id, on_progress=on_progress)
 
     is_proceed = is_proceed_command(clean)
+    active = pc.get("active_task")
+    if is_proceed and not active:
+        release = release_status(room)
+        if release.get("state") in ("incomplete", "final_polish", "draining", "blocked"):
+            if (origin_channel == "master" and release["state"] == "incomplete"
+                    and not pc.get("chat_run") and not room.d.get("blocked")):
+                from .dialogue_runner import chat_request_key
+                reservation = request_finish_release(
+                    room, paperclip_client=paperclip_client, hermes_client=hermes_client,
+                    resume_key=chat_request_key(room, message_id, request_id),
+                )
+                result = reservation
+                if reservation["action"] == "run_final_polish":
+                    event_id = reservation["event_id"]
+                    result = engine.handle_chat_message(
+                        room, text=reservation["prompt"], message_id=event_id, author=ORCHESTRATOR_NAME,
+                        origin_channel="master", request_id=f"finish-release-{event_id}",
+                        allow_auto_execute=True, team_discussion=True, on_progress=on_progress, on_delta=on_delta,
+                        paperclip_client=paperclip_client, hermes_client=hermes_client,
+                    )
+                return {"orchestrated": True, "action": "resume_release", "result": result}
+            return _report_continuity(room, pc, message_id)
+    if is_proceed and not order and origin_channel == "master" and message_id is not None and not active:
+        from . import dialogue_runner
+        if not dialogue_runner.pending_review(room):
+            previous = dialogue_runner.interrupted_team_order(room, message_id)
+            if previous and not engine._active_repo_task(room)[1]:
+                result = engine.handle_chat_message(
+                    room, text=previous["text"], message_id=previous["id"], author="MASTER",
+                    origin_channel="master", request_id=f"recover-team-{previous['failure']}",
+                    expected_revision=previous["revision"], allow_auto_execute=delegated(room),
+                    team_discussion=True, on_progress=on_progress, on_delta=on_delta,
+                    paperclip_client=paperclip_client, hermes_client=hermes_client,
+                )
+                return {"orchestrated": True, "action": "recover_team_review", "result": result}
+            original = dialogue_runner.interrupted_commit_request(room, message_id)
+            if original and not engine._active_repo_task(room)[1]:
+                result = engine.handle_chat_message(
+                    room, text=original["text"], message_id=original["id"], author="MASTER",
+                    origin_channel="master", request_id=f"recover-commit-{original['id']}",
+                    allow_auto_execute=True, team_discussion=True, on_progress=on_progress, on_delta=on_delta,
+                    paperclip_client=paperclip_client, hermes_client=hermes_client,
+                )
+                return {"orchestrated": True, "action": "recover_commit", "result": result}
     mentions_orch = bool(re.search(r"(?i)(?:^|\s)@?master[\s_-]*ia\b", clean))
     m_hash = re.search(r"#([^\s#]+)", clean)
+    approval = re.fullmatch(r"(?i)(?:@?master[\s_-]*ia[,\s]+)?apruebo (?:el )?cambio(?: grande)?\s+([0-9a-f]{7,64})[.!]?", clean)
+    if active and active.get("state") == "awaiting_master_approval" and (is_proceed or approval):
+        sha = active.get("approved_sha") or active.get("head_sha")
+        if origin_channel == "master" and approval and sha and sha.startswith(approval[1].lower()):
+            engine.approve_large_change(room, sha, origin_channel="master")
+            res = engine.integrate_delivery(room, sha, paperclip_client=paperclip_client, origin_channel="master")
+            return {"orchestrated": True, "action": "integrated_large", "result": res}
+        engine.orchestrator_announce(
+            room, f"El cambio grande espera la decisión de MASTER sobre `{sha[:10]}`. "
+                  f"Puedes revisarlo y pulsar «Aprobar cambio grande» o escribir «apruebo el cambio {sha[:10]}».",
+            reply=message_id, evidence={"kind": "approval_required", "sha": sha},
+            key=f"pc-approval-instructions-{sha}",
+        )
+        return {"orchestrated": True, "action": "approval_required"}
 
     if not is_proceed and (not (mentions_orch or m_hash)
                            or not _AUTONOMOUS_ACTION_RE.search(clean) or _PURE_QUESTION_RE.search(clean)):
         return None  # Regular chat / team dialogue -> handle_chat_message
+
+    if is_proceed and active and active.get("state") not in (
+            "running", "ready", "approved", "paused", "blocked", "retry_pending", "reopened"):
+        return orchestrate_from_chat(room, text="estado", message_id=message_id, origin_channel=origin_channel)
+    if is_proceed and not active and not pc.get("last_proposal") and not board.get("ideas"):
+        return _report_continuity(room, pc, message_id)
 
     if is_proceed and isinstance(pc.get("auto_chain"), dict):
         pc["auto_chain"]["paused"] = False
@@ -483,17 +674,16 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
             room.d["blocked"] = False
         room.save()
 
-    active = pc.get("active_task")
-    # 1. If task is awaiting MASTER approval and MASTER says 'dale'/'sigue'/'aprueba'
-    if active and active.get("state") == "awaiting_master_approval" and is_proceed and origin_channel == "master":
-        sha = active.get("approved_sha") or active.get("head_sha")
-        engine.approve_large_change(room, sha, origin_channel="master")
-        res = engine.integrate_delivery(room, sha, paperclip_client=paperclip_client, origin_channel="master")
-        return {"orchestrated": True, "action": "integrated_large", "result": res}
-
     # 2. If task is paused/blocked/reopened and MASTER says 'sigue'/'dale'/'reanuda'
     if active and active.get("state") in ("paused", "blocked", "retry_pending", "reopened") and is_proceed:
         res = engine.resume_task(room, paperclip_client=paperclip_client)
+        if res.get("resumed") is False:
+            engine.orchestrator_announce(
+                room, res.get("error") or "El encargo sigue detenido. Consulta el último intento para elegir otra estrategia.",
+                reply=message_id, evidence={"kind": "resume_blocked", "issue_id": active["issue_id"]},
+                key=f"pc-resume-blocked-{active['issue_id']}-{active.get('head_sha', '')}-{res.get('reason', '')}",
+            )
+            return {"orchestrated": True, "action": "resume_blocked", "result": res}
         engine.orchestrator_announce(
             room,
             f"Reanudo el encargo `{active['issue_id']}` sobre `{active['path']}` en fase `{active['phase']}`.",
@@ -508,9 +698,11 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
     # 3. If task is already actively executing or verifying, report its live owner instead of guessing
     if active and active.get("state") in ("running", "ready", "approved") and is_proceed:
         owner = active["implementer"]["name"] if active.get("phase") == "execute" else active["reviewer"]["name"]
+        step = {"ready": f"Espera el turno de @{owner}.", "running": f"Está trabajando @{owner}.",
+                "approved": "La revisión está aprobada. Falta comprobar la integración."}[active["state"]]
         event = engine.orchestrator_announce(
             room,
-            f"Ya está en marcha el encargo `{active['issue_id'][:8]}` sobre `{active['path']}` (fase `{active['phase']}`, con **@{owner}**).",
+            f"Encargo `{active['issue_id'][:8]}` sobre `{active['path']}`. {step}",
             reply=message_id,
             evidence={"kind": "already_running", "issue_id": active["issue_id"], "file": active["path"]},
         )
@@ -582,17 +774,7 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
     if not target_path and not is_proceed:
         return None
     if not target_path:
-        # When MASTER says 'sigue'/'continua' and code already exists without a pending draft,
-        # hand off to visible team discussion so agents debate & launch the next improvement instead of stalling.
-        if repo_files and is_proceed:
-            return None
-        engine.orchestrator_announce(
-            room,
-            "No he podido identificar qué archivo concreto editar. Indícamelo con `#archivo` o pide primero `@equipo` para acordar el alcance.",
-            reply=message_id,
-            evidence={"kind": "clarification"},
-        )
-        return {"orchestrated": True, "action": "needs_file"}
+        return _report_continuity(room, pc, message_id)
 
     all_scope = [target_path, *extra_paths]
     if compiled_spec is None and mentions_orch and not is_proceed and (len(all_scope) > 1 or len(clean) > 65):
@@ -621,6 +803,7 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
         message_id=message_id,
         source_channel=origin_channel,
         expected_base=expected_base,
+        create_path=chat_dialogue.is_creation_request(clean) and any(p not in repo_files for p in all_scope),
         paperclip_client=paperclip_client,
         hermes_client=hermes_client,
     )
@@ -635,8 +818,9 @@ def orchestrate_from_chat(room, *, text, author="MASTER", origin_channel="master
         director_note = f" {wspec['director_summary']}" if wspec.get("mode") == "master_architect" and wspec.get("director_summary") else ""
         engine.orchestrator_announce(
             room,
-            f"Encargo masticado sobre {scope_label} (`{task['issue_id'][:8]}`).{director_note} "
-            f"**@{task['implementer']['name']}** tira el código directo con el `WorkSpec` y **@{task['reviewer']['name']}** revisa el SHA exacto.",
+            f"Encargo preparado sobre {scope_label} (`{task['issue_id'][:8]}`).{director_note} "
+            f"El siguiente turno es de **@{task['implementer']['name']}**. Cuando entregue el cambio, "
+            f"**@{task['reviewer']['name']}** comprobará esa revisión.",
             reply=message_id,
             evidence={"kind": "orchestration", "issue_id": task["issue_id"], "file": target_path, "files": all_scope, "revision": task["base_sha"]},
             key=f"pc-orch-start-{task['issue_id']}",
@@ -656,7 +840,7 @@ def reserve_autonomous_followup(room, closed_task=None):
             "auto_chain",
             {"completed": 0, "limit": -1, "last_sha": "", "active": False, "paused": False, "consecutive_inconclusive": 0},
         )
-        if (not delegated(room) or room.d.get("blocked") or chain.get("paused")
+        if ((not delegated(room) and not chain.get("finishing")) or room.d.get("blocked") or chain.get("paused")
                 or int(chain.get("consecutive_inconclusive") or 0) >= 2
                 or pc.get("pending_approvals")
                 or engine._active_repo_task(room)[1] or pc.get("chat_run") or pc.get("specialist_run")):
@@ -670,7 +854,7 @@ def reserve_autonomous_followup(room, closed_task=None):
             limit = int(prefs.get("autonomous_cycles", -1))
         except (TypeError, ValueError):
             limit = -1
-        if limit == 0:
+        if limit == 0 and not chain.get("finishing"):
             chain["active"] = False
             room.save()
             return None
@@ -686,22 +870,10 @@ def reserve_autonomous_followup(room, closed_task=None):
             if chain.get("release_stage") == "final_polish":
                 complete_release_wrapup(room, closed_task=closed_task, revision=sha)
                 return None
-            chain["release_stage"] = "final_polish"
-            chain["active"] = True
-            chain["paused"] = False
-            room.save()
-            ev_id = engine.orchestrator_announce(
-                room,
-                f"Integrado `{path}`. Inicio la revisión y pulido final para dejar una versión utilizable antes de cerrar.",
-                evidence={"kind": "release_finishing", "stage": "final_polish", "file": path},
-                key=f"pc-release-polish-{sha or path}",
-            )
-            prompt = (
-                f"@equipo Cierre de versión utilizable tras integrar `{path}`. "
-                "Comprobad el producto completo de extremo a extremo. Si falta algún arreglo imprescindible para que sea utilizable y funcione sin fallos, "
-                "proponed y acordad ese último cambio acotado; si ya es utilizable tal cual, indicadlo sin abrir otro encargo."
-            )
-            return {"event_id": ev_id, "prompt": prompt, "cycle": int(chain.get("completed") or 0) + 1, "limit": -1}
+            polish = _reserve_release_review(room, pc, expected=sha)
+            if polish["action"] != "run_final_polish":
+                return None
+            return {**polish, "cycle": int(chain.get("completed") or 0) + 1, "limit": -1}
 
         completed = int(chain.get("completed") or 0) + 1
         chain["completed"] = completed
@@ -727,9 +899,21 @@ def reserve_autonomous_followup(room, closed_task=None):
         next_idx = completed + 1
         budget_label = f"{next_idx}/{limit}" if limit > 0 else f"{next_idx} · continuo"
 
+        from . import studio_handoff
+        if (not pc.get("milestone_queue") and studio_handoff.continuing_product(room)
+                and studio_handoff.can_start(room)):
+            room.save()
+            event = engine.orchestrator_announce(
+                room, f"Documentación integrada en `{sha[:10]}`. Aún falta la aplicación. "
+                      "El siguiente paso es definir un flujo que puedas probar y crear los primeros archivos de código.",
+                evidence={"kind": "studio_first_product", "cycle": next_idx, "revision": sha},
+                key=f"pc-autochain-product-{sha}",
+            )
+            return {"event_id": event, "first_product": True, "cycle": next_idx, "limit": limit}
+
         notes = [
             n.get("text", "")
-            for n in memory.get_room_memory(room.store, room.id, limit=8)
+            for n in memory.build_context_bundle(room.store, room.id, None, room_limit=8)["room_memory"]
             if n.get("kind") in ("learned_cycle", "integration", "owner_preference", "review_feedback")
         ][-3:]
         recent_titles = [
@@ -737,7 +921,11 @@ def reserve_autonomous_followup(room, closed_task=None):
             for h in (pc.get("history") or [])[-3:]
             if h.get("integrated_sha") or h.get("state") == "closed"
         ]
-        learned_bits = " | ".join(notes)[:360] if notes else " | ".join(recent_titles)[:240]
+        learned_bits = ""
+        if memory.provider_scope_allows(room, "memory"):
+            learned_bits = " | ".join(notes)[:360]
+            if not learned_bits and memory.provider_scope_allows(room, "messages"):
+                learned_bits = " | ".join(recent_titles)[:240]
 
         milestone_q = pc.get("milestone_queue") if isinstance(pc.get("milestone_queue"), list) else []
         if milestone_q:
@@ -778,102 +966,308 @@ def reserve_autonomous_followup(room, closed_task=None):
         return {"event_id": ev_id, "prompt": prompt, "cycle": next_idx, "limit": limit}
 
 
-def complete_release_wrapup(room, *, closed_task=None, revision=""):
-    """Mark an orderly release finish as completed, summarize usable deliverables, and pause continuous chaining."""
+def release_status(room):
+    """Read-only projection, including old rooms left finishing without a reserved turn."""
+    pc = room.d.get("paperclip") or {}
+    chain = pc.get("auto_chain") or {}
+    release = dict(chain.get("release") or {})
+    if not chain.get("finishing"):
+        return release if release.get("state") in {"blocked", "incomplete", "done"} else {}
+    task = pc.get("active_task")
+    review = pc.get("pending_review") or {}
+    if task:
+        release.update(state="draining", detail=f"El cierre espera el encargo {task.get('issue_id', '')}.")
+    elif pc.get("chat_run") or (review.get("release_id") and review.get("state") in ("ready", "rate_limited", "uncertain")):
+        owner = (pc.get("chat_run") or review).get("agent") or ORCHESTRATOR_NAME
+        detail = {"rate_limited": "El proveedor ha pedido esperar antes de continuar.",
+                  "uncertain": "Falta confirmar el último envío. No lo repetiré."}.get(review.get("state"))
+        release.update(state="final_polish", owner=owner, detail=detail or f"Revisión final pendiente de {owner}.")
+    elif (not release or release.get("state") == "draining" or
+          (review.get("release_id") == release.get("event_id") and review.get("state") in ("incomplete", "stale")) or
+          (not pc.get("service_chat_queue") and time.time() - release.get("reserved_at", 0) > 120)):
+        release.update(state="incomplete", detail="La revisión final se interrumpió. Escribe «sigue» para retomarla.")
+    return release
+
+
+def _task_state(task):
+    phase = task.get("phase")
+    phase_name = {"execute": "implementación", "verify": "revisión", "close": "integración"}.get(phase, phase)
+    actor = task.get({"execute": "implementer", "verify": "reviewer"}.get(phase)) or {}
+    info = f"{task['title']} · {phase_name}"
+    if actor.get("name"):
+        info += f" · @{actor['name']}"
+    state = {"ready": "pendiente de turno", "retry_pending": "pendiente de reintento",
+             "running": "en curso", "paused": "en pausa", "blocked": "bloqueada",
+             "review_stop": "espera decisión", "awaiting_master_approval": "espera tu aprobación",
+             "approved": "revisión aprobada"}.get(task["state"], task["state"])
+    info += f". Estado: {state}."
+    if task.get("last_error"):
+        info += " " + str(task["last_error"])[:220]
+    return info
+
+
+def grounded_answer(room, text):
+    """Source operational announcements from the ledger, never from a read-only chat reply."""
+    statement = ideation._plain(text).replace("*", "").replace("\x60", "")
+    if not re.search(
+        r"\b(?:equipo en marcha|(?:el )?equipo (?:ya )?esta trabajando|"
+        r"ya (?:estan|estamos) trabajando|(?:he|hemos) (?:asignado|iniciado|lanzado|integrado)|"
+        r"(?:tiene|tenemos|recibio) (?:ya )?el visto bueno|"
+        r"esta aprobad[oa] por|ha (?:aprobado|dado el visto bueno)|"
+        r"list[oa] para integrar|el equipo decide)\b", statement
+    ):
+        return text
+    pc = room.d.get("paperclip") or {}
+    task = pc.get("active_task")
+    if not task:
+        return _idle_status(room, pc)
+    return _task_state(task)
+
+
+def _idle_status(room, pc):
+    if room.d.get("blocked"):
+        return "La sala está en pausa."
+    if pc.get("pending_approvals"):
+        return "Hay aprobaciones pendientes. Revisa las solicitudes antes de iniciar otro encargo."
+    release = release_status(room)
+    if release.get("detail") and release["state"] != "done":
+        return release["detail"]
+    if pc.get("chat_run"):
+        return f"Hay un turno de {pc['chat_run'].get('agent') or 'conversación'} pendiente de respuesta."
+    review = pc.get("pending_review") or {}
+    if review.get("state") in ("ready", "uncertain", "rate_limited", "incomplete", "stale"):
+        return {"ready": "Hay una revisión pendiente. Escribe «sigue» para continuar.",
+                "uncertain": "Falta confirmar el último envío al proveedor.",
+                "rate_limited": "La revisión espera a que el proveedor admita otra consulta.",
+                "incomplete": "La revisión anterior quedó incompleta. Repite el encargo para iniciar otra.",
+                "stale": "La versión o la conexión cambió. Hace falta otra revisión."}[review["state"]]
+    if pc.get("last_proposal"):
+        prefix = ("La propuesta requiere tu decisión. " if pc["last_proposal"].get("important")
+                  else "Propuesta pendiente. ")
+        return prefix + str(pc["last_proposal"].get("title") or "")[:240]
+    chain = pc.get("auto_chain") or {}
+    if chain.get("paused") and chain.get("release_stage") == "done":
+        return "La versión anterior se cerró. No hay un encargo activo. Escribe «Seguid mejorando esto» para iniciar otra revisión."
+    project = room.d.get("studio_project") or {}
+    if project.get("hashes"):
+        from . import studio_projects
+        project = studio_projects.public_manifest(room) or {}
+    if release.get("detail") and (not project or release.get("revision") == project.get("sha")):
+        return release["detail"]
+    if project:
+        if pc.get("studio_launch"):
+            from . import studio_launch
+            launch = studio_launch.projection(room)
+            if launch.get("detail"):
+                return launch["detail"]
+        sha = str(project.get("sha") or "")[:10]
+        title = project.get("title") or room.d.get("name") or "Proyecto"
+        version = f"{title} (`{sha}`)." if sha else f"{title}."
+        checks = project.get("tests") or {}
+        result = "Pruebas superadas." if checks.get("ok") is True else "Pruebas pendientes o fallidas."
+        return " ".join(filter(None, (version, project.get("objective"), result, checks.get("summary"),
+                                      project.get("next_step"))))
+    return "No hay una mejora activa en esta sala. Dime qué quieres crear o mejorar."
+
+
+def _report_continuity(room, pc, message_id):
     from . import paperclip_engine as engine
+    ev = engine.orchestrator_announce(room, _idle_status(room, pc), reply=message_id,
+                                      evidence={"kind": "task_status"},
+                                      key=f"pc-status-{room.id}-{message_id}" if message_id is not None else None)
+    return {"orchestrated": True, "action": "status", "event_id": ev}
+
+
+def stop_release(room, reason, *, incomplete=False, announce=True):
+    from . import paperclip_engine as engine
+    chain = engine._pc(room).setdefault("auto_chain", {})
+    state = "incomplete" if incomplete else "blocked"
+    chain.update(active=False, finishing=False, paused=True, release_stage=state)
+    chain.setdefault("release", {}).update(state=state, detail=reason)
+    room.save()
+    ev_id = None
+    if announce:
+        ev_id = engine.orchestrator_announce(
+            room, reason, evidence={"kind": "release_blocked", "state": state,
+                                    "revision": chain["release"].get("revision", "")})
+    return {"action": "release_blocked", "released": False, "event_id": ev_id, "detail": reason}
+
+
+def _release_snapshot(room, pc):
+    """Freeze local evidence, never obtain a test result or a commit ID from model prose."""
     from .gitops import git
-
-    with engine._repo_lock(room.d["common"]):
-        pc = engine._pc(room)
-        chain = pc.setdefault("auto_chain", {})
-        chain["finishing"] = False
-        chain["active"] = False
-        chain["paused"] = True
-        chain["release_stage"] = "done"
-        chain["consecutive_inconclusive"] = 0
-        files = engine._repo_tracked_files(room)
-        sha = str((closed_task or {}).get("integrated_sha") or (closed_task or {}).get("head_sha") or revision or "")
-        if not sha:
-            try:
-                target = room.status()["target"]
-                sha = git(room.root, "rev-parse", "refs/heads/" + target)
-            except Exception:
-                sha = ""
-        gh_push = room.d.get("github_last_push") or {}
-        gh_note = ""
-        if gh_push.get("ok"):
-            merged = (gh_push.get("merge") or {}).get("merged")
-            gh_note = f" Publicado en GitHub ({gh_push.get('repo')})" + (" e integrado en la rama principal." if merged else ".")
-        elif gh_push.get("detail"):
-            gh_note = f" GitHub: {gh_push.get('detail')}"
-        files_label = ", ".join(f"`{f}`" for f in files[:6]) if files else "sin archivos adicionales"
-        room.save()
-        ev_id = engine.orchestrator_announce(
-            room,
-            f"**Versión utilizable cerrada** ({files_label}" + (f" · commit `{sha[:10]}`" if sha else "") + ")."
-            + gh_note
-            + " El ciclo continuo queda detenido; pulsa **Reanudar** o escribe una petición si quieres seguir iterando.",
-            evidence={"kind": "release_ready", "sha": sha, "files": files[:10]},
-        )
-        return {"released": True, "event_id": ev_id, "sha": sha, "files": files}
+    target = room.status()["target"]
+    revision = git(room.root, "rev-parse", "--verify", "refs/heads/" + target)
+    files = set(git(room.root, "ls-tree", "-r", "-z", "--name-only", revision).split("\0")) - {""}
+    check(files, "El repositorio no tiene archivos para entregar.")
+    task = next((h for h in reversed(pc.get("history") or [])
+                 if h.get("state") == "closed" and h.get("integrated_sha") == revision), {})
+    project = room.d.get("studio_project") or {}
+    if project.get("kind") == "scaffold" and task:
+        from . import studio_projects
+        project = studio_projects.public_manifest(room, refresh=True) or {}
+    delivery = (task.get("deliveries") or [{}])[-1]
+    source = project if project.get("sha") == revision else delivery
+    artifact = project.get("artifact") or task.get("path") or ""
+    scope = project.get("paths") or task.get("allowed_paths") or delivery.get("paths") or [artifact]
+    return {"revision": revision, "target": target, "artifact": artifact,
+            "criteria": list(project.get("criteria") or task.get("criteria") or []),
+            "paths": [p for p in scope if p in files and valid_scope_path(p)],
+            "tests": dict(source.get("tests") or {}), "issue_id": task.get("issue_id")}, task
 
 
-def request_finish_release(room, *, paperclip_client=None, hermes_client=None):
-    """Drain any in-flight task, run a final usability review/polish pass, then wrap up cleanly."""
+def _reserve_release_review(room, pc, *, expected=""):
     from . import paperclip_engine as engine
+    chain = pc["auto_chain"]
+    try:
+        frozen, _ = _release_snapshot(room, pc)
+    except (ValueError, KeyError, RuntimeError, OSError, subprocess.TimeoutExpired):
+        return stop_release(room, "No he podido verificar la rama y sus archivos en Git. Comprueba el repositorio y pulsa Finalizar versión.")
+    if expected and expected != frozen["revision"]:
+        return stop_release(room, "La rama cambió desde la entrega. Pulsa Finalizar versión para revisar la nueva.")
+    revision = frozen["revision"]
+    previous = chain.get("release") or {}
+    if previous.get("revision") == revision:
+        if expected and any(previous.get(k) != frozen[k] for k in ("artifact", "paths", "criteria", "target", "tests")):
+            return stop_release(room, "El alcance cambió. Pulsa Finalizar versión para evaluar el nuevo encargo.")
+        if previous.get("participants"):
+            frozen["participants"] = previous["participants"]
+    detail = f"Revisión final pendiente para `{revision[:10]}`. Solo se revisarán los criterios de esta entrega."
+    chain.update(paused=False, active=True, finishing=True, release_stage="final_polish", consecutive_inconclusive=0)
+    chain["release"] = dict(frozen, state="final_polish", owner=ORCHESTRATOR_NAME, detail=detail,
+                            reserved_at=int(time.time()))
+    event = engine.orchestrator_announce(
+        room, detail, evidence={"kind": "release_finishing", "stage": "final_polish", "revision": revision,
+                                "artifact": frozen["artifact"], "criteria": frozen["criteria"]})
+    chain["release"]["event_id"] = event
+    room.save()
+    prompt = "@equipo Revisión final de la entrega. Contrasta los criterios con las pruebas. No abras nuevas mejoras."
+    if frozen["artifact"]:
+        prompt += f" Revisa #{frozen['artifact']}."
+    return {"action": "run_final_polish", "event_id": event, "prompt": prompt}
 
+
+def _verified_release(room, pc, release, revision, review):
+    from .gitops import git
+    frozen, task = _release_snapshot(room, pc)
+    check(revision and revision == frozen["revision"] and release.get("target") == frozen["target"],
+          "La rama cambió desde la revisión.")
+    if review:
+        check(revision == release.get("revision") and review.get("revision") == revision
+              and review.get("release_id") == release.get("event_id")
+              and all(release.get(k) == frozen[k] for k in ("artifact", "paths", "tests", "criteria", "issue_id")),
+              "El dictamen no corresponde a esta versión.")
+        replies = review["replies"]
+        check(len(replies) == 2 and replies[1].get("reviewer") and not replies[0].get("reviewer")
+              and replies[1]["agent"] != replies[0]["agent"] and replies[1].get("stance") == "agree"
+              and all(not r.get("proposal") and r.get("stance") == "agree"
+                      and not r["text"].lstrip().upper().startswith("[REVISAR]") for r in replies),
+              "Falta un dictamen independiente y favorable sobre los criterios.")
+    artifact, tests = frozen["artifact"], frozen["tests"]
+    check(artifact and artifact in frozen["paths"] and (not review or artifact in review.get("inspected_paths", [])),
+          "Falta un artefacto comprobado en la rama de entrega.")
+    check(frozen["criteria"] and frozen["criteria"] == release.get("criteria"),
+          "Los criterios de entrega faltan o han cambiado.")
+    check(tests.get("ok") is True and tests.get("tested") is not False and str(tests.get("summary") or "").strip()
+          and tests.get("summary") != "Validación estática correcta"
+          and (not tests.get("sha") or tests["sha"] in (revision, task.get("approved_sha"))),
+          "Faltan pruebas correctas sobre esta versión.")
+    project = room.d.get("studio_project") or {}
+    if project:
+        from . import studio_projects
+        manifest = studio_projects.public_manifest(room, refresh=True) or {}
+        behavior = (tests.get("behavior") or {}).get(artifact) or {}
+        functional = (behavior.get("ok") is True and behavior.get("tested") is True)
+        check(manifest.get("sha") == revision and (manifest.get("status") == "verified" or functional),
+              "Falta comprobar que el producto funcione en la versión entregada.")
+    if project and project.get("sha") == revision:
+        check(review, "Falta la revisión independiente de la aplicación.")
+    else:
+        approval = (task.get("approvals") or [{}])[-1]
+        delivery = (task.get("deliveries") or [{}])[-1]
+        sha = task.get("approved_sha")
+        reviewer = (task.get("reviewer") or {}).get("agent_id")
+        implementer = (task.get("implementer") or {}).get("agent_id")
+        if not review:
+            check(task.get("base_sha") == release.get("revision") and delivery.get("paths")
+                  and set(delivery["paths"]).issubset(release["paths"]), "El ajuste cambió de alcance o de versión.")
+        check(sha and sha == task.get("head_sha") == approval.get("sha") == delivery.get("sha")
+              and approval.get("decision") == "approve" and reviewer == approval.get("reviewer_id")
+              and reviewer and implementer and implementer != reviewer,
+              "Falta una entrega integrada con revisión independiente del mismo commit.")
+        check(git(room.root, "rev-parse", sha + "^{tree}") == git(room.root, "rev-parse", revision + "^{tree}"),
+              "El contenido integrado difiere de lo revisado.")
+    frozen["artifact_sha"] = git(room.root, "rev-parse", revision + ":" + artifact)
+    return frozen
+
+
+def complete_release_wrapup(room, *, closed_task=None, revision="", review=None):
+    """A chat agreement can never replace validation of an integrated delivery."""
+    from . import paperclip_engine as engine
     with engine._repo_lock(room.d["common"]):
         pc = engine._pc(room)
         chain = pc.setdefault("auto_chain", {})
-        room.d["blocked"] = False
-        chain["paused"] = False
-        chain["consecutive_inconclusive"] = 0
-        chain["finishing"] = True
-        chain["active"] = True
-
-        task = pc.get("active_task")
-        if task and task.get("state") not in ("closed", "cancelled", "idle"):
-            if task.get("state") in ("paused", "blocked", "retry_pending", "reopened"):
-                engine.resume_task(room, paperclip_client=paperclip_client)
-            chain["release_stage"] = "draining"
-            room.save()
-            ev_id = engine.orchestrator_announce(
-                room,
-                f"Cierre ordenado activado: termino y reviso el encargo actual sobre `{task['path']}`, "
-                "haré una última comprobación de versión utilizable y me detendré al entregarlo.",
-                evidence={"kind": "release_finishing", "stage": "draining", "issue_id": task["issue_id"], "file": task["path"]},
-            )
-            return {"action": "draining_active_task", "event_id": ev_id}
-
-        phase = ideation_flow.room_phase(room)
-        board = pc.get("idea_board") or {}
-        if phase in ("idea_selected_unstarted", "prototype_retry_pending"):
-            chain["release_stage"] = "draining"
-            room.save()
-            res = ideation_flow.start_idea_prototype(
-                room,
-                board,
-                board["selected"],
-                message_id=None,
-                paperclip_client=paperclip_client,
-                hermes_client=hermes_client,
-            )
-            return {"action": "starting_prototype_for_release", "result": res}
-
-        files = engine._repo_tracked_files(room)
-        if not files:
-            return complete_release_wrapup(room)
-
-        chain["release_stage"] = "final_polish"
+        release = chain.get("release") or {}
+        if not chain.get("finishing") or room.d.get("blocked") or chain.get("paused"):
+            return {"released": False, "action": "superseded"}
+        try:
+            check(not pc.get("active_task") and not pc.get("pending_approvals"), "Queda trabajo pendiente.")
+            if not review:
+                check(closed_task and closed_task.get("issue_id") == release.get("adjustment_id")
+                      and release.get("adjustment_id"), "La entrega no corresponde al ajuste final.")
+            proof = _verified_release(room, pc, release, revision, review)
+        except (ValueError, KeyError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            detail = str(exc)[:180] if isinstance(exc, ValueError) else "No pude verificar la entrega en Git."
+            return stop_release(room, f"Cierre pendiente. {detail} Pulsa Finalizar versión cuando esté resuelto.")
+        chain.update(active=False, finishing=False, paused=True, release_stage="done", consecutive_inconclusive=0)
+        detail = (f"Versión local verificada. `{proof['artifact']}` en `{revision[:10]}`. "
+                  + str(proof["tests"]["summary"])[:220])
+        chain["release"] = dict(proof, state="done", detail=detail, owner=ORCHESTRATOR_NAME)
         room.save()
-        ev_id = engine.orchestrator_announce(
-            room,
-            "Cierre ordenado activado: el equipo realiza la última revisión y ajuste para dejar una versión utilizable antes de parar.",
-            evidence={"kind": "release_finishing", "stage": "final_polish", "files": files[:8]},
-        )
-        prompt = (
-            "@equipo Cierre de versión utilizable. Revisad los archivos actuales del proyecto y comprobad que funcione completo y sin fallos. "
-            "Si falta algún ajuste imprescindible para entregar una versión utilizable, acordad ese último cambio concreto; "
-            "si ya está listo y utilizable, confirmadlo brevemente sin abrir otro encargo."
-        )
-        return {"action": "run_final_polish", "event_id": ev_id, "prompt": prompt}
+        event = engine.orchestrator_announce(room, detail, evidence={"kind": "release_ready", "sha": revision, **proof})
+        return {"released": True, "event_id": event, "sha": revision, "files": proof["paths"]}
+
+
+def request_finish_release(room, *, paperclip_client=None, hermes_client=None, resume_key=None):
+    """Reserve one final review. Never override an approval or a rejection."""
+    from . import paperclip_engine as engine
+    from .dialogue_runner import pending_review
+    with engine._repo_lock(room.d["common"]):
+        pc = engine._pc(room)
+        chain = pc.setdefault("auto_chain", {})
+        current = release_status(room)
+        if (current.get("state") in ("draining", "final_polish")
+                or (resume_key and resume_key in chain.get("release_keys", []))):
+            return {"action": "already_finishing", "event_id": current.get("event_id")}
+        pending = pending_review(room)
+        if (pc.get("chat_run") or pc.get("specialist_run")
+                or (pending and pending["state"] not in ("stale", "incomplete"))):
+            return {"action": "review_busy", "detail": "Hay una revisión pendiente en esta sala."}
+        task = pc.get("active_task")
+        if pc.get("pending_approvals") or (not task and engine._active_repo_task(room)[1]):
+            return stop_release(room, "Hay un encargo o una autorización pendiente para este repositorio.")
+        if task:
+            if task["state"] in ("paused", "blocked", "retry_pending", "reopened"):
+                res = engine.resume_task(room, paperclip_client=paperclip_client)
+                if res.get("resumed") is False:
+                    return stop_release(room, res.get("error") or "El encargo sigue detenido.")
+            if task["state"] not in ("running", "ready", "approved", "retry_pending"):
+                return stop_release(room, "Hay una decisión pendiente. Revisa el encargo antes de finalizar.")
+            room.d["blocked"] = False
+            chain.update(active=True, paused=False, finishing=True, release_stage="draining", consecutive_inconclusive=0)
+            detail = f"El cierre espera a que termine el encargo sobre `{task['path']}`."
+            chain["release"] = dict(state="draining", issue_id=task["issue_id"], detail=detail)
+            room.save()
+            event = engine.orchestrator_announce(
+                room, detail, evidence={"kind": "release_finishing", "stage": "draining",
+                                        "issue_id": task["issue_id"], "file": task["path"]})
+            return {"action": "draining_active_task", "event_id": event}
+        if (pc.get("idea_board") or {}).get("selected") and ideation_flow.room_phase(room) in (
+                "idea_selected_unstarted", "prototype_retry_pending"):
+            return stop_release(room, "El prototipo todavía no se ha entregado. Pide construir el prototipo antes de finalizar.")
+        if room.d.get("blocked"):
+            return {"action": "release_blocked", "detail": "Reanuda la sala antes de solicitar el cierre."}
+        if resume_key:
+            chain["release_keys"] = [*chain.get("release_keys", [])[-31:], resume_key]
+        old_sha = current.get("revision") if current.get("state") == "incomplete" else ""
+        return _reserve_release_review(room, pc, expected=old_sha)

@@ -1,10 +1,12 @@
 """Zero-dependency local HTTP+SSE backend and native chromeless desktop window launcher."""
 import difflib
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -20,10 +22,26 @@ from .gitops import list_tracked_files, source, git
 from .providers import test_provider_ping
 from .runtime import Supervisor, discard, pending_retry, recipient
 from .store import AGENT_TEMPLATES, StoreDB, check, safe
-from . import automation, backup, chat_dialogue, dot_link, github, local_services, paperclip_engine, personal_dot, preview, teams
-from .hermes import HermesClient, HermesError
+from . import automation, backup, chat_dialogue, dialogue_runner, dot_link, github, local_services, paperclip_engine, personal_dot, preview, teams
+from . import master_orchestrator, opencode_settings, studio_commands, studio_handoff, studio_instructions, studio_launch
+from .hermes import HermesClient, HermesError, NvidiaHermesClient, OpenRouterFreeClient
+from .nvidia import NvidiaNemotronClient, NVIDIA_BASE_URL
 from .paperclip import PaperclipClient, PaperclipError
 from .web_assets import static_resource
+from .changes import change_data
+
+
+_REVIEW_CONTINUE = re.compile(
+    r"(?:@?master[\s_-]*ia[, :]+)?(?:sigue|contin[uú]a|retoma|reintenta|avanza)"
+    r"(?: (?:con )?(?:la revisión|esa revisión|eso|ello))?[.! ]*", re.IGNORECASE
+)
+
+
+def _event_excerpt(event, limit):
+    text = event.get("text") or ""
+    if (event.get("evidence") or {}).get("kind") in ("chat_reply", "specialist_advice", "master_answer"):
+        text = chat_dialogue.parse_dialogue_response(text)["text"]
+    return text.partition("\n")[0][:limit]
 
 
 def _find_app_browser():
@@ -126,15 +144,40 @@ class ChatBackend:
         self._status_cache = {}
         self._state_cache = {}
         self._files_cache = {}
+        self._review_target_cache = {}
+        app_path = Path(__file__).resolve().parents[1]
+        try:
+            root = Path(git(app_path, "rev-parse", "--show-toplevel")).resolve()
+            self._application_checkout = (str(root), git(root, "rev-parse", "HEAD")) if root == app_path else ("", "")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self._application_checkout = ("", "")
         self._pc_workers = set()
+        self._pc_retries = {}
         self._pc_worker_lock = threading.Lock()
+        self._service_observers = set()
         self._room_queues = {}
         self._room_workers = set()
-        self._room_queue_lock = threading.Lock()
+        self._queued_review_sources = {}
+        # A synchronous executor can finish inside start() and unregister itself.
+        self._room_queue_lock = threading.RLock()
+        self._worker_threads = set()
+        self._studio_lock = threading.RLock()
         self._checked_pending_ideas = set()
+        self._service_readiness = local_services.ServiceReadiness()
+        self._service_status = {}
+        self._service_stop = threading.Event()
         self._services_next_check = time.monotonic() + 30
         self._maybe_autostart_services()
         for room in db.rooms.values():
+            studio_launch.recover(room)
+            pc = room.d.get("paperclip") or {}
+            for request in list((pc.get("service_chat_queue") or {}).values()):
+                self._drive_paperclip_chat_async(room, **request)
+            for record in list((pc.get("service_waits") or {}).values()):
+                turn = record["turn"]
+                if turn not in (pc.get("service_chat_queue") or {}) and turn not in {
+                        self._service_turn(room, mode) for mode in ("poll", "poll_chat", "step")}:
+                    self._observe_service_recovery(room, turn)
             try:
                 link = dot_link.registered(room)
                 if link:
@@ -149,19 +192,169 @@ class ChatBackend:
         hkey, hurl, _ = self.db.get_api_key("hermes", "DEFAULT")
         purl = configured_paperclip_url or "http://127.0.0.1:3100"
         hurl = hurl or "http://127.0.0.1:8642"
-        endpoints = {(pc.get("base_url") or purl, pc.get("hermes_url") or hurl)
-                     for room in self.db.rooms.values() if room.engine() == "paperclip"
-                     for pc in (room.d.get("paperclip") or {},)}
-        if not endpoints and (configured_paperclip_url or hkey):
+        endpoints = set()
+        nvidia_gateways = set()
+        studio_gateways = set()
+        studio_openai = set()
+        for room in list(self.db.rooms.values()):
+            if room.engine() != "paperclip":
+                continue
+            pc = room.d.get("paperclip") or {}
+            mode = paperclip_engine.room_llm_provider(room)
+            if (room.d.get("studio_project") and mode == "nvidia"
+                    and not opencode_settings.public_settings(room)["consent"]["approved"]):
+                continue
+            nvidia_gateway = mode == "nvidia" and paperclip_engine.room_nvidia_uses_hermes(room)
+            gateway_url = (pc.get("hermes_url") or hurl) if mode == "openai" or nvidia_gateway else ""
+            if paperclip_engine._combined(room) and gateway_url:
+                studio_gateways.add(gateway_url)
+                if mode == "openai":
+                    studio_openai.add(gateway_url)
+            if nvidia_gateway:
+                nvidia_gateways.add(gateway_url)
+            endpoints.add((pc.get("base_url") or purl, gateway_url))
+        if not endpoints and not self.db.rooms and (configured_paperclip_url or hkey):
             endpoints.add((purl, hurl))
         for pair in endpoints:
+            options = {"log_dir": self.db.home / "services"}
+            if pair[1] in studio_gateways:
+                options.update(studio_profile=self.db.home / "services" / "studio-hermes", hermes_api_key=hkey)
+            if pair[1] in studio_openai:
+                options["openai_api_key"] = self.db.get_api_key("openai", "DEFAULT")[0]
+            if pair[1] in nvidia_gateways:
+                key, _, _ = self.db.get_api_key("nvidia", "DEFAULT")
+                if not key and pair[1] in studio_gateways:
+                    key = opencode_settings.nvidia_key(self.db)
+                if key:
+                    options["nvidia_api_key"] = key
             threading.Thread(target=local_services.ensure_local_services, args=pair,
-                             kwargs={"log_dir": self.db.home / "services"}, daemon=True).start()
+                             kwargs=options, daemon=True).start()
+
+    def _service_turn(self, room, mode):
+        pc = room.d.get("paperclip") or {}
+        task = pc.get("active_task") or {}
+        if mode == "poll_chat":
+            return (pc.get("chat_run") or {}).get("run_id") or mode
+        run = task.get("active_run") or {}
+        return run.get("run_id") or ":".join(str(v) for v in (
+            mode, task.get("issue_id", ""), task.get("phase", ""), task.get("head_sha", ""), task.get("attempts", 0)))
+
+    def _observe_service_recovery(self, room, turn, *, mode=None):
+        key = (room.id, turn)
+        with self._pc_worker_lock:
+            if key in self._service_observers:
+                return
+            self._service_observers.add(key)
+
+        def watch():
+            try:
+                self._services_ready(room, turn, wait=True, mode=mode)
+            finally:
+                with self._pc_worker_lock:
+                    self._service_observers.discard(key)
+
+        self._start_worker(watch)
+
+    def _close_unused_service_waits(self, room, turn, required=()):
+        changed = False
+        for row in list((room.d["paperclip"].get("service_waits") or {}).values()):
+            if row["turn"] == turn and row["service"] not in required:
+                changed |= bool(room.service_notice(turn, row["service"], "superseded", ""))
+        if changed:
+            self.broadcast("room_update", {"room_id": room.id})
+
+    def _turn_service_probes(self, room, mode, task, run):
+        """Check only the services used by this operation. All probes are free of model calls."""
+        probes = {}
+
+        def http(name, client, check):
+            client.timeout = min(client.timeout, 5)
+            probes[name] = partial(self._service_readiness.probe, name, client, check)
+
+        pilot_step = mode == "step" and task.get("phase") == "execute" and opencode_settings.is_enabled(room)
+        pilot_poll = mode == "poll" and (run.get("executor") == "opencode" or task.get("opencode_handoff"))
+        if pilot_step or pilot_poll or mode == "outbox":
+            paperclip = paperclip_engine._paperclip_client(room)
+            http("Paperclip", paperclip, paperclip.health)
+            if pilot_step:
+                config = opencode_settings.public_settings(room)
+                # The engine records a blocked task with an actionable reason for missing consent/credentials.
+                if config["has_key"] and config["consent"]["approved"] and config["consent"]["data_scope"]["code"]:
+                    probes["OpenCode"] = partial(self._service_readiness.probe_opencode, config["binary_path"])
+            return probes
+
+        paperclip, worker = paperclip_engine.make_clients(room, inference=False)
+        http("Paperclip", paperclip, paperclip.health)
+        local_recovery = mode == "poll" and (worker.provider_label == "openrouter"
+                                             or isinstance(worker, NvidiaNemotronClient)
+                                             or run.get("state") == "preparing")
+        if mode != "sync" and not local_recovery:
+            names = {"openrouter": "OpenRouter", "nvidia": "NVIDIA Nemotron"}
+            label = ("Hermes" if isinstance(worker, NvidiaHermesClient)
+                     else names.get(worker.provider_label, "Hermes"))
+            http(label, worker, worker.verify)
+        return probes
+
+    def _services_ready(self, room, turn, *, wait=False, current=None, remember_chat=None, mode=None):
+        while self.running:
+            with self.lock:
+                if current is not None and not current():
+                    self._close_unused_service_waits(room, turn)
+                    return False
+                pc = room.d["paperclip"]
+                saved = pc.get("turn_receipt") or {}
+                task = pc.get("active_task") or {}
+                run = task.get("active_run") or {}
+                if mode == "poll" and run.get("run_id") and run["run_id"] == saved.get("run_id"):
+                    self._close_unused_service_waits(room, turn)
+                    return True  # A durable receipt can be applied without contacting the provider.
+                try:
+                    services = self._turn_service_probes(room, mode, task, run)
+                except HermesError as exc:
+                    if mode == "poll" and exc.kind == "endpoint_changed":
+                        self._close_unused_service_waits(room, turn)
+                        return True  # Reconciliation records the mismatch without sending credentials.
+                    raise
+                summary = self._service_status.setdefault(room.id, {})
+                for other in set(summary).difference(services):
+                    summary.pop(other, None)
+            for name, probe in services.items():
+                result, delay = probe()
+                with self.lock:
+                    if not self.running:
+                        return False
+                    summary[name] = {"state": result["state"], "checked_at": int(time.time())}
+                    pc = room.d["paperclip"]
+                    if remember_chat and result["state"] != "available":
+                        pc.setdefault("service_chat_queue", {})[turn] = remember_chat
+                    if room.service_notice(turn, name, result["state"], result.get("detail", "")):
+                        self.broadcast("room_update", {"room_id": room.id})
+                if result["state"] != "available":
+                    if not wait:
+                        return False
+                    self._service_stop.wait(delay)
+                    break
+            else:
+                with self.lock:
+                    if not self.running:
+                        return False
+                    self._close_unused_service_waits(room, turn, services)
+                    if (pc.get("service_chat_queue") or {}).pop(turn, None):
+                        room.save()
+                    return current is None or current()
+        return False
 
     def _live_state(self, room):
         """Show 'working' strictly when a real Paperclip/Hermes run or supervisor job is active."""
         if room.engine() == "paperclip":
             pc = room.d.get("paperclip") or {}
+            waits = pc.get("service_waits") or {}
+            if waits:
+                record = next(reversed(waits.values()))
+                label = {"starting": "Iniciando", "reconnecting": "Reconectando con", "failed": "Fallo de conexión con"}
+                return {"active": False, "name": record["service"], "phase": "waiting_service",
+                        "stage": f"{label.get(record['state'], 'Esperando')} {record['service']}",
+                        "service_state": record["state"], "detail": record["detail"]}
             if pc.get("specialist_run"):
                 support = pc["specialist_run"]
                 coordinator = support.get("coordinator")
@@ -170,9 +363,12 @@ class ChatBackend:
                         "stage": "respondiendo..." if support.get("partial_text") else "preparando respuesta..." if coordinator else "aportando diagnóstico...",
                         "member": "master-ia" if coordinator else support.get("member")}
             chat_run = pc.get("chat_run")
+            if chat_run and chat_run.get("state") == "pending_recovery" and chat_run.get("hermes_receipt"):
+                return {"active": False, "name": chat_run.get("agent", "Agente"), "phase": "pending_recovery",
+                        "stage": "Comprobando la respuesta de Hermes sin repetir la consulta"}
             if chat_run and chat_run.get("state") == "running":
                 started = chat_run.get("started_at") or 0
-                if started and time.time() - started > 180:
+                if started and time.time() - started > 180 and not chat_run.get("dispatch_id"):
                     pc["chat_run"] = None
                     try:
                         room.save()
@@ -192,8 +388,9 @@ class ChatBackend:
                         "stage": "respondiendo..." if partial else "pensando...",
                         "avatar": av,
                         "color": col,
-                        "provider": "hermes",
+                        "provider": chat_run.get("provider", ""),
                         "model": chat_run.get("route_model") or "",
+                        "model_confirmed": False,
                         "member": mid,
                         "profile": profile,
                         "reply": chat_run.get("reply"),
@@ -201,16 +398,24 @@ class ChatBackend:
                     }
             task = pc.get("active_task")
             active_run = (task or {}).get("active_run")
-            if task and task.get("state") == "running" and active_run and active_run.get("state") == "running":
+            if task and task.get("state") == "running" and active_run and active_run.get("state") in (
+                "preparing", "dispatching", "running", "received"
+            ):
                 agent_name = active_run.get("actor_name", "Agente")
                 phase = active_run.get("phase", task.get("phase", ""))
                 stage_map = {
-                    "execute": "implementando…",
+                    "execute": "ejecutando…",
                     "verify": "revisando…",
                     "close": "integrando…",
                 }
                 actor = task.get("reviewer" if phase == "verify" else "implementer") or {}
                 mid, av, col, profile = paperclip_engine._member_visuals(room, agent_name, actor.get("routing_profile", ""))
+                accepted = active_run["state"] == "running" and bool(
+                    active_run.get("remote_run_id") or active_run.get("executor") == "opencode")
+                stage = stage_map.get(phase, "ejecutando…") if accepted else {
+                    "dispatching": "esperando confirmación del proveedor…",
+                    "received": "comprobando la respuesta…",
+                }.get(active_run["state"], "preparando el turno…")
                 return {
                     "active": True,
                     "agent": agent_name,
@@ -218,12 +423,14 @@ class ChatBackend:
                     "member": mid,
                     "profile": profile,
                     "phase": phase,
-                    "stage": stage_map.get(phase, "trabajando…"),
+                    "stage": stage,
+                    "confirmed": accepted,
                     "avatar": av,
                     "color": col,
                     "reply": None,
-                    "provider": "hermes",
-                    "model": active_run.get("route_model") or "",
+                    "provider": active_run.get("provider") or task.get("llm_provider") or "",
+                    "model": active_run.get("effective_model") or active_run.get("route_model") or "",
+                    "model_confirmed": bool(active_run.get("effective_model")),
                     "text": "",
                     "run_id": active_run.get("run_id", ""),
                 }
@@ -240,8 +447,8 @@ class ChatBackend:
                     "avatar": "⚔️",
                     "color": "#f59e0b",
                     "reply": None,
-                    "provider": "hermes",
-                    "model": "auto",
+                    "provider": duel_live.get("provider") or "",
+                    "model": duel_live.get("model") or "",
                     "text": "",
                     "run_id": duel_live.get("duel_id", ""),
                 }
@@ -257,6 +464,24 @@ class ChatBackend:
             check(not (chatting or pc.get("specialist_run") or pc.get("chat_run") or pc.get("active_task")),
                   "Espera a que termine la conversación o la tarea antes de continuar.")
 
+    def _start_worker(self, fn):
+        def guarded():
+            try:
+                fn()
+            finally:
+                with self._room_queue_lock:
+                    self._worker_threads.discard(thread)
+        with self._room_queue_lock:
+            if not self.running:
+                return
+            thread = threading.Thread(target=guarded, daemon=True)
+            self._worker_threads.add(thread)
+            try:
+                thread.start()
+            except RuntimeError:
+                self._worker_threads.discard(thread)
+                raise
+
     def _enqueue_room_job(self, room_id, fn):
         """Run chat/orchestration tasks sequentially per room outside backend.lock so rooms never block each other."""
         with self._room_queue_lock:
@@ -271,7 +496,7 @@ class ChatBackend:
                 while True:
                     with self._room_queue_lock:
                         items = self._room_queues.get(room_id) or []
-                        if not items:
+                        if not items or not self.running:
                             self._room_workers.discard(room_id)
                             return
                         job = items.pop(0)
@@ -281,25 +506,143 @@ class ChatBackend:
                     if not (self._room_queues.get(room_id) or []):
                         self._room_workers.discard(room_id)
 
-        threading.Thread(target=_runner, daemon=True).start()
+        self._start_worker(_runner)
+
+    def _resume_paperclip_review_async(self, room, review):
+        self._drive_paperclip_chat_async(
+            room, text=review["text"], author="MASTER IA", origin_channel="master",
+            message_id=review["message_id"], request_id=None, review_id=review["review_id"],
+        )
+
+    def _check_pending_review(self, room):
+        pc = room.d.get("paperclip") or {}
+        if room.d.get("blocked") or pc.get("active_task") or not dialogue_runner.review_due(room):
+            return False
+        with self._room_queue_lock:
+            if room.id in self._room_workers:
+                return False
+        review = dialogue_runner.pending_review(room)
+        if review is None:
+            return False
+        self._resume_paperclip_review_async(room, review)
+        return True
 
     def _drive_paperclip_chat_async(self, room, *, text, author, origin_channel, message_id, request_id,
-                                    team_discussion=False, allow_auto_execute=None, max_hops=None, try_orchestrate=False):
+                                    team_discussion=False, allow_auto_execute=None, max_hops=None, try_orchestrate=False,
+                                    review_id=None, project_search=False):
+        if origin_channel == "dekaz" and try_orchestrate:
+            from . import studio_projects
+            if (studio_projects.matches_request(room, text, "dekaz") or studio_commands.command(text)
+                    or request_id and studio_projects.has_receipt(room, request_id, "dekaz")):
+                dispatch_epoch = (room.d.get("paperclip") or {}).get("control_epoch", 0)
+                def dispatch_local():
+                    try:
+                        if (room.d.get("paperclip") or {}).get("control_epoch", 0) != dispatch_epoch:
+                            return
+                        self.studio_order(room, text=text, message_id=message_id, request_id=request_id,
+                                          origin_channel="dekaz")
+                    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                        room.event("Sistema", "No se completó el encargo de Dekaz. " + str(exc)[:180], reply=message_id)
+                    finally:
+                        self.broadcast("room_update", {"room_id": room.id})
+                if studio_commands.command(text):
+                    dispatch_local()
+                else:
+                    self._enqueue_room_job(room.id, dispatch_local)
+                return
+        team_request = try_orchestrate and master_orchestrator.team_order(text)
+        pc = room.d.get("paperclip") or {}
+        protected = (room.d.get("blocked") or pc.get("active_task") or pc.get("pending_approvals")
+                     or (pc.get("last_proposal") or {}).get("important")
+                     or master_orchestrator.release_status(room).get("state") in
+                     ("blocked", "incomplete", "draining", "final_polish"))
+        if try_orchestrate and (automation.is_progress_query(text) or (team_request and protected)):
+            studio_commands.status(room, "estado", message_id, origin_channel)
+            self.broadcast("room_update", {"room_id": room.id})
+            return
+        follows_review = try_orchestrate and bool(_REVIEW_CONTINUE.fullmatch(text.strip())
+                                                  or paperclip_engine.is_proceed_command(text))
+        control_epoch = (room.d.get("paperclip") or {}).get("control_epoch", 0)
+        manual_inspection = (room.d.get("blocked") and author == "MASTER" and origin_channel == "master"
+                             and dialogue_runner.is_discovery_request(text)
+                             and not master_orchestrator.requests_commit(text))
+        if room.d.get("blocked") and not manual_inspection and try_orchestrate:
+            paperclip_engine.orchestrator_announce(
+                room, "La sala está en pausa. Escribe «Reanuda» para continuar o «Cancela» para archivar el encargo.",
+                reply=message_id, key=f"studio-paused-{room.id}-{message_id}", evidence={"kind": "studio_paused"})
+            self.broadcast("room_update", {"room_id": room.id})
+            return
+
+        # A delegated search on an empty Studio product must be allowed to create
+        # source files. A review of tracked files alone can only edit the README.
+        product_search = (project_search and allow_auto_execute is True and not review_id
+                          and studio_handoff.product_pending(room) and automation.delegated(room)
+                          and studio_handoff.can_start(room))
+        if product_search or (try_orchestrate and studio_commands.next_milestone(room, text)):
+            self._queue_milestone(room, studio_launch.request(room, message_id, origin_channel))
+            self.broadcast("room_update", {"room_id": room.id})
+            return
+        owner_order = try_orchestrate and origin_channel in ("master", "dekaz") and author in ("MASTER", "Dekaz")
+        if owner_order and master_orchestrator.check_commit_target(room, text, message_id):
+            self.broadcast("room_update", {"room_id": room.id})
+            return
+        if (owner_order and not team_discussion and studio_handoff.can_start(room)
+                and studio_instructions.available(room, text, message_id)
+                and (pc.get("studio_launch") or {}).get("state") not in ("queued", "planning")):
+            self._queue_milestone(room, studio_launch.request(room, message_id, origin_channel, interpret=True))
+            self.broadcast("room_update", {"room_id": room.id})
+            return
+
+        def still_current():
+            return ((room.d.get("paperclip") or {}).get("control_epoch", 0) == control_epoch
+                    and (manual_inspection or not room.d.get("blocked")))
+        starts_review = review_id is None and message_id is not None and dialogue_runner.is_discovery_request(text)
+        commit_order = master_orchestrator.requests_commit(text)
+
+        def pending_followup():
+            if not follows_review:
+                return None
+            if (room.d.get("paperclip") or {}).get("active_task"):
+                return None
+            review = dialogue_runner.pending_review(room)
+            if review and review["state"] in ("stale", "incomplete") and review.get("release_id"):
+                return None
+            return review["review_id"] if review else None
+
+        # Bind queued continuations to this review even if a preceding worker finishes it.
+        with self.lock:
+            if team_request and room.id in self._queued_review_sources:
+                paperclip_engine.orchestrator_announce(
+                    room, "Ya hay una revisión solicitada en esta sala. Mantengo el mismo encargo.",
+                    reply=message_id, evidence={"kind": "review_busy", "source": self._queued_review_sources[room.id]},
+                    key=f"team-queued-{room.id}-{message_id}")
+                self.broadcast("room_update", {"room_id": room.id})
+                return
+            if team_request:
+                team_discussion = True
+                allow_auto_execute = allow_auto_execute is not False and automation.delegated(room)
+                chain = pc.get("auto_chain") or {}
+                if (chain.get("paused") and not room.d.get("blocked") and not pc.get("active_task")
+                        and not dialogue_runner.pending_review(room) and not pc.get("chat_run")):
+                    chain.update(paused=False, completed=0, consecutive_inconclusive=0)
+                    room.save()
+            queued_review_id = review_id or pending_followup()
+            queued_review_source = (self._queued_review_sources.get(room.id)
+                                    if follows_review and not (room.d.get("paperclip") or {}).get("active_task") else None)
+            duplicate_search = False
+            if starts_review:
+                previous = dialogue_runner.pending_review(room)
+                if previous and previous["state"] not in ("stale", "incomplete"):
+                    duplicate_search = previous.get("dedup_key") == dialogue_runner.chat_request_key(room, message_id, request_id)
+                    if duplicate_search or (not commit_order and not master_orchestrator.requests_commit(previous.get("text"))):
+                        queued_review_id = previous["review_id"]
+                else:
+                    self._queued_review_sources[room.id] = message_id
+
         def _on_delta(_delta, total):
-            if '"need_file"' in total or '"need_files"' in total:
-                with self.lock:
-                    pc = room.d.get("paperclip") or {}
-                    run = pc.get("specialist_run") or pc.get("chat_run")
-                    if run and run.get("partial_text"):
-                        run["partial_text"] = ""
-                        live = self._live_state(room)
-                    else:
-                        return
-                self.broadcast("live_delta", {"room_id": room.id, "live": live})
-                return
             partial = chat_dialogue.visible_chat_partial(total)
-            if not partial or partial.casefold().startswith("consultando archivo"):
-                return
+            if partial.casefold().startswith("consultando archivo"):
+                partial = ""
             # Replace incomplete Unicode surrogate pairs from escaped JSON fragments.
             partial = partial[:2400].encode("utf-8", "replace").decode("utf-8")
             with self.lock:
@@ -312,9 +655,58 @@ class ChatBackend:
             self.broadcast("live_delta", {"room_id": room.id, "live": live})
 
         def _worker():
+            progress = lambda: self.broadcast("room_update", {"room_id": room.id})
             try:
+                if not still_current():
+                    return
+                if commit_order and not owner_order and master_orchestrator.check_commit_target(room, text, message_id):
+                    progress()
+                    return
+                if duplicate_search:
+                    return
+                selected_review_id = queued_review_id
+                if selected_review_id is None and queued_review_source is not None:
+                    review = (room.d.get("paperclip") or {}).get("pending_review") or {}
+                    if review.get("message_id") != queued_review_source:
+                        return
+                    selected_review_id = review["review_id"]
+                selected_review_id = selected_review_id or pending_followup()
+                if selected_review_id:
+                    selected = dialogue_runner.pending_review(room)
+                    if (follows_review and selected and selected["review_id"] == selected_review_id
+                            and selected["state"] in ("stale", "incomplete", "uncertain")):
+                        studio_commands.status(room, "estado", message_id, origin_channel)
+                        return
+                    def current():
+                        review = dialogue_runner.pending_review(room)
+                        return (review and review["review_id"] == selected_review_id
+                                and not room.d.get("blocked")
+                                and not (room.d.get("paperclip") or {}).get("active_task")
+                                and dialogue_runner.review_due(room))
+
+                    if current() and self._services_ready(room, f"review:{selected_review_id}", wait=True, current=current):
+                        dialogue_runner.resume_review(
+                            room, review_id=selected_review_id, message_id=message_id, request_id=request_id,
+                            on_progress=progress, on_delta=_on_delta,
+                        )
+                    return
+
+                if (room.d.get("studio_project") and paperclip_engine.room_llm_provider(room) == "nvidia"
+                        and not opencode_settings.public_settings(room)["consent"]["approved"]):
+                    launch = studio_launch.projection(room)
+                    detail = launch.get("detail") or "Revisa el permiso de NVIDIA Build en Conexiones para esta sala."
+                    room.event("Dekaz", "Este mensaje se ha quedado en la sala. " + detail,
+                               coordination=True, reply=message_id, key=f"studio-permission-{room.id}-{message_id}",
+                               evidence={"kind": "studio_permission"})
+                    return
+                request = dict(text=text, author=author, origin_channel=origin_channel, message_id=message_id,
+                               request_id=request_id, team_discussion=team_discussion,
+                               allow_auto_execute=allow_auto_execute, max_hops=max_hops, try_orchestrate=try_orchestrate)
+                if not self._services_ready(room, f"chat:{message_id}", wait=True, remember_chat=request,
+                                            current=still_current):
+                    return
                 orch = None
-                if try_orchestrate:
+                if try_orchestrate and not manual_inspection:
                     orch = paperclip_engine.orchestrate_from_chat(
                         room,
                         text=text,
@@ -325,7 +717,16 @@ class ChatBackend:
                         on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
                         on_delta=_on_delta,
                     )
-                if orch is None and try_orchestrate and origin_channel == "master" and paperclip_engine.use_master_reply(room, text, message_id):
+                if (orch is None and owner_order and not manual_inspection and not team_discussion
+                        and not starts_review and not commit_order and not team_request
+                        and not master_orchestrator.m_hash_in_text(text) and still_current()
+                        and studio_instructions.available(room, text, message_id)):
+                    studio_instructions.respond(
+                        room, text=text, message_id=message_id, request_id=request_id, origin_channel=origin_channel,
+                        allow_auto_execute=allow_auto_execute, on_progress=progress, on_delta=_on_delta)
+                    return
+                if (orch is None and try_orchestrate and not manual_inspection and origin_channel == "master"
+                        and paperclip_engine.use_master_reply(room, text, message_id)):
                     paperclip_engine.reply_as_master(room, text=text, message_id=message_id,
                                                      on_progress=lambda: self.broadcast("room_update", {"room_id": room.id}),
                                                      on_delta=_on_delta)
@@ -347,7 +748,21 @@ class ChatBackend:
             except Exception as exc:
                 try:
                     with self.lock:
-                        room.event("Sistema", f"Hermes no pudo responder: {str(exc)[:240]}", technical=True, engine="paperclip")
+                        if not still_current():
+                            return
+                        chain = (room.d.get("paperclip") or {}).get("auto_chain") or {}
+                        if (chain.get("finishing") and (chain.get("release") or {}).get("event_id") == message_id
+                                and message_id is not None):
+                            master_orchestrator.stop_release(
+                                room, "Revisión final incompleta. Escribe «sigue» para retomarla.", incomplete=True)
+                            return
+                        if dialogue_runner.is_free_rate_limit(exc):
+                            dialogue_runner.report_free_rate_limit(
+                                room, exc, reply_to=message_id,
+                                dedup_key=dialogue_runner.chat_request_key(room, message_id, request_id),
+                            )
+                            return
+                        room.event("Sistema", f"El turno de chat falló: {str(exc)[:240]}", technical=True, engine="paperclip")
                         if origin_channel == "master":
                             paperclip_engine.orchestrator_announce(
                                 room,
@@ -358,24 +773,53 @@ class ChatBackend:
                 except Exception:
                     pass
             finally:
+                if starts_review:
+                    with self.lock:
+                        if self._queued_review_sources.get(room.id) == message_id:
+                            self._queued_review_sources.pop(room.id)
                 self.broadcast("room_update", {"room_id": room.id})
 
         self._enqueue_room_job(room.id, _worker)
 
     def _drive_paperclip_async(self, room, *, mode="step"):
+        turn = self._service_turn(room, mode)
         with self._pc_worker_lock:
-            if room.id in self._pc_workers:
+            if not self.running or room.id in self._pc_workers:
+                return
+            previous, deadline, _ = self._pc_retries.get(room.id, (None, 0, 0))
+            if previous == turn and time.monotonic() < deadline:
                 return
             self._pc_workers.add(room.id)
 
+        def current():
+            if turn != self._service_turn(room, mode):
+                return False
+            task = (room.d.get("paperclip") or {}).get("active_task") or {}
+            if mode == "outbox":
+                return not task and bool(room.d["paperclip"].get("run_outbox"))
+            if mode == "step":
+                return task.get("state") in ("ready", "retry_pending")
+            return mode != "poll" or task.get("state") == "running" or bool(task.get("opencode_handoff"))
+
         def _worker():
             try:
-                if mode == "poll":
+                local_receipt = (mode == "poll_chat" and
+                                 ((room.d.get("paperclip") or {}).get("chat_run") or {}).get("hermes_receipt"))
+                if mode != "close" and not local_receipt and not self._services_ready(
+                        room, turn, wait=True, current=current, mode=mode):
+                    return
+                if mode == "outbox":
+                    if current() and paperclip_engine.reconcile(room).get("status") == "paperclip_sync_pending":
+                        with self._pc_worker_lock:
+                            self._pc_retries[room.id] = (turn, time.monotonic() + 30, 30)
+                        return
+                elif mode == "poll":
                     time.sleep(1.5)
                     paperclip_engine.reconcile(room)
                 elif mode == "poll_chat":
                     time.sleep(5.0)
-                    paperclip_engine.reconcile_chat_run(room)
+                    if current():
+                        paperclip_engine.reconcile_chat_run(room)
                 elif mode == "close":
                     result = paperclip_engine.orchestrator_auto_close(room)
                     if (result.get("integration") or {}).get("integrated"):
@@ -391,7 +835,9 @@ class ChatBackend:
                                 room,
                                 (result.get("integration") or {}).get("closed_task"),
                             )
-                            if followup:
+                            if followup and followup.get("first_product"):
+                                self._queue_milestone(room, studio_launch.request(room, followup["event_id"]))
+                            elif followup:
                                 self._drive_paperclip_chat_async(
                                     room,
                                     text=followup["prompt"],
@@ -408,10 +854,17 @@ class ChatBackend:
                         paperclip_engine.sync_team(room)
                 else:
                     paperclip_engine.run_next_turn(room)
+                with self._pc_worker_lock:
+                    self._pc_retries.pop(room.id, None)
             except Exception as exc:
+                with self._pc_worker_lock:
+                    previous, _, delay = self._pc_retries.get(room.id, (None, 0, 0))
+                    delay = min(30, 2 * delay) if previous == turn else 1
+                    self._pc_retries[room.id] = (turn, time.monotonic() + delay, delay)
                 try:
                     with self.lock:
-                        room.event("Sistema", f"Paperclip detuvo el turno: {str(exc)[:240]}", technical=True, engine="paperclip")
+                        room.event("Sistema", f"Paperclip detuvo el turno: {str(exc)[:240]}", technical=True,
+                                   engine="paperclip", key=f"worker-error:{room.id}:{turn}:{mode}:{str(exc)[:160]}")
                 except Exception:
                     pass
             finally:
@@ -419,7 +872,7 @@ class ChatBackend:
                     self._pc_workers.discard(room.id)
                 self.broadcast("room_update", {"room_id": room.id})
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._start_worker(_worker)
 
     def _run_one_github_delivery(self, room, delivery):
         """Publish, optionally merge, and sync local branch under self.github_write."""
@@ -543,7 +996,8 @@ class ChatBackend:
                 response["team_push"] = {"enabled": bool(grant), "repo": (grant or {}).get("repo", ""),
                                          "login": (grant or {}).get("login", ""),
                                          "merge": bool((grant or {}).get("merge")),
-                                         "last": last if project and last and last["repo"] == project.get("repo") else None}
+                                         "last": last if last and (not (project or {}).get("repo")
+                                                                    or last["repo"] == project["repo"]) else None}
             return response
 
         if action == "team-push":
@@ -736,9 +1190,10 @@ class ChatBackend:
             "member_count": len(members),
             "avatars": [{"name": m["name"], "avatar": m.get("avatar", "✨"), "color": m.get("color", "#8b5cf6")} for m in members[:4]],
             "last_author": last_msg["author"] if last_msg else "",
-            "last_text": (last_msg["text"].splitlines()[0][:75] if last_msg else "Sin mensajes aún"),
+            "last_text": (_event_excerpt(last_msg, 75) if last_msg else "Sin mensajes aún"),
             "last_at": last_msg["at"] if last_msg else d.get("stamp", 0),
             "task_badge": task_badge,
+            "pending_provider_sync": (d.get("paperclip") or {}).get("pending_provider_sync"),
             "live": live,
         }
 
@@ -772,6 +1227,12 @@ class ChatBackend:
         for e in evs:
             item = dict(e)
             evidence = item.get("evidence") or {}
+            if evidence.get("kind") in ("chat_reply", "specialist_advice", "master_answer"):
+                # Project old replies at read time so the saved conversation remains intact.
+                visible = chat_dialogue.parse_dialogue_response(item["text"])
+                item["text"] = visible["text"]
+                item["evidence"] = {**evidence, **{k: visible[k] for k in (
+                    "proposal", "stance", "incomplete_metadata") if visible.get(k)}}
             if evidence.get("kind") == "fix" and (diff := diffs.get(evidence.get("sha"))):
                 parts = diff["text"].split("\n", 2)
                 if len(parts) == 3:
@@ -788,7 +1249,7 @@ class ChatBackend:
                 item["quote"] = {
                     "id": ref_id,
                     "author": ref_ev["author"],
-                    "text": ref_ev["text"].splitlines()[0][:110],
+                    "text": _event_excerpt(ref_ev, 110),
                 }
             if e.get("member") and e["member"] in self.db.members:
                 m = self.db.members[e["member"]]
@@ -810,6 +1271,27 @@ class ChatBackend:
                     item["receipt"] = "sent"
             enriched.append(item)
         return enriched
+
+    def _review_target(self, room, branch, pending_review):
+        app_path, app_revision = self._application_checkout
+        revision = (pending_review or {}).get("revision", "")
+        if not revision or (pending_review or {}).get("state") in ("stale", "incomplete"):
+            now = time.monotonic()
+            key = (room.id, branch)
+            cached = self._review_target_cache.get(key)
+            if cached and now - cached[0] < 2.5:
+                revision = cached[1]
+            else:
+                try:
+                    revision = git(room.root, "rev-parse", "refs/heads/" + branch if branch else "HEAD")
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    revision = ""
+                self._review_target_cache[key] = (now, revision)
+        return {
+            "path": room.root, "branch": branch, "revision": revision,
+            "application_path": app_path, "application_revision": app_revision,
+            "matches_application": bool(app_path and os.path.normcase(app_path) == os.path.normcase(room.root)),
+        }
 
     def _room_runtime_meta(self, room, *, include_files=True):
         d = room.d
@@ -897,12 +1379,26 @@ class ChatBackend:
                 tracked_files = []
 
         info, team = automation.presentation(room, kit_status, state_full)
+        pc_status = paperclip_engine.status_view(
+            room, config=conf,
+            files=[f["path"] for f in (tracked_files if tracked_files is not None
+                                     else (self._files_cache.get(room.id) or (None, None, []))[2])],
+        )
+        review = dialogue_runner.pending_review(room) if room.engine() == "paperclip" else None
+        if pc_status is not None and review:
+            pc_status["pending_review"] = {
+                "id": review["review_id"], "state": review["state"], "revision": review["revision"],
+                "retry_at": review.get("retry_after_until"), "agent": review.get("agent"),
+            }
         return {
             "automation": info,
             "engine": room.engine(),
-            "paperclip": paperclip_engine.status_view(room, config=conf,
-                                                      files=[f["path"] for f in (tracked_files if tracked_files is not None
-                                                                                else (self._files_cache.get(room.id) or (None, None, []))[2])]),
+            "studio_state": studio_commands.projection(room, self._live_state(room)),
+            "studio_launch": studio_launch.projection(room),
+            "studio_project": self._studio_manifest(room),
+            "service_status": dict(self._service_status.get(room.id) or {}),
+            "paperclip": pc_status,
+            "review_target": self._review_target(room, kit_status.get("target", ""), review),
             "personal_dot_enabled": room.id in self.dot_channels,
             "team": team,
             "agent_setup": d.get("agent_setup"),
@@ -935,6 +1431,95 @@ class ChatBackend:
             "files": tracked_files,
         }
 
+    def _start_studio_services(self, room):
+        key, url, _ = self.db.get_api_key("hermes", "DEFAULT")
+        gateway = (room.d.get("paperclip") or {}).get("hermes_url") or url
+        if os.name == "nt" and not key and gateway in ("", None, "http://127.0.0.1:8642"):
+            self.db.set_api_key("hermes", secrets.token_urlsafe(32), custom_url=url)
+        self._maybe_autostart_services()
+
+    def _queue_milestone(self, room, ticket):
+        if not ticket:
+            return
+
+        def progress():
+            self.broadcast("room_update", {"room_id": room.id})
+
+        def ready():
+            # A freshly enabled gateway may still be starting. Don't block the UI or
+            # wait forever, and never wake the worker after a pause or revocation.
+            if studio_launch.current(room, ticket):
+                self._start_studio_services(room)
+            deadline = time.monotonic() + 60
+            turn = f"studio:{ticket[0]}:{ticket[1]}"
+            try:
+                return self._services_ready(room, turn, wait=True, current=lambda: (
+                    time.monotonic() < deadline and studio_launch.current(room, ticket)))
+            finally:
+                self._close_unused_service_waits(room, turn)
+
+        self._enqueue_room_job(room.id, lambda: studio_launch.run(room, ticket, on_progress=progress, ready=ready))
+
+    def studio_order(self, room, *, text, message_id, request_id, origin_channel="master",
+                     force=False, restart=False):
+        from . import studio_projects
+        action = None if force else studio_commands.command(text)
+        if action and room and room.engine() == "paperclip":
+            if action == "status":
+                pc = room.d.get("paperclip") or {}
+                with self.lock:
+                    source = self._queued_review_sources.get(room.id)
+                if (source is not None and not room.d.get("blocked") and not pc.get("active_task")
+                        and not pc.get("chat_run") and not dialogue_runner.pending_review(room)):
+                    event = paperclip_engine.orchestrator_announce(
+                        room, "La revisión está en cola. Todavía no hay una tarea de código asignada.",
+                        reply=message_id, evidence={"kind": "task_status", "queued_message_id": source},
+                        key=f"pc-status-{room.id}-{message_id}")
+                    result = {"action": "status", "event_id": event}
+                else:
+                    result = studio_commands.status(room, text, message_id, origin_channel)
+            else:
+                result = studio_commands.once(room, message_id, action, lambda: self._studio_control(
+                    room, action, actor="Dekaz" if origin_channel == "dekaz" else "MASTER"))
+            return {"action": action, "result": result, "room_id": room.id}
+        with self._studio_lock:
+            check(self.running, "Se está cerrando la aplicación.")
+            result = studio_projects.handle_request(
+                room, text, message_id=message_id, request_id=request_id, origin_channel=origin_channel,
+                store=self.db, force=force, restart=restart)
+            if result and result["action"] in ("project_created", "project_reused") and result.get("message_id"):
+                target = self.db.rooms[result["room_id"]]
+                if result["action"] == "project_created" or target is room:
+                    self._queue_milestone(target, studio_launch.request(target, result["message_id"], origin_channel))
+        if result and result["room_id"]:
+            self.broadcast("room_update", {"room_id": result["room_id"]})
+        if room:
+            self.broadcast("room_update", {"room_id": room.id})
+        return result
+
+    def _studio_control(self, room, action, **kwargs):
+        result = studio_commands.control(room, action, launch=self._queue_milestone, **kwargs)
+        if result.get("action") == "run_final_polish":
+            self._drive_paperclip_chat_async(
+                room, text=result["prompt"], author="MASTER IA", origin_channel="master",
+                message_id=result["event_id"], request_id=f"finish-release-{result['event_id']}",
+                team_discussion=True, allow_auto_execute=True)
+        elif result.get("resume_continuous"):
+            self._drive_paperclip_chat_async(
+                room, text="Busca mejoras", author="MASTER IA", origin_channel="master",
+                message_id=result["event_id"], request_id=f"resume-{result['event_id']}",
+                team_discussion=True, allow_auto_execute=True, project_search=True)
+        elif action == "resume" and not room.d["paperclip"].get("active_task"):
+            review = dialogue_runner.pending_review(room)
+            if review and review["state"] != "stale":
+                self._resume_paperclip_review_async(room, review)
+        self.broadcast("room_update", {"room_id": room.id})
+        return result
+
+    def _studio_manifest(self, room):
+        from . import studio_projects
+        return studio_projects.public_manifest(room) if room.d.get("studio_project") else None
+
     def serialize_room(self, room):
         evs = room.events(180)
         live = self._live_state(room)
@@ -957,6 +1542,8 @@ class ChatBackend:
         meta["room_id"] = room.id
         meta["after_id"] = int(after_id or 0)
         meta["events"] = new_events
+        meta["updated_events"] = [item for item in enriched if item.get("service_incident")
+                                  and item["id"] <= meta["after_id"]]
         meta["receipts"] = receipts
         meta["live"] = live
         meta["room_summary"] = self.room_summary(room)
@@ -974,8 +1561,8 @@ class ChatBackend:
             if self.active_room_id and not self.db.get_prefs().get("last_room_id"):
                 self.db.set_prefs(last_room_id=self.active_room_id)
             active = self.db.rooms.get(self.active_room_id) if self.active_room_id else None
-            attached = {mid for r in self.db.rooms.values() for mid in r.d["members"]}
-            provisional = {item["mid"] for r in self.db.rooms.values() for item in r.d.get("specialists", [])} - attached
+            attached = {mid for r in list(self.db.rooms.values()) for mid in r.d["members"]}
+            provisional = {item["mid"] for r in list(self.db.rooms.values()) for item in r.d.get("specialists", [])} - attached
             data = self.serialize_room(active) if active else None
             names = {k: v["name"] for k, v in CATALOG.items()}
             if data:
@@ -988,7 +1575,7 @@ class ChatBackend:
                 "templates": AGENT_TEMPLATES,
                 "roster": [m for mid, m in self.db.members.items() if mid not in provisional],
                 "catalog_profiles": names,
-                "rooms": [self.room_summary(r) for r in self.db.rooms.values()],
+                "rooms": [self.room_summary(r) for r in list(self.db.rooms.values())],
                 "active_room": data,
             }
 
@@ -1019,10 +1606,14 @@ class ChatBackend:
                                                                      try_orchestrate=True)
                         with self._room_queue_lock:
                             room_idle = room.id not in self._room_workers
+                        if room_idle and self._check_pending_review(room):
+                            room_idle = False
                         if room_idle and paperclip_engine.retry_blocked_prototype_due(room):
                             self._enqueue_room_job(
                                 room.id,
-                                lambda r=room: paperclip_engine.retry_blocked_prototype(
+                                lambda r=room: self._services_ready(r, "prototype", wait=True,
+                                                                   current=lambda: paperclip_engine.retry_blocked_prototype_due(r))
+                                and paperclip_engine.retry_blocked_prototype(
                                     r, on_progress=lambda rid=r.id: self.broadcast("room_update", {"room_id": rid})
                                 ),
                             )
@@ -1031,12 +1622,18 @@ class ChatBackend:
                         if isinstance(pc_chat, dict) and pc_chat.get("state") == "pending_recovery":
                             self._drive_paperclip_async(room, mode="poll_chat")
                         pc_task = pc_block.get("active_task")
-                        if pc_task and pc_task.get("state") == "running" and pc_task.get("active_run"):
+                        if not pc_task and pc_block.get("run_outbox"):
+                            self._drive_paperclip_async(room, mode="outbox")
+                        if pc_task and (pc_task.get("opencode_handoff") or
+                                        pc_task.get("state") == "running" and pc_task.get("active_run")):
                             self._drive_paperclip_async(room, mode="poll")
+                        elif room.d.get("blocked"):
+                            pass
                         elif pc_task and pc_task.get("state") == "approved" and pc_task.get("phase") == "close":
                             self._drive_paperclip_async(room, mode="close")
                         elif (pc_task and pc_task.get("state") in ("ready", "retry_pending")
                                 and pc_task.get("phase") in ("execute", "verify")
+                                and (pc_task.get("retry_after_until") or 0) <= time.time()
                                 and not pc_task.get("active_run")):
                             self._drive_paperclip_async(room, mode="step")
                     live = self._live_state(room)
@@ -1070,23 +1667,42 @@ class ChatBackend:
         if not self.running:
             return
         self.running = False
+        self._service_stop.set()
         try:
             self._session_file.unlink(missing_ok=True)
         except OSError:
             pass
+        # A local executor can still be validating its candidate in another
+        # request thread. Let it discard the result before closing SQLite.
+        from .opencode_pilot import stop_local_workers
+        from . import studio_projects
+        with self._studio_lock:
+            studio_projects.stop_all()
+        for room in list(self.db.rooms.values()):
+            if room.engine() == "paperclip":
+                stop_local_workers(room)
+        # A late reply must not race SQLite.close() on the shared connection.
+        with self._room_queue_lock:
+            workers = list(self._worker_threads)
+        for thread in workers:
+            if thread is not threading.current_thread():
+                thread.join()
         with self.lock:
             for channel in self.dot_channels.values():
                 channel.close()
             self.dot_channels.clear()
-            for room in self.db.rooms.values():
+            for room in list(self.db.rooms.values()):
                 if room.d.get("job") and room.d["job"].get("state") == "calling":
                     try:
                         self.sv.stop(room)
                     except Exception:
                         pass
                 pc = room.d.get("paperclip")
-                if isinstance(pc, dict) and pc.get("chat_run"):
-                    pc["chat_run"] = None
+                if isinstance(pc, dict) and pc.get("chat_run") and pc["chat_run"].get("state") != "pending_recovery":
+                    if pc["chat_run"].get("dispatch_id"):
+                        pc["chat_run"]["state"] = "pending_recovery"
+                    else:
+                        pc["chat_run"] = None
                     try:
                         room.save()
                     except Exception:
@@ -1244,6 +1860,13 @@ def make_handler(backend, html_renderer):
                         head = git(room.root, "rev-parse", "refs/heads/" + st["target"])
                         content = source(room.root, head, fpath)
                         return self._json({"path": fpath, "content": content, "sha": head[:10]})
+                if parsed.path == "/api/changes":
+                    rid = qs.get("room_id", [""])[0]
+                    with backend.lock:
+                        room = backend.db.rooms[rid]
+                        target = backend._cached_room_state(room)[0]["target"]
+                    return self._json(change_data(room, target, path=qs.get("path", [""])[0],
+                                                  pin_sha=qs.get("pin_sha", [""])[0]))
                 if parsed.path == "/api/preview":
                     rid = qs.get("room_id", [""])[0]
                     with backend.lock:
@@ -1279,6 +1902,107 @@ def make_handler(backend, html_renderer):
                 if parsed.path == "/api/heartbeat":
                     return self._json({"ok": True})
 
+                if parsed.path in ("/api/studio/open", "/api/studio/health", "/api/studio/close"):
+                    from . import studio_projects
+                    with backend.lock:
+                        room = backend.db.rooms[body["room_id"]]
+                    if parsed.path == "/api/studio/health":
+                        return self._json(local_services.studio_health(room))
+                    with backend._studio_lock:
+                        check(backend.running, "Se está cerrando la aplicación.")
+                        if parsed.path == "/api/studio/close":
+                            studio_projects.stop_project(room)
+                            return self._json({"ok": True})
+                        return self._json(studio_projects.launch_project(room))
+
+                if parsed.path == "/api/studio/start":
+                    with backend.lock:
+                        room = backend.db.rooms[body["room_id"]]
+                        request_id = body.get("request_id")
+                        check(isinstance(request_id, str) and 0 < len(request_id) <= 160, "Falta identificar la petición.")
+                        key = f"studio-button-{room.id}-{request_id}"
+                        seen = room.db.execute("SELECT id FROM events WHERE key=?", (key,)).fetchone()
+                        if not seen:
+                            action = studio_launch.projection(room).get("action")
+                            check(action in ("start", "retry"), "El estado ha cambiado. Revisa la sala.")
+                            label = "Reintento solicitado." if action == "retry" else "Inicio del primer hito solicitado."
+                            mid = room.event("Sistema", label, key=key)
+                            backend._queue_milestone(room, studio_launch.request(room, mid, retry=action == "retry"))
+                            backend.broadcast("room_update", {"room_id": room.id})
+                        return self._json({"room": backend.serialize_room(room),
+                                           "rooms": [backend.room_summary(r) for r in list(backend.db.rooms.values())],
+                                           "budget": backend.db.get_budget_summary()})
+
+                if parsed.path in ("/api/send", "/api/studio/create"):
+                    from . import studio_projects
+                    force = parsed.path == "/api/studio/create"
+                    text = (body.get("text") or "").strip()
+                    check(text, "Escribe un mensaje")
+                    req = body.get("request_id") or secrets.token_hex(16)
+                    check(isinstance(req, str) and len(req) <= 160, "Identificador de petición no válido.")
+                    body["request_id"] = req
+                    with backend.lock:
+                        room = None if force and not body.get("room_id") else backend.db.rooms[body["room_id"]]
+                        control = not force and room.engine() == "paperclip" and studio_commands.command(text)
+                        if (not force and room.engine() == "paperclip" and not control
+                                and paperclip_engine.is_proceed_command(text)
+                                and (room.d.get("blocked") or master_orchestrator.release_status(room).get("state") == "incomplete")):
+                            control = "resume"
+                        existing = room and room.db.execute(
+                            "SELECT id,body FROM events WHERE key=?", (f"master-msg-{room.id}-{req}",)).fetchone()
+                        if existing:
+                            check(json.loads(existing[1])["text"] == text, "El identificador ya corresponde a otro mensaje.")
+                        new_project = (force or studio_projects.matches_request(room, text)
+                                       or existing and studio_projects.has_receipt(room, req))
+                        if new_project or control:
+                            msg = room.human(text, body.get("reply"), request_id=req,
+                                             status_query=control == "status") if room else None
+                        else:
+                            msg = existing[0] if existing else None
+                    if new_project or control or existing:
+                        result = None
+                        if new_project or control:
+                            if control == "resume":
+                                result = studio_commands.once(room, msg, control, lambda: backend._studio_control(room, control))
+                            else:
+                                result = backend.studio_order(room, text=text, message_id=msg, request_id=req,
+                                                              force=force, restart=body.get("restart") is True)
+                        if force:
+                            return self._json(result)
+                        if result and result.get("action") in ("project_created", "project_reused", "clarify_destination"):
+                            return self._json({"studio": result})
+                        with backend.lock:
+                            return self._json({"studio": result, "room": backend.serialize_room(room),
+                                               "rooms": [backend.room_summary(r) for r in list(backend.db.rooms.values())],
+                                               "budget": backend.db.get_budget_summary()})
+
+                if parsed.path == "/api/paperclip/opencode":
+                    from . import opencode_api
+                    with backend.lock:
+                        room = backend.db.rooms[body["room_id"]]
+                        check(room.engine() == "paperclip", "Selecciona una sala de Paperclip.")
+                    result = opencode_api.handle(room, body)
+                    if body.get("action") == "save":
+                        ticket = studio_launch.after_settings(room, start=body.get("start_project") is True)
+                        if not ticket and result["settings"].get("use_hermes") and result["settings"].get("enabled"):
+                            backend._start_studio_services(room)
+                        backend._queue_milestone(room, ticket)
+                        result["studio_launch"] = studio_launch.projection(room)
+                        backend.broadcast("room_update", {"room_id": room.id})
+                    return self._json(result)
+
+                if parsed.path in ("/api/paperclip/step", "/api/paperclip/reconcile"):
+                    with backend.lock:
+                        room = backend.db.rooms[body["room_id"]]
+                        check(room.engine() == "paperclip", "Selecciona una sala de Paperclip.")
+                    # A second HTTP request can pause while the model or tests run.
+                    result = (paperclip_engine.reconcile(room) if parsed.path.endswith("/reconcile") else
+                              paperclip_engine.run_next_turn(room, test_command=body.get("test_command")))
+                    backend.broadcast("room_update", {"room_id": room.id})
+                    with backend.lock:
+                        return self._json({"result": result, "room": backend.serialize_room(room),
+                                           "budget": backend.db.get_budget_summary()})
+
                 if parsed.path.startswith("/api/github/"):
                     return self._json(backend.github_request(parsed.path.removeprefix("/api/github/"), body))
 
@@ -1301,11 +2025,49 @@ def make_handler(backend, html_renderer):
                     model = (body.get("model") or "").strip()
                     saved_env = {}
                     with backend.lock:
-                        if not typed_key and prov not in ("free", "ollama", "bridge"):
+                        if prov == "nvidia" and body.get("nvidia_transport", backend.db.get_prefs().get("nvidia_transport", "direct")) == "hermes":
+                            hk, hurl, _ = backend.db.get_api_key("hermes", "DEFAULT")
+                            selected = backend.db.rooms.get(body.get("room_id") or backend.active_room_id)
+                            pc = (selected.d.get("paperclip") or {}) if selected else {}
+                            nvidia_client = NvidiaHermesClient(pc.get("hermes_url") or hurl or "http://127.0.0.1:8642", hk, timeout=6)
+                        elif prov == "nvidia":
+                            saved_key, _, _ = backend.db.get_api_key(prov, alias)
+                            nvidia_client = NvidiaNemotronClient(typed_key or saved_key, custom_url or NVIDIA_BASE_URL, timeout=6)
+                        elif prov == "openrouter":
+                            saved_key, saved_url, key_source = backend.db.get_api_key(prov, alias)
+                            typed_key = typed_key or saved_key
+                            custom_url = custom_url or saved_url
+                        elif not typed_key and prov not in ("free", "ollama", "bridge"):
                             typed_key, saved_url, _ = backend.db.get_api_key(prov, alias)
                             custom_url = custom_url or saved_url
                         elif prov == "free":
                             saved_env = backend.db.build_provider_env({"provider": "free", "alias": "DEFAULT"})
+                    if prov == "nvidia":
+                        try:
+                            required_model = None if model.lower() in ("auto", "smart", "") else model
+                            info = nvidia_client.verify(required_model=required_model)
+                            models = info.get("models", [])
+                            selected_model = info.get("selected_model") or required_model
+                            transport = "Hermes Agent" if isinstance(nvidia_client, NvidiaHermesClient) else "API de NVIDIA"
+                            reply = f"Catálogo Nemotron disponible en {transport}."
+                            if selected_model:
+                                label = "Modelo solicitado" if required_model else "Selección automática"
+                                reply += f" {label}: {selected_model}."
+                            return self._json({"ok": True, "provider": "nvidia", "models": models,
+                                               "selected_model": selected_model, "reply": reply, "detail": reply})
+                        except HermesError as exc:
+                            return self._json({"ok": False, "error": str(exc), "detail": str(exc)})
+                    if prov == "openrouter":
+                        client = OpenRouterFreeClient(typed_key, custom_url or "https://openrouter.ai/api/v1", timeout=6)
+                        status = client.connection_status(required_model=None if model.lower() in ("auto", "smart", "") else model)
+                        status["saved"] = bool(key_source == "vault" and typed_key == saved_key)
+                        source = "guardada" if status["saved"] else ("del entorno" if key_source == "env" and typed_key == saved_key
+                                                                   else "introducida" if typed_key else "ausente")
+                        parts = [f"Clave {source}", "catálogo accesible" if status["catalog_accessible"] else "catálogo inaccesible",
+                                 "credencial comprobada" if status["credential_verified"] else "credencial sin confirmar"]
+                        status["detail"] = " · ".join(parts) + ". " + (status["detail"] if not status["ok"] else
+                                                                        f"{len(status['models'])} modelos gratuitos.")
+                        return self._json(status)
                     if prov == "paperclip":
                         t0 = time.monotonic()
                         try:
@@ -1343,20 +2105,32 @@ def make_handler(backend, html_renderer):
                         return self._json(backend.bootstrap(room.id))
 
                     if p == "/api/prefs":
-                        was_delegated = backend.db.get_prefs().get("delegated") is True
+                        if set(body) in ({"appearance"}, {"studio_nvidia_default"}):
+                            # Local defaults never reconfigure an existing room or restart a paused order.
+                            return self._json({"prefs": backend.db.set_prefs(**body)})
+                        old_prefs = backend.db.get_prefs()
+                        was_delegated = old_prefs.get("delegated") is True
+                        previous_modes = {rm.id: paperclip_engine.room_llm_provider(rm) for rm in list(backend.db.rooms.values())
+                                          if rm.engine() == "paperclip"}
                         prefs = backend.db.set_prefs(**body)
-                        if "default_provider" in body and prefs.get("default_provider") in ("openai", "openrouter", "free"):
-                            target_llm = "openrouter" if prefs["default_provider"] in ("openrouter", "free") else "openai"
-                            for rm in backend.db.rooms.values():
-                                if rm.engine() == "paperclip":
-                                    pc_rm = rm.d.setdefault("paperclip", {})
-                                    if pc_rm.get("llm_provider") != target_llm:
-                                        pc_rm["llm_provider"] = target_llm
-                                        pc_rm["team_synced"] = False
-                                        rm.save()
+                        transport_changed = old_prefs.get("nvidia_transport", "direct") != prefs.get("nvidia_transport", "direct")
+                        new_default = prefs.get("default_provider") if "default_provider" in body else None
+                        change_all = new_default in ("openai", "openrouter", "free", "nvidia")
+                        for rid, previous in previous_modes.items():
+                            rm = backend.db.rooms[rid]
+                            configured = (rm.d.get("paperclip") or {}).get("llm_provider") or previous
+                            target = ("openrouter" if new_default == "free" else new_default) if change_all else configured
+                            if configured != target or (target == "nvidia" and transport_changed):
+                                paperclip_engine.set_room_provider(rm, target, previous_provider=previous)
+                                if rm.engine_idle_check()[0]:
+                                    backend._drive_paperclip_async(rm, mode="sync")
+                        if transport_changed and prefs.get("nvidia_transport") == "hermes":
+                            backend._maybe_autostart_services()
                         current = backend.db.rooms.get(body.get("room_id"))
                         if current and not was_delegated and prefs["delegated"] is True:
                             automation.accept_pending(current)
+                        if current and studio_launch.pending(current) and automation.delegated(current):
+                            backend._queue_milestone(current, studio_launch.after_settings(current))
                         for rid in backend.db.rooms:
                             backend.broadcast("room_update", {"room_id": rid})
                         return self._json({
@@ -1367,44 +2141,41 @@ def make_handler(backend, html_renderer):
                         })
 
                     if p == "/api/agents/apply-all":
-                        from .router import select_route as _sel_route
                         prov = (body.get("provider") or "openai").strip().lower()
                         mod = (body.get("model") or "auto").strip() or "auto"
+                        nvidia_transport = body.get("nvidia_transport", backend.db.get_prefs().get("nvidia_transport", "direct"))
+                        previous_modes = {rm.id: paperclip_engine.room_llm_provider(rm) for rm in list(backend.db.rooms.values())
+                                          if rm.engine() == "paperclip"}
                         if prov in ("openrouter", "free"):
                             orkey, _, _ = backend.db.get_api_key("openrouter", "DEFAULT")
                             check(bool(orkey), "Guarda primero tu clave gratuita de OpenRouter más abajo (es gratis, sin tarjeta) y vuelve a pulsar el botón.")
                             target_prov = "openrouter"
-                            backend.db.set_prefs(default_provider="openrouter", free_primary="openrouter")
+                        elif prov == "nvidia":
+                            check(nvidia_transport in ("direct", "hermes"), "Elige la API de NVIDIA o Hermes Agent.")
+                            if nvidia_transport == "direct":
+                                check(bool(backend.db.get_api_key("nvidia", "DEFAULT")[0]),
+                                      "Guarda la clave de NVIDIA en Conexiones o elige Hermes Agent si ya la tienes configurada allí.")
+                            target_prov = "nvidia"
                         else:
                             target_prov = prov
-                            if prov == "openai":
-                                backend.db.set_prefs(default_provider="openai")
                         count = backend.db.apply_provider_to_all(target_prov, mod)
+                        if target_prov == "openrouter":
+                            backend.db.set_prefs(default_provider="openrouter", free_primary="openrouter")
+                        elif target_prov == "nvidia":
+                            backend.db.set_prefs(default_provider="nvidia", nvidia_transport=nvidia_transport)
+                        elif target_prov == "openai":
+                            backend.db.set_prefs(default_provider="openai")
                         reconfigured_rooms = 0
                         for r_id, rm in backend.db.rooms.items():
                             if rm.engine() == "paperclip":
-                                pc_rm = rm.d.setdefault("paperclip", {})
-                                pc_rm["llm_provider"] = "openrouter" if target_prov == "openrouter" else "openai"
-                                for mp in ((pc_rm.get("agent_map") or {}), (pc_rm.get("specialist_profiles") or {})):
-                                    for entry in mp.values():
-                                        if not isinstance(entry, dict):
-                                            continue
-                                        entry["provider"] = pc_rm["llm_provider"]
-                                        entry["requested_model"] = mod
-                                        r_kind = entry.get("role_kind") or "execute"
-                                        entry["model"] = _sel_route(
-                                            provider=pc_rm["llm_provider"],
-                                            phase="advice" if r_kind == "specialist" else r_kind,
-                                            profile=entry.get("role_profile_id") or entry.get("profile_id") or "backend",
-                                            requested_model=mod,
-                                            paperclip_worker=True,
-                                        )["primary_model"]
-                                pc_rm["team_synced"] = False
-                                rm.save()
+                                paperclip_engine.set_room_provider(rm, target_prov if target_prov in ("nvidia", "openrouter") else "openai",
+                                                                  requested_model=mod, previous_provider=previous_modes[r_id])
                                 reconfigured_rooms += 1
                                 if rm.engine_idle_check()[0]:
                                     backend._drive_paperclip_async(rm, mode="sync")
                             backend.broadcast("room_update", {"room_id": r_id})
+                        if target_prov == "nvidia" and nvidia_transport == "hermes":
+                            backend._maybe_autostart_services()
                         data = backend.bootstrap(backend.active_room_id)
                         data["updated_agents"] = count
                         data["updated_rooms"] = reconfigured_rooms
@@ -1494,6 +2265,13 @@ def make_handler(backend, html_renderer):
 
                     room = backend.db.rooms[body["room_id"]]
 
+                    if p == "/api/paperclip/duel/start" and body.get("sync") is True:
+                        mode = {"step": "step", "reconcile": "poll"}.get(p.rsplit("/", 1)[-1], p)
+                        turn = backend._service_turn(room, mode)
+                        if not backend._services_ready(room, turn, mode=mode):
+                            backend._observe_service_recovery(room, turn, mode=mode)
+                            raise ValueError("Esperando al servicio. Consulta el estado de conexión en la sala.")
+
                     if p.startswith("/api/work/") and p.rsplit("/", 1)[-1] in {
                             "retry", "discard", "apply", "auto", "turn", "replay", "integrate", "changes", "cancel", "withdraw", "team"}:
                         status = room.status()
@@ -1515,7 +2293,9 @@ def make_handler(backend, html_renderer):
                         if room.engine() == "paperclip":
                             pc_d = room.d.setdefault("paperclip", {})
                             chain = pc_d.get("auto_chain")
-                            should_unpause = bool(
+                            commit_order = master_orchestrator.requests_commit(text)
+                            read_only = master_orchestrator.forbids_commit(text)
+                            should_unpause = not (commit_order or read_only) and bool(
                                 paperclip_engine.is_proceed_command(text)
                                 or (
                                     paperclip_engine._AUTONOMOUS_ACTION_RE.search(text)
@@ -1524,17 +2304,20 @@ def make_handler(backend, html_renderer):
                                     and not text.rstrip().endswith("?")
                                 )
                             )
-                            if isinstance(chain, dict):
+                            if room.d.get("blocked") or master_orchestrator.team_order(text):
+                                # An unrelated request must not silently restart a paused worker.
+                                should_unpause = False
+                            if isinstance(chain, dict) and should_unpause:
                                 chain["completed"] = 0
                                 chain["consecutive_inconclusive"] = 0
-                                if should_unpause:
-                                    chain["paused"] = False
-                                    room.d["blocked"] = False
-                                room.save()
-                            elif should_unpause and room.d.get("blocked"):
-                                room.d["blocked"] = False
+                                chain["paused"] = False
                                 room.save()
                             req_id = body.get("request_id")
+                            if req_id and room.db.execute("SELECT id FROM events WHERE key=?",
+                                                          (f"master-msg-{room.id}-{req_id}",)).fetchone():
+                                return self._json({"room": backend.serialize_room(room),
+                                                   "rooms": [backend.room_summary(r) for r in list(backend.db.rooms.values())],
+                                                   "budget": backend.db.get_budget_summary()})
                             msg_id = room.human(text, body.get("reply"), request_id=req_id)
                             backend._drive_paperclip_chat_async(
                                 room,
@@ -1543,7 +2326,7 @@ def make_handler(backend, html_renderer):
                                 origin_channel="master",
                                 message_id=msg_id,
                                 request_id=req_id,
-                                allow_auto_execute=automation.delegated(room),
+                                allow_auto_execute=not read_only and (automation.delegated(room) or commit_order),
                                 try_orchestrate=True,
                             )
                         else:
@@ -1551,6 +2334,7 @@ def make_handler(backend, html_renderer):
                     elif p == "/api/consult":
                         mode = body.get("mode", "inspect")
                         check(mode in ("team", "search", "inspect"), "Consulta desconocida.")
+                        check(not room.d.get("blocked"), "La sala está en pausa. Pulsa Reanudar antes de consultar al equipo.")
                         if room.adopt_preferred_engine():
                             backend._maybe_autostart_services()
                         prompt_text = (
@@ -1561,15 +2345,23 @@ def make_handler(backend, html_renderer):
                             else "Revisa el código"
                         )
                         if room.engine() == "paperclip":
-                            pc_d = room.d.setdefault("paperclip", {})
-                            chain = pc_d.setdefault("auto_chain", {})
-                            chain["completed"] = 0
-                            chain["consecutive_inconclusive"] = 0
-                            chain["paused"] = False
-                            room.d["blocked"] = False
-                            room.save()
+                            review = dialogue_runner.pending_review(room) if mode == "search" else None
+                            expected_review = body.get("pending_review_id")
+                            if mode == "search" and (expected_review or (review and review["state"] not in ("stale", "incomplete"))):
+                                if review and (not expected_review or expected_review == review["review_id"]):
+                                    backend._resume_paperclip_review_async(room, review)
+                                return self._json({
+                                    "room": backend.serialize_room(room),
+                                    "rooms": [backend.room_summary(r) for r in list(backend.db.rooms.values())],
+                                    "budget": backend.db.get_budget_summary(),
+                                })
                             if mode != "team":
                                 backend.check_project_action(room)
+                            # A read-only question or a rejected request must not restart automation.
+                            if mode == "search" and automation.delegated(room):
+                                chain = room.d["paperclip"].setdefault("auto_chain", {})
+                                chain.update(completed=0, consecutive_inconclusive=0, paused=False)
+                                room.save()
                             msg_id = room.human(prompt_text)
                             backend._drive_paperclip_chat_async(
                                 room,
@@ -1579,6 +2371,7 @@ def make_handler(backend, html_renderer):
                                 message_id=msg_id,
                                 request_id=None,
                                 team_discussion=True,
+                                project_search=mode == "search",
                                 allow_auto_execute=mode == "search" and automation.delegated(room),
                             )
                         else:
@@ -1588,57 +2381,7 @@ def make_handler(backend, html_renderer):
                     elif p == "/api/stop":
                         action = body.get("action") or ("resume" if room.d.get("blocked") else "stop")
                         if room.engine() == "paperclip":
-                            pc_d = room.d.setdefault("paperclip", {})
-                            chain = pc_d.setdefault("auto_chain", {})
-                            task = pc_d.get("active_task")
-                            if action == "stop":
-                                room.d["blocked"] = True
-                                chain["paused"] = True
-                                chain["active"] = False
-                                chain["finishing"] = False
-                                if task and task.get("state") in ("running", "ready", "retry_pending"):
-                                    paperclip_engine.pause_task(room, reason="Pausado por MASTER")
-                                else:
-                                    room.save()
-                                paperclip_engine.orchestrator_announce(
-                                    room,
-                                    "Ciclo autónomo pausado. Pulsa «Reanudar» o escribe «Sigue» cuando quieras que el equipo continúe.",
-                                    evidence={"kind": "auto_chain_paused"},
-                                )
-                            elif action == "resume":
-                                room.d["blocked"] = False
-                                chain["paused"] = False
-                                chain["consecutive_inconclusive"] = 0
-                                room.save()
-                                if task and task.get("state") in ("paused", "blocked", "retry_pending"):
-                                    paperclip_engine.resume_task(room)
-                                elif not task and automation.delegated(room):
-                                    prop = pc_d.get("last_proposal") or {}
-                                    started_prop = False
-                                    if prop.get("path") and prop.get("revision") and prop.get("based_on") and not prop.get("important"):
-                                        try:
-                                            paperclip_engine.start_chat_proposal(room, prop["revision"], prop["based_on"])
-                                            started_prop = True
-                                        except ValueError:
-                                            started_prop = False
-                                    if not started_prop:
-                                        chain["active"] = True
-                                        room.save()
-                                        ev_id = paperclip_engine.orchestrator_announce(
-                                            room,
-                                            "Reanudo el ciclo continuo con el equipo para revisar lo aprendido y proponer la siguiente mejora.",
-                                            evidence={"kind": "auto_chain_resumed"},
-                                        )
-                                        backend._drive_paperclip_chat_async(
-                                            room,
-                                            text="@equipo Reanudamos el ciclo continuo. Revisad los aprendizajes previos del chat y proponed la siguiente mejora concreta sobre el código.",
-                                            author="MASTER IA",
-                                            origin_channel="master",
-                                            message_id=ev_id,
-                                            request_id=f"auto-resume-{ev_id}",
-                                            team_discussion=True,
-                                            allow_auto_execute=True,
-                                        )
+                            backend._studio_control(room, action)
                         else:
                             if action == "resume" and room.d["blocked"]:
                                 backend.sv.resume(room, confirmed=body.get("confirmed") is True)
@@ -1750,48 +2493,20 @@ def make_handler(backend, html_renderer):
                         )
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})
-                    elif p == "/api/paperclip/step":
-                        res = paperclip_engine.run_next_turn(room, test_command=body.get("test_command"))
-                        backend.broadcast("room_update", {"room_id": room.id})
-                        return self._json({"result": res, "room": backend.serialize_room(room),
-                                           "budget": backend.db.get_budget_summary()})
-                    elif p == "/api/paperclip/reconcile":
-                        res = paperclip_engine.reconcile(room)
-                        backend.broadcast("room_update", {"room_id": room.id})
-                        return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/pause":
-                        res = paperclip_engine.pause_task(room, reason=body.get("reason", "Pausado desde Dot Chat"))
-                        pc_d = room.d.setdefault("paperclip", {})
-                        chain = pc_d.setdefault("auto_chain", {})
-                        chain["paused"] = True
-                        chain["active"] = False
-                        chain["finishing"] = False
-                        room.d["blocked"] = True
-                        room.save()
-                        backend.broadcast("room_update", {"room_id": room.id})
+                        res = backend._studio_control(room, "stop", reason=body.get("reason", "Pausado desde Dot Chat"))
                         return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/resume":
-                        res = paperclip_engine.resume_task(room)
+                        res = backend._studio_control(room, "resume")
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/finish-release":
                         check(room.engine() == "paperclip", "Usa una sala de Paperclip para cerrar la versión.")
-                        res = paperclip_engine.request_finish_release(room)
-                        if res.get("action") == "run_final_polish":
-                            backend._drive_paperclip_chat_async(
-                                room,
-                                text=res["prompt"],
-                                author="MASTER IA",
-                                origin_channel="master",
-                                message_id=res["event_id"],
-                                request_id=f"finish-release-{res['event_id']}",
-                                team_discussion=True,
-                                allow_auto_execute=True,
-                            )
+                        res = backend._studio_control(room, "finish")
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/paperclip/cancel":
-                        res = paperclip_engine.cancel_task(room, reason=body.get("reason", "Cancelada desde Dot Chat"))
+                        res = backend._studio_control(room, "cancel", reason=body.get("reason", "Cancelada desde Dot Chat"))
                         backend.broadcast("room_update", {"room_id": room.id})
                         return self._json({"result": res, "room": backend.serialize_room(room)})
                     elif p == "/api/rooms/new-chat":
@@ -1851,6 +2566,8 @@ def make_handler(backend, html_renderer):
                         msg_id = room.human(prompt_txt or "⚔️ Lanza un Duelo A/B con dos enfoques del equipo")
                         def _duel_job(r=room, pt=prompt_txt, rp=req_path, ep=extra_p, mid=msg_id):
                             try:
+                                if not backend._services_ready(r, f"duel:{mid}", wait=True):
+                                    return
                                 paperclip_engine.run_duel(
                                     r,
                                     prompt=pt,
@@ -1900,7 +2617,7 @@ def make_handler(backend, html_renderer):
                                            "budget": fresh["budget"]})
                     return self._json({
                         "room": backend.serialize_room(room),
-                        "rooms": [backend.room_summary(r) for r in backend.db.rooms.values()],
+                        "rooms": [backend.room_summary(r) for r in list(backend.db.rooms.values())],
                         "budget": backend.db.get_budget_summary(),
                     })
             except Exception as exc:

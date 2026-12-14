@@ -45,6 +45,19 @@ def accept_pending(room):
                      "La próxima búsqueda usará la delegación.")
 
 
+def is_progress_query(text):
+    if re.fullmatch(r"[¿?\s]*\?[¿?\s]*", text or ""):
+        return True
+    query = " ".join((text or "").casefold().strip(" ¿?¡!.").split())
+    query = re.sub(r"^@?(?:master[ _-]*ia|dekaz|equipo)[,:]? +[¿¡]?", "", query)
+    if query == "hola" and "?" in text:
+        return True
+    return bool(re.fullmatch(
+        r"(?:y ahora(?: qu[eé])?|qu[eé] pasa|qu[eé] ha pasado|c[oó]mo (?:va|vais|vamos|vas)(?: (?:la tarea|la mejora|el proyecto|esto))?"
+        r"|estado(?: de la (?:mejora|tarea)| del proyecto)?|qu[eé] (?:falta|queda pendiente)|en qu[eé] fase estamos)", query
+    ))
+
+
 def progress(room, text, reply=None):
     """Handle short follow-ups using the current draft or recorded work."""
     query = " ".join(text.casefold().strip(" ¿?¡!.").split())
@@ -55,10 +68,7 @@ def progress(room, text, reply=None):
         return None
     verify = consult.verification_requested(text)
     proceed = not is_question and query in {"dale", "adelante", "hazlo", "aplica eso", "implementa eso"}
-    if not (verify or proceed or re.fullmatch(
-        r"(?:@?dekaz,? )?¿?(?:c[oó]mo (?:va|vais|vamos|vas)(?: (?:la tarea|la mejora|el proyecto|esto))?"
-        r"|estado(?: de la (?:mejora|tarea)| del proyecto)?|qu[eé] (?:falta|queda pendiente)|en qu[eé] fase estamos)", query
-    )):
+    if not (verify or proceed or is_progress_query(text)):
         return None
     d, w, job = room.d, room.d.get("work") or {}, room.d.get("job") or {}
     status = room.status()

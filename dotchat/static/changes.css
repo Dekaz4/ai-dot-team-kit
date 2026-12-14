@@ -1,0 +1,179 @@
+/* The code surface stays dark alongside both light and dark conversations. */
+#detailsChanges {
+  --changes-ink: #edf4ff;
+  --changes-muted: #a9bad4;
+  --changes-border: #2b3d58;
+  --changes-green: #63efb4;
+  --changes-red: #ff847b;
+  --changes-mono: "IBM Plex Mono", "Cascadia Mono", Consolas, monospace;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  background: #0e192c;
+  color: var(--changes-ink);
+  color-scheme: dark;
+  container-type: inline-size;
+}
+#detailsChanges :is(button, select) {
+  cursor: pointer;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  min-height: 30px;
+  border: 0;
+  border-radius: 6px;
+}
+#detailsChanges :is(button, select):hover:not(:disabled) { background: #263d5e; }
+#detailsChanges :is(button, select):disabled { opacity: .46; cursor: default; }
+#detailsChanges :is(button, select, [tabindex]):focus-visible {
+  outline: 2px solid #78abff;
+  outline-offset: -2px;
+}
+#detailsChanges .change-action {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid #435878;
+  font-weight: 550;
+}
+.changes-header, .changes-footer, .changes-footer span, .change-counts, #changeTests h3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.changes-header {
+  min-width: 0;
+  margin: 14px 18px 8px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--changes-border);
+  background: #111f35;
+}
+.change-ext {
+  display: inline-grid;
+  place-items: center;
+  font: 800 10px/1 var(--changes-mono);
+  background: #b7c8e5;
+  color: #0e192c;
+  padding: 4px;
+  border-radius: 4px;
+  min-width: 21px;
+  height: 21px;
+}
+.change-ext[data-ext="JS"], .change-ext[data-ext="MJS"] { background: #ffda4b; }
+.change-ext[data-ext="HTML"] { background: #ffa174; }
+.change-ext[data-ext="PY"], .change-ext[data-ext="TS"], .change-ext[data-ext="CSS"] { background: #78bfff; }
+#detailsChanges #changeFile {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 600 14px/1.4 var(--changes-mono);
+}
+#changeFile :is(optgroup, option) { background: #15243b; color: var(--changes-ink); }
+.change-counts { font: 14px var(--changes-mono); color: var(--changes-green); }
+.change-counts b + b { color: var(--changes-red); }
+#detailsChanges :is(#previousChangeFile, #nextChangeFile) {
+  font: 22px/1 sans-serif;
+  color: #c9d7ea;
+  padding: 0 7px;
+}
+#nextChangeFile { margin-left: -9px; }
+
+#changeWorkspace {
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-rows: minmax(0,1fr) 6px clamp(90px, var(--tests-height, 30%), calc(100% - 96px));
+}
+#changeCode, #changeTests { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+#changeCode { padding: 2px 0 14px; }
+#changeLines {
+  font: var(--code-size, 15px)/1.62 var(--changes-mono);
+  width: max-content;
+  min-width: 100%;
+  tab-size: 4;
+}
+.change-line {
+  display: flex;
+  align-items: baseline;
+  padding-right: 1em;
+  border-left: 3px solid transparent;
+}
+.change-line code { white-space: pre; font: inherit; color: inherit; }
+.change-line.insert { background: #103c39; border-left-color: #31c78a; }
+.change-line.delete { background: #432536; border-left-color: #f3666b; }
+.change-line.range { background: #182b47; color: #97bff4; }
+.change-number, .change-sign { flex: none; user-select: none; color: #94a8c7; }
+.change-number { width: 5.6ch; padding-right: 1ch; text-align: right; border-right: 1px solid #31425a; }
+.change-sign { width: 3ch; text-align: center; }
+.insert .change-sign { color: var(--changes-green); }
+.delete .change-sign { color: var(--changes-red); }
+.syntax-keyword { color: #8bc8ff; }
+.syntax-call { color: #ffdd8f; }
+.syntax-comment { color: #a1b4c8; }
+.syntax-string { color: #9af0d7; }
+.syntax-number { color: #e4adff; }
+#moreChangeLines { margin: 12px 0 0 18px; }
+
+#changeTests { padding: 17px 22px 10px; }
+#changeTests h3 { margin: 0; font-size: 17px; font-weight: 650; }
+#changeTests h3 span { margin-left: auto; color: var(--result-color); font-size: 14px; }
+#changeTests .passed { --result-color: var(--changes-green); }
+#changeTests .failed { --result-color: var(--changes-red); }
+#changeTests .unknown { --result-color: var(--changes-muted); }
+#changeTests .ui-icon { color: var(--result-color, var(--changes-muted)); vertical-align: middle; }
+#changeTests .passed .ui-icon {
+  width: 17px;
+  height: 17px;
+  color: #0c3025;
+  padding: 2px;
+  border-radius: 50%;
+  background: var(--changes-green);
+  stroke-width: 3px;
+}
+#changeTests h3 .ui-icon { width: 20px; height: 20px; }
+.test-track { display: flex; gap: 5px; margin: 13px 0; }
+.test-track i { flex: 1; background: var(--result-color); height: 6px; border-radius: 5px; }
+#changeTests ul { list-style: none; padding: 0; margin: 0; }
+#changeTests li {
+  border-top: 1px solid var(--changes-border);
+  padding: 10px 0;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font: 13px/1.5 var(--changes-mono);
+  overflow-wrap: anywhere;
+}
+#changeTests summary { cursor: pointer; }
+#changeTests li small { flex: none; margin-left: auto; color: var(--changes-muted); font: 12px "Inter", sans-serif; }
+#changeTests p, .change-note {
+  margin: 12px 0 0;
+  font: 14px/1.5 "Inter", "Segoe UI", sans-serif;
+  color: var(--changes-muted);
+  overflow-wrap: anywhere;
+}
+#detailsChanges > .change-note, #changeLines .change-note { margin: 14px 20px; max-width: calc(100cqw - 40px); }
+.changes-footer {
+  border-top: 1px solid var(--changes-border);
+  min-width: 0;
+  padding: 12px 18px;
+  color: #dae6f8;
+  font-size: 13px;
+  gap: 14px;
+}
+.changes-footer > span { min-width: 0; overflow-wrap: anywhere; }
+.changes-footer > span:first-child { margin-right: auto; }
+.change-reviewer .ui-icon { color: var(--changes-green); stroke-width: 3; }
+@container (max-width: 580px) {
+  .changes-header { margin: 9px 10px 6px; gap: 6px; }
+  .changes-footer { padding: 8px 10px; gap: 6px 10px; font-size: 12px; flex-wrap: wrap; }
+  #changeTests { padding: 12px; }
+  #detailsChanges .change-action { font-size: 12px; padding: 4px 7px; }
+  #nextChangeFile { margin-left: -5px; }
+}
+@container (max-width: 390px) {
+  #previousChangeFile, #nextChangeFile { display: none; }
+  .change-ext { display: none; }
+}

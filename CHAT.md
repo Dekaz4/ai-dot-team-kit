@@ -2,10 +2,22 @@
 
 Dot Chat abre una ventana de escritorio con una interfaz web local en `127.0.0.1`. En el chat, tus mensajes aparecen a la derecha como **MASTER · Propietario**. Los que llegan por el canal de tu Dot personal también aparecen a la derecha, como **Dekaz · Dot personal**. Los participantes del equipo aparecen a la izquierda. En las salas de Paperclip, **MASTER IA** es el coordinador que puede responder o dar la palabra a un especialista.
 
+## Distribución y tamaños
+
+El selector de la cabecera abre **Proyectos**. El botón de rama muestra la carpeta y la revisión de Git. La rueda dentada abre las conexiones y los modelos. En la sala, pulsa los avatares para ver **Equipo** o los tres puntos para consultar las acciones de la versión.
+
+- **Plan**, **Código**, **Revisión** y **Entrega** abren el objetivo, los archivos, la actividad y la vista previa de la sala de Paperclip.
+- En **Cambios**, elige un archivo y alterna entre **Archivo** y **Diferencias**. El panel inferior muestra las pruebas registradas para esa versión. Al abrir un archivo desde un mensaje con versión, usa **Volver a actual** para salir del historial.
+- Arrastra la línea azul para cambiar el ancho de la conversación y la línea sobre **Pruebas** para cambiar su altura. También puedes enfocar un separador con Tab y moverlo con las flechas.
+- El botón del monitor abre **Apariencia**. La escala inicial es del 90 % y admite del 75 % al 125 %. Puedes ajustar por separado los textos de chat y código y el tamaño de los avatares. **Restablecer** recupera los tamaños iniciales. La aplicación recuerda estos valores entre sesiones.
+- En ventanas estrechas, la barra de navegación cambia entre la conversación y el panel seleccionado. El icono de chat vuelve a la sala.
+
+[Plan del rediseño y criterios de aceptación](PLAN-INTERFAZ.md)
+
 ## Empezar
 
 1. Con Python 3.11 o posterior y Git, abre **Chat.pyw** o ejecuta `python -B -m dotchat --repo RUTA` desde la carpeta del kit. Indica la raíz de un repositorio local con rama y al menos un commit. Una sola instalación sirve para varios proyectos.
-2. Elige **Proyecto local** o **GitHub** y describe el objetivo si lo conoces. Deja marcada la configuración automática del equipo. El alta crea el estado local del kit si falta. Conserva la configuración de un proyecto ya incorporado.
+2. En **Proyectos**, elige **Vincular proyecto local** o **Explorar GitHub** y describe el objetivo si lo conoces. Deja marcada la configuración automática del equipo. El alta crea el estado local del kit si falta. Conserva la configuración de un proyecto ya incorporado.
 3. En **Conexiones, automatización y consumo**, comprueba los proveedores, modelos y límites. Puedes compartir una conexión o elegir una distinta en **Configurar agente**. La coordinación automática de encargos viene activada por defecto.
 4. Escribe **Mejorad este proyecto** para buscar una mejora o una orden concreta como **Actualiza #README.md para mostrar solo Dot Chat y Estandarte** para encargar ese cambio. Con delegación activa, el equipo continúa con la ejecución, revisión y cierre. Deja abierta la aplicación mientras trabajas desde su chat.
 
@@ -21,21 +33,36 @@ Dot Chat abre una ventana de escritorio con una interfaz web local en `127.0.0.1
 
 ## Elegir motor y conexión
 
-En **Detalles → Actividad → Motor de esta sala** se ve qué ruta usa el proyecto.
+En **Actividad → Motor de esta sala** se ve qué ruta usa el proyecto.
+
+### Ejecutar una mejora con OpenCode
+
+Desde el chat de MASTER puedes pedir «@equipo, buscad una mejora en este proyecto y haced un commit». El equipo necesita concretar el archivo, el cambio y su prueba antes de abrir la tarea de implementación. Puedes seguir la entrega en la rama de la tarea. Los permisos de integración y publicación en GitHub se gestionan por separado.
+
+En una sala Paperclip, abre **Conexiones → OpenCode y Hermes en esta sala** o **Actividad → Ejecutor OpenCode**. Marca **Usar OpenCode para los turnos de implementación**. Si también marcas **Coordinar y revisar con Hermes**, las consultas y revisiones pasan por Hermes aunque hayas elegido la API directa de NVIDIA en el ajuste global. Puedes activar OpenCode en varios repositorios, en una sola sala por repositorio. Usa perfiles y puertos distintos de Hermes si necesitas combinar salas con OpenAI y NVIDIA.
+
+Elige el modelo de NVIDIA Build por su identificador de catálogo. Puedes usar el predeterminado para varios agentes o asignar otro en **Modelo por agente ejecutor**. En Windows, **Clave de NVIDIA Build** guarda la clave protegida con DPAPI. También puedes iniciar Dot Chat con `NVIDIA_API_KEY` en su entorno. **Comprobar binario local** consulta la versión instalada. **Probar modelo con un ejemplo** envía un archivo ficticio a NVIDIA y puede consumir cuota.
+
+Revisa los permisos antes de activar la sala. El turno incluye el encargo, sus criterios, la versión y los archivos permitidos. Puedes autorizar por separado observaciones adicionales y memoria. OpenCode también incluye metadatos de su entorno en la petición, como la ruta del directorio privado de sesión, que puede contener el nombre de la cuenta del sistema. Elige material adecuado para el endpoint de prueba de NVIDIA.
+
+Al empezar la implementación, Dot Chat abre OpenCode 1.19.x en segundo plano. Le proporciona el contenido de los archivos como datos y recibe el texto propuesto, con las herramientas del agente desactivadas. Python valida y prueba el candidato. Ante un fallo, la sala conserva un diagnóstico breve para el siguiente intento. Un dictamen del revisor aparece después de que exista un commit entregado. Puedes pulsar **Pausar** mientras se ejecuta una prueba local. Desde ese momento, el turno pierde el permiso de publicar. Espera a que termine el trabajador antes de reanudar.
+
+**¿Cómo va?** consulta la tarea registrada en la sala. **Sigue** retoma el encargo pendiente según su fase. Dot Chat guarda la memoria por sala y agente, y asocia la sesión de OpenCode con una tarea, un modelo y unos permisos concretos. Al corregir un cambio, reutiliza la sesión compatible o reconstruye el encargo a partir del estado local. La comprobación de salud y los ensayos con servicios simulados se describen en el [plan del piloto](docs/piloto-opencode.md).
 
 | Motor de la sala | Cómo se prepara | Dónde seguir el encargo |
 | --- | --- | --- |
-| **DotKit local** | El alta inicial puede elegirlo si no hay otra sala de Paperclip ni una conexión a Hermes configurada. Configura el proveedor de los participantes para obtener respuestas. | La mejora y sus turnos se registran en la rama `team-state`. |
-| **Paperclip + Hermes** | Entre tareas, usa **Activar Paperclip + Hermes**, **Salud** y **Sincronizar equipo**. Si Paperclip requiere aprobar un alta, aparece **Aprobar alta**. | Paperclip identifica el encargo, Dot Chat conserva su progreso y Git registra las entregas. En **Actividad** puedes consultar el responsable, la fase y la memoria. |
+| **DotKit local** | Al vincular un repositorio, es la opción predeterminada si no hay salas Paperclip ni conexión a Hermes y el proveedor predeterminado es distinto de NVIDIA. Configura el proveedor de los participantes para obtener respuestas. | La mejora y sus turnos se registran en la rama `team-state`. |
+| **Paperclip + Hermes** | Para cambiar de motor entre tareas, usa **Activar Paperclip + Hermes**. En la sala Paperclip, pulsa **Comprobar** en **Servicios de esta sala** y después **Sincronizar equipo**. Si Paperclip requiere aprobar un alta, aparece **Aprobar alta**. | Paperclip identifica el encargo, Dot Chat conserva su progreso y Git registra las entregas. En **Actividad** puedes consultar el responsable, la fase y la memoria. |
 
 **Modo global del estudio** está en **Conexiones, automatización y consumo**. Sus botones reconfiguran los agentes y las salas de Paperclip de esta instalación. Elige el modo global cuando quieras cambiar todo el estudio.
 
-- **Activar OpenAI Auto en todos los agentes** selecciona el enrutado de OpenAI. En una sala de Paperclip, Dot Chat realiza los turnos a través de Hermes Gateway. Comprueba en **Salud** la conexión y los modelos que anuncia el gateway.
+- **Activar OpenAI Auto en todos los agentes** selecciona el enrutado de OpenAI. En una sala de Paperclip, Dot Chat realiza los turnos de conversación y revisión a través de Hermes Gateway. Comprueba la conexión en **Servicios de esta sala**.
+- **Activar NVIDIA Nemotron en todos** aplica la selección de NVIDIA al estudio. Elige **API de NVIDIA** o **Hermes Agent** en la tarjeta de NVIDIA. El modo combinado de OpenCode y Hermes utiliza Hermes para coordinar y revisar.
 - **Activar OpenRouter Gratis ($0) en todos** requiere la clave de OpenRouter del alias `DEFAULT` o la variable `OPENROUTER_API_KEY`. Paperclip sigue gestionando los encargos. Dot Chat consulta OpenRouter directamente para obtener las respuestas y puede probar otro modelo `:free` o `openrouter/free` ante saturación. La disponibilidad depende del catálogo y la cuota de la cuenta.
 
 ## Trabajar con GitHub
 
-1. **Explorar GitHub**, encima de la lista de proyectos, abre el buscador. **Detalles → GitHub** abre el proyecto de la sala. El botón **Detalles** está junto a **Buscar mejoras**. Se comprueba la cuenta de [GitHub CLI](https://cli.github.com/) de este PC. Si falta la sesión en Windows, pulsa **Conectar con GitHub**, sigue la ventana de GitHub CLI y pulsa **Comprobar conexión**. En una terminal puedes usar `gh auth login --hostname github.com --web --git-protocol https`. Evita pegar tokens en el chat.
+1. **Explorar GitHub**, encima de la lista de proyectos, abre el buscador. El icono de **GitHub** de la barra de navegación abre el proyecto de la sala. Se comprueba la cuenta de [GitHub CLI](https://cli.github.com/) de este PC. Si falta la sesión en Windows, pulsa **Conectar con GitHub**, sigue la ventana de GitHub CLI y pulsa **Comprobar conexión**. En una terminal puedes usar `gh auth login --hostname github.com --web --git-protocol https`. Evita pegar tokens en el chat.
 2. Busca entre tus repositorios y los de tus organizaciones, o pega una URL de GitHub o `propietario/repositorio`. **Clonar y abrir sala** crea una copia de la rama predeterminada bajo la carpeta privada de datos y configura el equipo. Si esa copia ya existe se reutiliza tal como está, sin actualizar ni sobrescribir tu trabajo. También puedes vincular una copia existente con **Proyecto local** si tiene un origen `origin` de GitHub.
 3. En **Proyecto de esta sala** puedes consultar archivos de texto versionados de la copia local. Pide al equipo que la revise o encárgale una mejora desde el chat. Las operaciones del equipo siguen las preferencias de delegación y de proveedores del proyecto, incluso en repositorios privados.
 4. Para compartir la versión integrada, abre **GitHub → Proyecto de esta sala**. Comprueba el repositorio, la cuenta y el commit. **Publicar en una rama nueva** envía ese commit y sus antecesores pendientes si tienes permiso, y comprueba la referencia resultante. La rama principal remota queda intacta. No se suben la base del chat ni la rama independiente de estado. Revisa los datos del historial antes de publicar. Si hay cambios sin confirmar, historial divergente o combinado, o contenido que no se puede comprobar, la publicación queda bloqueada.
@@ -45,7 +72,7 @@ En **Detalles → Actividad → Motor de esta sala** se ve qué ruta usa el proy
 ## Coordinar desde tu Dot personal
 
 1. Concede a tu Dot acceso al PC desde la aplicación de escritorio de ChatGPT siguiendo la [guía de OpenAI](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot).
-2. En **Detalles del proyecto → Actividad** pulsa **Mi Dot de ChatGPT → Activar en esta sala**. Usa **Copiar instrucciones** y **Abrir mi Dot**. Pega las instrucciones en tu conversación con el Dot. La aplicación no envía ese mensaje por ti ni importa tu cuenta o tu memoria.
+2. En **Actividad** pulsa **Mi Dot de ChatGPT → Activar en esta sala**. Usa **Copiar instrucciones** y **Abrir mi Dot**. Pega las instrucciones en tu conversación con el Dot. La aplicación no envía ese mensaje por ti ni importa tu cuenta o tu memoria.
 3. Tu Dot puede leer el estado de la sala, ver el equipo y los últimos doce mensajes abreviados, comentar prioridades, convocar a `@equipo` o a participantes concretos y pedir una inspección. Con la delegación activa también puede buscar una mejora o encargar un cambio concreto e iniciar el flujo habitual con los proveedores configurados. El canal no concede acceso a las acciones de publicación o aprobación manual. Una petición aceptada puede consumir saldo.
 
 **Mantener activo al cerrar** conserva el canal de esa sala. Copia las instrucciones actualizadas una vez. Tu Dot puede usar `MiDot.py estado` y `MiDot.py revisar "tema o archivo"` desde tareas de archivos locales, con la ventana cerrada. La revisión fija una versión de Git y lee los archivos pertinentes en segundo plano. No consume API. Divide la petición por temas o indica la ruta de un archivo para acotar la lectura.
@@ -60,9 +87,9 @@ El intercambio se valida contra el turno y la revisión del proyecto. Otros proc
 
 ## Quién participa
 
-En **Detalles del proyecto → Equipo**, junto al nombre de cada agente aparecen su función, actividad y modelo. En reposo se muestra la conexión configurada (por ejemplo, **OpenAI · Auto**); durante el turno aparece el modelo elegido en cuanto el motor lo comunica. Los mensajes conservan el modelo registrado al responder. El filtro distingue **Todos**, **En tarea** y **Ahora**: tener una tarea asignada no significa que haya una llamada en curso. Despliega la ficha para consultar la responsabilidad o configurar el agente.
+En **Equipo**, junto al nombre de cada agente aparecen su función, actividad y modelo. En reposo se muestra la conexión configurada (por ejemplo, **OpenAI · Auto**); durante el turno aparece el modelo elegido en cuanto el motor lo comunica. Los mensajes conservan el modelo registrado al responder. El filtro distingue **Todos**, **En tarea** y **Ahora**: tener una tarea asignada no significa que haya una llamada en curso. Despliega la ficha para consultar la responsabilidad o configurar el agente.
 
-La cabecera muestra la rama de destino y un enlace al repositorio si el `origin` identifica un proyecto de GitHub, incluso sin iniciar sesión. Si no hay uno reconocido, muestra **Proyecto local**. En ventanas estrechas, el botón **Detalles del proyecto**, junto a **Buscar mejoras**, abre el panel de equipo y actividad.
+Pulsa la rama de la cabecera para consultar la carpeta, la rama de destino y el commit revisado. Si la aplicación se abrió desde otra carpeta, **Abrir sala de Dot Chat** permite vincularla como proyecto con su propio historial. La cabecera enlaza al repositorio si el `origin` identifica un proyecto de GitHub, incluso sin iniciar sesión. Si no hay uno reconocido, muestra **Proyecto local**. En ventanas estrechas, usa **⋯ → Repositorio y versión**.
 
 El alta cruza el objetivo con las señales del repositorio, sus módulos, manifiestos, documentación y pruebas. El análisis por módulos lee como máximo 4.096 archivos y 16 MiB en conjunto. El equipo dispone de un catálogo ampliable de 100 especialidades. Si la inspección es parcial, comprueba qué faltó antes de dar por cubierta un área.
 
@@ -95,6 +122,44 @@ En **DotKit local**, el flujo del chat es el siguiente.
 Las comprobaciones de Python, JSON y texto son estáticas. Para un hallazgo de espera de procesos hay además un ensayo aislado con procesos de prueba controlados. Ese ensayo no ejecuta el código del proyecto. Si necesitas pruebas funcionales, ejecútalas sobre la versión revisada en un entorno autorizado antes de integrar. La aprobación de un agente no demuestra que se haya ejecutado la batería de pruebas del proyecto.
 
 ## Fallos, consumo y recuperación
+
+### Identificar la instalación y la sala
+
+En Windows, abre las propiedades de **Abrir-Dot-Chat.lnk**. El archivo `Chat.pyw` de **Destino** identifica el código que ejecutas. El argumento `--data` identifica la carpeta con la base privada `chat.sqlite` y `--repo` indica el proyecto inicial. Una sala puede analizar un repositorio diferente de la carpeta que contiene la aplicación. Para identificar la versión del código, ejecuta `git rev-parse HEAD` y `git status --short` en la carpeta de `Chat.pyw`.
+
+### Recuperar un turno de Paperclip
+
+| Lo que muestra la sala | Qué ocurre |
+| --- | --- |
+| Esperando servicio | Studio comprueba si la API necesaria está disponible. Conserva una incidencia y actualiza su estado al recuperar el servicio. |
+| Configuración de proveedor pendiente | Un turno en curso conserva el proveedor que aceptó el trabajo. La nueva configuración se aplica al siguiente turno. En OpenRouter Free, Dot Chat consulta el modelo directamente y Paperclip registra el trabajo. |
+| Envío incierto | La reconciliación busca el identificador original. Los turnos nuevos guardan ambas URLs. Si cambia un destino, restáuralo para consultar el turno anterior. Los turnos históricos pueden carecer de esa información. Dos respuestas de identificador desconocido mantienen la incertidumbre. |
+| Revisión en espera | **Buscar mejoras** conserva la petición, el commit y las intervenciones del equipo. Si OpenRouter limita las llamadas, **Sigue** se refiere a esa revisión. Dot Chat la retoma al vencer la espera o al volver a abrir la aplicación. |
+| Respuesta truncada | **Buscar mejoras** reintenta una vez con un fragmento acotado y pide archivo, línea, cambio y prueba. El revisor recibe la propuesta sobre el mismo commit. En creaciones HTML por etapas se conserva el último SHA completo para poder seguir con un documento mínimo y parches. |
+| Cambio grande pendiente de MASTER | El revisor emite su dictamen sobre un SHA concreto. MASTER decide sobre esa versión. Una modificación posterior requiere otra revisión. |
+
+La integración local actualiza la rama de destino del repositorio de la sala. El panel de GitHub distingue esa operación de la publicación de la rama y de la incorporación de la entrega en la rama remota de destino. Si GitHub está inaccesible, la confirmación remota sigue pendiente.
+
+El selector **OpenRouter Gratis ($0)** de Studio usa la conexión OpenRouter `DEFAULT` o su variable `OPENROUTER_API_KEY`. La prueba de conexión comprueba por separado la clave y el catálogo, sin pedir una respuesta al modelo. Al sincronizar la sala o preparar el siguiente turno se actualizan las fichas antiguas. Los alias por agente y los proveedores alternativos del modo genérico **Gratis** pertenecen a la configuración de conexiones.
+
+Para usar **NVIDIA Nemotron**, abre **Conexiones** y elige el transporte en la tarjeta NVIDIA. **API de NVIDIA** usa la clave de esa tarjeta o `NVIDIA_API_KEY` y conecta con `https://integrate.api.nvidia.com/v1`. **Hermes Agent** pide el proveedor NVIDIA al gateway de la sala en cada turno. Si Dot Chat inicia Hermes localmente, puedes guardar la clave en **Configurar clave de la API de NVIDIA**. Hermes la carga al arrancar. Si usas un gateway externo, configura la clave en ese gateway. El botón **Probar** consulta el catálogo o la configuración de Hermes sin generar texto.
+
+Hermes conserva las alternativas de proveedor configuradas en su propio perfil. Para limitar también los fallos de servicio a NVIDIA, desactiva esas alternativas en Hermes o selecciona **API de NVIDIA**.
+
+En automático, Dot Chat consulta el catálogo de la conexión elegida. Prefiere Nano para mensajes breves y Ultra (`nvidia/nemotron-3-ultra-550b-a55b`) para coordinación, trabajo técnico y revisión. Si falta el modelo preferido, elige otro modelo de chat compatible del catálogo. La versión `nvidia/nemotron-3-super-120b-a12b` está retirada de la selección. Si habías fijado ese modelo en una ficha, elige **Auto** u otro modelo compatible. Los turnos ya enviados conservan su conexión para la recuperación.
+
+Antes de una migración, comprueba la copia en un directorio nuevo. Desde la carpeta de la aplicación puedes ejecutar lo siguiente en Python, sustituyendo las dos rutas por las tuyas. Los recuentos se contrastan con el manifiesto y SQLite comprueba la integridad. Las credenciales protegidas por Windows dependen de la cuenta que creó la copia.
+
+```python
+from pathlib import Path
+from dotchat.backup import create_backup, restore_backup
+
+respaldo = create_backup(Path("ruta/a/datos"))
+resultado = restore_backup(respaldo["archive"], Path("ruta/nueva/ensayo"))
+print(resultado["integrity"], resultado["counts"])
+```
+
+La integración continua de Windows usa repositorios temporales, Git real y proveedores simulados. La prueba de Studio abre la aplicación mediante un acceso directo de ensayo y comprueba la vista previa en Chrome. Para repetir el caso del juego desde la revisión histórica, define `DOTCHAT_RACING_BASE_REPO` con un repositorio que contenga `733e28eb36` y ejecuta `python -B -m unittest tests.test_racing_acceptance`. La prueba escribe las referencias en su propio repositorio temporal.
 
 En Windows, Dot Chat puede iniciar servicios **ya instalados y configurados** en segundo plano. Los puertos locales predeterminados son `3100` para Paperclip y `8642` para Hermes Gateway. Si una sala muestra un error de conexión, consulta **Detalles → Actividad → Salud** para identificar el servicio afectado. Comprueba el endpoint configurado y su registro antes de volver a enviar el encargo. Paperclip conserva su instancia y base de datos. Para arrancarlos con la ventana de Dot Chat cerrada, usa `pythonw.exe -B Chat.pyw --services-only` con el mismo `--data` de tu acceso directo. Los registros de arranque quedan en `services/paperclip.log` y `services/hermes.log` dentro de esa carpeta de datos.
 

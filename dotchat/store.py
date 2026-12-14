@@ -1,4 +1,5 @@
 """Private single-user session. One foreground process per store, durable events and DPAPI API vault."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -115,16 +116,89 @@ AGENT_TEMPLATES = [
 
 DEFAULT_PREFS = {
     "default_provider": "openai",
+    "nvidia_transport": "direct",
     "free_primary": "openrouter",
     "free_model": "openrouter/free",
     "theme": "pastel",
     "last_room_id": "",
     "auto_handoff": True,
     "auto_work": True,
+    "studio_nvidia_default": False,
     "delegated": None,  # Unset until a local operator chooses a policy.
     "max_hops": 3,
     "autonomous_cycles": -1,
 }
+
+APPEARANCE_LIMITS = {
+    "scale": (75, 125), "chat": (12, 22), "code": (11, 21),
+    "avatar": (24, 60), "split": (20, 80), "tests": (10, 75),
+}
+
+
+def _read_api_key(db, provider, alias):
+    if provider in ("free", "bridge", "ollama"):
+        return "", "", ""
+    row = db.execute("select value from settings where key=?", (f"cred:{provider}:{alias}",)).fetchone()
+    custom_url = ""
+    if row:
+        try:
+            data = json.loads(row[0])
+            custom_url = data.get("custom_url", "")
+            dec = unprotect_text(data.get("secret", ""))
+            if dec:
+                return dec, custom_url, "vault"
+        except Exception:
+            pass
+    env_val = os.getenv(connection(provider, alias), "").strip()
+    return env_val, custom_url, "env" if env_val else ""
+
+
+def options_for_service_start(data_dir):
+    """Resolve the same local gateway profile without opening or recovering a desktop session."""
+    path = (Path(data_dir).expanduser() / "chat.sqlite").resolve()
+    if not path.is_file():
+        return {}
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.execute("BEGIN")
+            row = db.execute("select value from settings where key='prefs'").fetchone()
+            prefs = json.loads(row[0]) if row else {}
+            # Read only connection selectors. Never unpack pending turns or their credentials.
+            modes = set()
+            for url, mode, project, approved in db.execute("""
+                    SELECT json_extract(data, '$.paperclip.hermes_url'), json_extract(data, '$.paperclip.llm_provider'),
+                           json_extract(data, '$.studio_project'), json_extract(data, '$.external_provider_consents.nvidia_build.approved')
+                      FROM rooms WHERE json_extract(data, '$.engine') = 'paperclip'
+                       AND json_extract(data, '$.opencode.enabled') = 1
+                       AND json_extract(data, '$.opencode.use_hermes') = 1"""):
+                if (url or "http://127.0.0.1:8642").rstrip("/") in ("http://127.0.0.1:8642", "http://localhost:8642"):
+                    selected = mode or prefs.get("default_provider", "openai")
+                    if project and selected != "openai" and not approved:
+                        continue
+                    modes.add("openai" if selected == "openai" else "nvidia")
+            if modes:
+                from . import opencode_settings
+                from types import SimpleNamespace
+                if len(modes) > 1:
+                    return {"hermes_url": ""}  # The desktop reports the conflicting profiles.
+                provider = modes.pop()
+                key, _, _ = _read_api_key(db, provider, "DEFAULT")
+                if provider == "nvidia" and not key:
+                    key = opencode_settings.nvidia_key(SimpleNamespace(db=db))
+                return {"studio_profile": path.parent / "services" / "studio-hermes",
+                        "hermes_api_key": _read_api_key(db, "hermes", "DEFAULT")[0],
+                        provider + "_api_key": key}
+            if (isinstance(prefs, dict) and prefs.get("default_provider") == "nvidia"
+                    and prefs.get("nvidia_transport") == "hermes"):
+                key, _, _ = _read_api_key(db, "nvidia", "DEFAULT")
+                return {"nvidia_api_key": key} if key else {}
+    except (sqlite3.Error, ValueError, AttributeError):
+        pass
+    return {}
+
+
+def nvidia_key_for_service_start(data_dir):
+    return options_for_service_start(data_dir).get("nvidia_api_key")
 
 
 def uid():
@@ -139,7 +213,7 @@ def check(ok, error):
 def safe(value, max_len=24000):
     check(isinstance(value, str) and value.strip() and len(value) <= max_len, "Texto vacío o demasiado largo")
     check(
-        not re.search(r"(?i)(?:(?<![a-z0-9])sk-[a-z0-9_-]{12,}|-----BEGIN .*PRIVATE KEY|Bearer\s+\S{12,})", value),
+        not re.search(r"(?i)(?:(?<![a-z0-9])(?:sk|nvapi)-[a-z0-9_-]{12,}|-----BEGIN .*PRIVATE KEY|Bearer\s+\S{12,})", value),
         "Posible credencial. Omite los secretos.",
     )
     for name, val in os.environ.items():
@@ -181,6 +255,20 @@ class StoreDB:
             pass
         schema_ver = self.db.execute("pragma user_version").fetchone()[0]
         check(schema_ver in (0, 1, 2), "Versión de datos incompatible")
+        # Snapshot an existing installation once, before changing memory identities.
+        has_rooms = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rooms'").fetchone()
+        has_settings = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone()
+        migrated = has_settings and self.db.execute("SELECT 1 FROM settings WHERE key='studio_migration_v1'").fetchone()
+        if not migrated and has_rooms and self.db.execute("SELECT 1 FROM rooms LIMIT 1").fetchone():
+            from . import backup
+            try:
+                target = self.home / "backups" / ("pre-studio-" + uuid4().hex + ".zip")
+                backup.create_backup(self.home, target)
+                backup.verify_backup(target)
+            except Exception:
+                self.db.close()
+                self.lock.close()
+                raise
         self.db.executescript(
             """
         CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, repo TEXT, data TEXT);
@@ -224,6 +312,11 @@ class StoreDB:
             m.setdefault("color", col)
             m.setdefault("custom_url", "")
             self.members[k] = m
+        from . import memory
+        memory.migrate_agent_keys(self)
+        if not migrated:
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO settings VALUES ('studio_migration_v1','1')")
         for room in self.rooms.values():
             # Earlier sessions could queue a correction message immediately after
             # the second rejection. Recover the actual pause, never resend work.
@@ -251,11 +344,14 @@ class StoreDB:
                     room.save()
             if isinstance(pc, dict) and pc.get("chat_run"):
                 cr = pc["chat_run"]
+                if isinstance(cr, dict) and cr.get("dispatch_id") and cr.get("state") == "running":
+                    cr["state"] = "pending_recovery"
+                    cr["remote_run_id"] = cr.get("remote_run_id") or cr["dispatch_id"]
+                    room.save()
                 keep_recovery = (
                     isinstance(cr, dict)
                     and cr.get("state") == "pending_recovery"
                     and cr.get("remote_run_id")
-                    and (time.time() - float(cr.get("started_at") or 0)) < 600
                 )
                 if not keep_recovery:
                     pc["chat_run"] = None
@@ -271,17 +367,32 @@ class StoreDB:
 
     def set_prefs(self, **updates):
         prefs = self.get_prefs()
+        if "studio_nvidia_default" in updates:
+            check(type(updates["studio_nvidia_default"]) is bool, "El permiso predeterminado debe ser explícito.")
+            prefs["studio_nvidia_default"] = updates["studio_nvidia_default"]
         if any(k in updates and updates[k] != prefs.get(k) for k in ("free_primary", "free_model")):
             check(not any(self.members[mid]["provider"] == "free" for mid in self.assigned_members()),
                   "Cambia la conexión gratuita cuando termine la tarea que la usa.")
-        if "default_provider" in updates and updates["default_provider"] in ("auto", "openai", "openrouter", "free", "gemini", "groq", "deepseek", "anthropic", "ollama"):
+        if "default_provider" in updates and updates["default_provider"] in ("auto", "openai", "openrouter", "nvidia", "free", "gemini", "groq", "deepseek", "anthropic", "ollama"):
             prefs["default_provider"] = updates["default_provider"]
+        if "nvidia_transport" in updates:
+            check(updates["nvidia_transport"] in ("direct", "hermes"), "Elige la API directa de NVIDIA o Hermes.")
+            prefs["nvidia_transport"] = updates["nvidia_transport"]
         if "free_primary" in updates and updates["free_primary"] in ("openrouter", "gemini", "groq", "ollama"):
             prefs["free_primary"] = updates["free_primary"]
         if "free_model" in updates and isinstance(updates["free_model"], str):
             prefs["free_model"] = updates["free_model"].strip()[:160] or "openrouter/free"
         if "theme" in updates and updates["theme"] in ("pastel", "telegram", "dark"):
             prefs["theme"] = updates["theme"]
+            prefs["workspace_theme_selected"] = True
+        if "appearance" in updates:
+            appearance = updates["appearance"]
+            check(isinstance(appearance, dict) and appearance.keys() <= APPEARANCE_LIMITS.keys(),
+                  "Los ajustes de apariencia no son válidos.")
+            for name, value in appearance.items():
+                lower, upper = APPEARANCE_LIMITS[name]
+                check(type(value) is int and lower <= value <= upper, "El tamaño elegido está fuera de rango.")
+            prefs["appearance"] = {**prefs.get("appearance", {}), **appearance}
         if "last_room_id" in updates and isinstance(updates["last_room_id"], str):
             prefs["last_room_id"] = updates["last_room_id"].strip()[:120]
         if "auto_work" in updates:
@@ -352,8 +463,11 @@ class StoreDB:
         return "spend:" + time.strftime("%Y-%m")
 
     def record_spend(self, cost_usd=0.0, tokens=0, cached_tokens=0, model="", *, room=None):
+        return self.record_run_spend("", cost_usd, tokens, cached_tokens, model, room=room)
+
+    def _add_monthly_spend(self, conn, cost_usd, tokens, cached_tokens, model):
         skey = self._month_key()
-        row = self.db.execute("select value from settings where key=?", (skey,)).fetchone()
+        row = conn.execute("select value from settings where key=?", (skey,)).fetchone()
         cur = json.loads(row[0]) if row else {"usd": 0.0, "calls": 0, "tokens": 0, "cached_tokens": 0, "by_model": {}}
         cur["usd"] = round(float(cur.get("usd", 0.0)) + float(cost_usd or 0.0), 6)
         cur["calls"] = int(cur.get("calls", 0)) + 1
@@ -365,24 +479,13 @@ class StoreDB:
             entry["calls"] += 1
             entry["usd"] = round(entry["usd"] + float(cost_usd or 0.0), 6)
             bm[model] = entry
-        with self.db:
-            self.db.execute(
-                "insert into settings values(?,?) on conflict(key) do update set value=excluded.value",
-                (skey, json.dumps(cur)),
-            )
-            if room is not None:
-                room._save()
+        conn.execute("insert into settings values(?,?) on conflict(key) do update set value=excluded.value",
+                     (skey, json.dumps(cur)))
         return cur
 
     def record_run_spend(self, run_id, cost_usd=0.0, tokens=0, cached_tokens=0, model="", *, partial=False, room=None):
         """Record spend at most once per run_id (idempotent across retries, reconnects and reloads)."""
         run_id = str(run_id or "").strip()
-        if not run_id:
-            return self.record_spend(cost_usd, tokens, cached_tokens, model, room=room)
-        row = self.db.execute("select value from settings where key='accounted_runs'").fetchone()
-        ledger = json.loads(row[0]) if row else {}
-        if run_id in ledger:
-            return ledger[run_id]
         entry = {
             "usd": round(float(cost_usd or 0.0), 6),
             "tokens": int(tokens or 0),
@@ -391,22 +494,29 @@ class StoreDB:
             "partial": bool(partial),
             "at": int(time.time()),
         }
-        ledger[run_id] = entry
-        if len(ledger) > 4000:
-            for old_key in list(ledger)[:-4000]:
-                ledger.pop(old_key, None)
-        self.record_spend(entry["usd"], entry["tokens"], entry["cached_tokens"], entry["model"], room=room)
-        with self.db:
-            self.db.execute(
-                "insert into settings values('accounted_runs',?) on conflict(key) do update set value=excluded.value",
-                (json.dumps(ledger),),
-            )
+        # A separate transaction prevents simultaneous room workers from overwriting totals
+        # or committing a different worker's half-written monthly entry on the shared connection.
+        with closing(sqlite3.connect(self.home / "chat.sqlite", timeout=10)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if run_id:
+                row = conn.execute("select value from settings where key='accounted_runs'").fetchone()
+                ledger = json.loads(row[0]) if row else {}
+                if run_id in ledger:
+                    return ledger[run_id]
+                ledger[run_id] = entry
+                if len(ledger) > 4000:
+                    for old_key in list(ledger)[:-4000]:
+                        ledger.pop(old_key, None)
+                conn.execute("insert or replace into settings values('accounted_runs',?)", (json.dumps(ledger),))
+            month = self._add_monthly_spend(conn, entry["usd"], entry["tokens"], entry["cached_tokens"], model)
+            if room is not None:
+                room._save(conn)
             if partial:
-                self.db.execute(
+                conn.execute(
                     "insert into settings values('partial_cost_coverage','true') "
                     "on conflict(key) do update set value='true'"
                 )
-        return entry
+        return entry if run_id else month
 
     def get_budget_summary(self):
         """Report recorded spending across all months, independent of round limits."""
@@ -422,6 +532,7 @@ class StoreDB:
 
     def set_api_key(self, provider, api_key="", alias="DEFAULT", custom_url=""):
         connection(provider, alias)
+        check(provider != "nvidia" or not custom_url, "NVIDIA Nemotron utiliza la dirección oficial de la API de NVIDIA.")
         if custom_url:
             if provider in ("paperclip", "hermes"):
                 custom_url = validate_service_url(custom_url)
@@ -452,25 +563,7 @@ class StoreDB:
             self.db.execute("delete from settings where key=?", (f"cred:{provider}:{alias}",))
 
     def get_api_key(self, provider, alias="DEFAULT"):
-        if provider in ("free", "bridge", "ollama"):
-            return "", "", ""
-        skey = f"cred:{provider}:{alias}"
-        row = self.db.execute("select value from settings where key=?", (skey,)).fetchone()
-        custom_url = ""
-        if row:
-            try:
-                data = json.loads(row[0])
-                custom_url = data.get("custom_url", "")
-                dec = unprotect_text(data.get("secret", ""))
-                if dec:
-                    return dec, custom_url, "vault"
-            except Exception:
-                pass
-        env_name = connection(provider, alias)
-        env_val = os.getenv(env_name, "").strip()
-        if env_val:
-            return env_val, custom_url, "env"
-        return "", custom_url, ""
+        return _read_api_key(self.db, provider, alias)
 
     def has_credential(self, provider, alias="DEFAULT", custom_url=""):
         if provider in ("bridge", "ollama", "free"):
@@ -560,7 +653,7 @@ class StoreDB:
 
     def preferred_workflow_engine(self):
         """Use the configured workflow for newly linked projects."""
-        if any(room.engine() == "paperclip" for room in self.rooms.values()):
+        if self.preferred_agent_provider() == "nvidia" or any(room.engine() == "paperclip" for room in self.rooms.values()):
             return "paperclip"
         credential, url, _ = self.get_api_key("hermes")
         return "paperclip" if credential or url else "dotkit"
@@ -655,7 +748,8 @@ class StoreDB:
             self.ensure_starter_team(room)
         return room
 
-    def register_or_adopt(self, path, project_name="", attach_starter_team=True, objective="", *, engine=None):
+    def register_or_adopt(self, path, project_name="", attach_starter_team=True, objective="", *, engine=None,
+                          studio_kind=""):
         from . import teams
         root, common = canonical(path)
         check(not self.home.is_relative_to(Path(root)), "Guarda los datos fuera del repositorio")
@@ -674,7 +768,7 @@ class StoreDB:
         if oid is None:
             branch = git(root, "symbolic-ref", "--short", "HEAD")
             snap = dispatch(root, "inspect", target=branch)
-            brief = teams.build_brief(root, project_name, snap, branch, objective=objective)
+            brief = teams.build_brief(root, project_name, snap, branch, objective=objective, studio_kind=studio_kind)
             dispatch(root, "adopt", {"op": "alta-auto-" + uid()[:10], "brief": brief})
         room = self.register(root, engine=engine)
         if attach_starter_team:
@@ -887,9 +981,9 @@ class Room:
             self.save()
         return {"engine": self.d["engine"], "paperclip": dict(pc)}
 
-    def _save(self):
+    def _save(self, conn=None):
         self.d["stamp"] = int(time.time())
-        self.db.execute(
+        (self.db if conn is None else conn).execute(
             "insert into rooms values(?,?,?) on conflict(id) do update set data=excluded.data",
             (self.id, self.d["common"], pack(self.d)),
         )
@@ -922,6 +1016,35 @@ class Room:
             (self.id, limit),
         ).fetchall()
         return [dict(id=i, **json.loads(body)) for i, body in reversed(rows)]
+
+    def service_notice(self, turn, service, state, detail):
+        """One persistent, editable incident per service and turn, including its resolution."""
+        key = f"service:{self.id}:{turn}:{service}"
+        waits = self.d["paperclip"].setdefault("service_waits", {})
+        opened = waits.get(key, {})
+        if state in ("available", "superseded") and not opened:
+            return
+        now = int(time.time())
+        record = {"turn": turn, "service": service, "state": state, "detail": detail,
+                  "since": opened.get("since", now)}
+        if opened == record:
+            return
+        if state in ("available", "superseded"):
+            waits.pop(key)
+            message = (f"{service} disponible. Se ha recuperado la conexión del turno." if state == "available"
+                       else f"Espera de {service} cerrada porque el turno ha cambiado.")
+        else:
+            waits[key] = record
+            label = {"starting": "Iniciando", "reconnecting": "Reconectando con", "failed": "Fallo de conexión con"}[state]
+            message = f"{label} {service}. El turno espera al servicio. {detail}".strip()
+        body = {"author": "Sistema", "text": safe(message), "at": record["since"], "updated_at": now,
+                "notice": True, "service_incident": record}
+        with self.db:
+            self.db.execute("insert into events(room,body,key) values(?,?,?) "
+                            "on conflict(key) do update set body=excluded.body",
+                            (self.id, json.dumps(body), key))
+            self._save()
+        return True
 
     def queue_github_delivery(self, *, sha, base, target, task, writers):
         """Called by the local workflow only after the independent close is verified."""

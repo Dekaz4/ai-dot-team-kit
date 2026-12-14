@@ -377,26 +377,41 @@ def merge_reviewed_delivery(root, *, repo, sha, base, source_branch, login, auth
               "base:{ref:.base.ref,repo:.base.repo.full_name},state,merged,draft,mergeable_state,merge_commit_sha}")
     check(pr["head"] == {"sha": sha, "ref": branch, "repo": repo} and pr["base"] == {"ref": source_branch, "repo": repo},
           "El PR no coincide con el repositorio, destino y commit que revisó el equipo.")
-    report = {"number": number, "merged": bool(pr["merged"]), "url": f"https://github.com/{repo}/pull/{number}"}
-    if report["merged"]:
-        return report
+    target_ref = prefix + "/git/ref/heads/" + quote(source_branch, safe="/")
+    report = {"number": number, "merged": False, "target_branch": source_branch, "url": f"https://github.com/{repo}/pull/{number}"}
+
+    def confirm_target(merge_sha):
+        # A merge receipt alone does not establish that the currently published ref contains the delivery.
+        try:
+            target_head = _api(target_ref, "{sha:.object.sha}")["sha"]
+            if _SHA.fullmatch(target_head):
+                contains = target_head == sha
+                if not contains:
+                    comparison = _api(f"{prefix}/compare/{sha}...{target_head}", "{status,ancestor:.merge_base_commit.sha}")
+                    contains = comparison.get("ancestor") == sha and comparison.get("status") in ("identical", "ahead")
+                if contains:
+                    verified = {**report, "merged": True, "target_sha": target_head}
+                    if _SHA.fullmatch(str(merge_sha)):
+                        verified["merge_commit_sha"] = merge_sha
+                    return verified
+        except (ValueError, KeyError, TypeError):
+            pass
+        return {**report, "reported_merged": True, "detail": f"PR fusionado. Falta confirmar el SHA en {source_branch}."}
+
+    if pr["merged"]:
+        return confirm_target(pr.get("merge_commit_sha"))
     if pr["state"] != "open" or pr["draft"]:
         return {**report, "detail": "El PR está cerrado o en borrador."}
     if pr["mergeable_state"] != "clean":
         return {**report, "detail": "GitHub aún no autoriza el merge. Comprueba revisiones, checks o conflictos del PR."}
-    current = _api(prefix + "/git/ref/heads/" + quote(source_branch, safe="/"), ".object.sha")
+    current = _api(target_ref, "{sha:.object.sha}")["sha"]
     if current != base:
         return {**report, "detail": "La rama de destino avanzó desde la revisión. Actualiza la base y vuelve a revisar."}
     recheck()
     result = _write_api("PUT", path + "/merge", {"sha": sha, "merge_method": "merge"})
-    merged = bool(result.get("merged"))
-    merge_sha = result.get("sha") or pr.get("merge_commit_sha") or ""
-    out = {**report, "merged": merged}
-    if merged and _SHA.fullmatch(str(merge_sha)):
-        out["merge_commit_sha"] = str(merge_sha)
-    if not merged:
-        out["detail"] = "GitHub no confirmó el merge de este PR."
-    return out
+    if result.get("merged"):
+        return confirm_target(result.get("sha") or pr.get("merge_commit_sha"))
+    return {**report, "detail": "GitHub no confirmó el merge de este PR."}
 
 
 def sync_merged_branch(root, *, repo, login, branch, expected_sha, merge_commit_sha):
@@ -416,6 +431,8 @@ def sync_merged_branch(root, *, repo, login, branch, expected_sha, merge_commit_
     if local["dirty"]:
         return {"synced": False, "reason": "Hay cambios locales sin guardar."}
     if local["sha"] == merge_commit_sha:
+        if git(root, "rev-parse", merge_commit_sha + "^{tree}") != git(root, "rev-parse", expected_sha + "^{tree}"):
+            return {"synced": False, "reason": "La rama local contiene cambios fuera de la entrega revisada."}
         return {"synced": True, "sha": merge_commit_sha}
     info = metadata(repo)
     objects = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects")).resolve(strict=True)
@@ -426,7 +443,17 @@ def sync_merged_branch(root, *, repo, login, branch, expected_sha, merge_commit_
         alternates.write_bytes(os.fsencode(objects.as_posix()) + b"\n")
         _transport(tmp, login, "fetch", "--no-tags", "--", info["url"] + ".git",
                    f"refs/heads/{branch}:refs/heads/synced-remote")
-        git(root, "fetch", "--quiet", "--no-tags", "--", tmp,
+        observed = git(tmp, "rev-parse", "refs/heads/synced-remote")
+        if observed != merge_commit_sha:
+            return {"synced": False, "reason": "La rama remota cambió desde la confirmación del merge."}
+        # A local bundle is read directly by Git, including on Windows without a shell.
+        try:
+            git(tmp, "merge-base", "--is-ancestor", local["sha"], observed)
+        except ValueError:
+            return {"synced": False, "reason": "La rama local y la rama remota han divergido."}
+        bundle = str(Path(tmp) / "merge.bundle")
+        git(tmp, "bundle", "create", bundle, "refs/heads/synced-remote", "^" + local["sha"])
+        git(root, "fetch", "--quiet", "--no-tags", "--", bundle,
             f"refs/heads/synced-remote:refs/remotes/origin/{branch}")
     try:
         git(root, "merge-base", "--is-ancestor", local["sha"], merge_commit_sha)

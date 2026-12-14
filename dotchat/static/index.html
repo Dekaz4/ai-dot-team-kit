@@ -6,6 +6,11 @@
 <title>Dot Chat · Espacio de proyecto</title>
 <meta name="dotchat-token" content="__DOTCHAT_TOKEN__">
 <link rel="stylesheet" href="/static/workspace.css">
+<link rel="stylesheet" href="/static/studio.css">
+<link rel="stylesheet" href="/static/robots.css">
+<link rel="stylesheet" href="/static/conversation.css">
+<link rel="stylesheet" href="/static/changes.css">
+<link rel="stylesheet" href="/static/appearance.css">
 </head>
 <body>
 <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -40,61 +45,111 @@
   <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
   <symbol id="i-clip" viewBox="0 0 24 24"><path d="m21.4 11.1-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8l8.5-8.5a3.7 3.7 0 1 1 5.2 5.2l-8.5 8.5a1.8 1.8 0 0 1-2.6-2.6l7.8-7.8"/></symbol>
   <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.1 5.4L19.5 10.5l-5.4 2.1L12 18l-2.1-5.4L4.5 10.5l5.4-2.1L12 3Z"/><path d="m19 16 1 2.2 2.2 1-2.2 1-1 2.2-1-2.2-2.2-1 2.2-1 1-2.2Z"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-cross" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.1m6.9 0h.1m6.9 0h.1" stroke-width="3.5"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="m9.5 2-.7 2.7-2 .9-2.5-.9-2.1 3.8 2 2v3L2.2 15.6l2.1 3.7 2.6-.9 2 .9.6 2.7h5l.7-2.7 2-.9 2.5.9 2.1-3.8-2-2v-3l2-2-2.1-3.8-2.5.9-2-.9-.7-2.7z"/><circle cx="12" cy="12" r="3.3"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+  <symbol id="i-dots" viewBox="0 0 40 40"><g fill="currentColor" stroke="none"><circle cx="6" cy="20" r="3"/><circle cx="10" cy="10" r="3"/><circle cx="20" cy="6" r="3"/><circle cx="30" cy="10" r="3"/><circle cx="20" cy="20" r="3.5"/><circle cx="10" cy="29" r="3"/><circle cx="5" cy="35" r="2.7"/><g fill="#eaf3ff"><circle cx="34" cy="20" r="3"/><circle cx="30" cy="30" r="3"/><circle cx="20" cy="34" r="3"/></g></g></symbol>
 </defs></svg>
 <div class="app-shell">
+  <header class="studio-top">
+    <div class="studio-wordmark"><svg class="ui-icon" aria-hidden="true"><use href="#i-dots"/></svg><span>Dot Chat</span></div>
+    <button id="btnChatList" class="studio-switch" aria-label="Cambiar de proyecto" aria-expanded="false" aria-controls="projectSidebar">
+      <svg class="ui-icon" aria-hidden="true"><use href="#i-folder"/></svg>
+      <span id="headerTitle">Proyectos</span>
+      <svg class="ui-icon arrow" aria-hidden="true"><use href="#i-down"/></svg>
+    </button>
+    <details id="repositoryInfo" class="project-menu" hidden>
+      <summary title="Ver rama y repositorio"><svg class="ui-icon" aria-hidden="true"><use href="#i-branch"/></svg>
+        <span id="branchName"></span><svg class="ui-icon arrow" aria-hidden="true"><use href="#i-down"/></svg>
+      </summary>
+      <div class="studio-popup repo-popup">
+        <div class="repo-line" id="headerRepo"></div>
+        <div class="review-context">
+          <div id="reviewTarget"></div>
+          <div id="reviewApplication" hidden></div>
+        </div>
+        <button class="hdr-btn" id="btnOpenApplicationRoom" hidden>Abrir sala de Dot Chat</button>
+      </div>
+    </details>
+    <div class="studio-spacer"></div>
+    <button id="providerSwitch" title="Conexiones y modelos" aria-label="Conexiones y modelos" aria-haspopup="dialog">
+      <span id="providerIndicator"></span><span id="providerLabel">Conexiones</span>
+      <svg class="ui-icon arrow" aria-hidden="true"><use href="#i-down"/></svg>
+    </button>
+    <button class="studio-primary" id="btnConsultCode" aria-describedby="reviewTarget reviewStatus" title="Comparar oportunidades de mejora" hidden>
+      <svg class="ui-icon" aria-hidden="true"><use href="#i-spark"/></svg><span id="consultLabel">Buscar mejoras</span>
+    </button>
+    <div id="appearanceMount"></div>
+    <span id="ownerAvatar" title="MASTER · Propietario"></span>
+    <button class="studio-icon" id="btnConnectionsTop" title="Configurar conexiones y modelos" aria-label="Configurar conexiones y modelos" aria-haspopup="dialog"><svg class="ui-icon" aria-hidden="true"><use href="#i-gear"/></svg></button>
+  </header>
+  <nav class="tool-rail" aria-label="Navegación del estudio">
+    <button id="railProjects" aria-controls="projectSidebar" title="Proyectos" aria-label="Proyectos"><svg class="ui-icon" aria-hidden="true"><use href="#i-folder"/></svg></button>
+    <button id="railChat" title="Sala del equipo" aria-label="Sala del equipo"><svg class="ui-icon" aria-hidden="true"><use href="#i-chat"/></svg></button>
+    <button data-panel="changes" title="Cambios" aria-label="Cambios"><svg class="ui-icon" aria-hidden="true"><use href="#i-branch"/></svg></button>
+    <button data-panel="team" title="Equipo y tareas" aria-label="Equipo y tareas"><svg class="ui-icon" aria-hidden="true"><use href="#i-team"/></svg></button>
+    <button data-panel="activity" title="Actividad y consumo" aria-label="Actividad y consumo"><svg class="ui-icon" aria-hidden="true"><use href="#i-pulse"/></svg></button>
+    <button id="btnRoomGitHub" title="GitHub del proyecto" aria-label="GitHub del proyecto"><svg class="ui-icon" aria-hidden="true"><use href="#i-github"/></svg></button>
+    <div class="studio-spacer"></div>
+    <button id="railNew" title="Crear proyecto" aria-label="Crear proyecto"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+    <button id="btnToggleDrawer" aria-label="Mostrar u ocultar detalles del proyecto" aria-controls="infoDrawer" title="Mostrar u ocultar detalles del proyecto"><svg class="ui-icon" aria-hidden="true"><use href="#i-panel"/></svg><span id="detailsButtonLabel" class="sr-only">Detalles</span></button>
+  </nav>
+  <div id="projectShade" aria-hidden="true"></div>
   <aside class="sidebar" id="projectSidebar" aria-label="Proyectos">
     <div class="sidebar-top">
       <div class="brand-row">
         <div class="brand-title">
-          <div class="brand-logo"><svg class="ui-icon" aria-hidden="true"><use href="#i-brand"/></svg></div>
-          <span>Dot Chat</span>
+          <span>Proyectos</span>
         </div>
         <div class="top-mini-actions">
           <button class="quiet-btn" id="btnTheme" aria-label="Cambiar tema: __DOTCHAT_THEME_LABEL__" title="Cambiar tema: __DOTCHAT_THEME_LABEL__"><svg class="ui-icon" aria-hidden="true"><use href="#i-theme"/></svg></button>
-          <button class="quiet-btn" id="btnConnectionsTop" aria-label="Configurar conexiones y modelos" title="Configurar conexiones y modelos"><svg class="ui-icon" aria-hidden="true"><use href="#i-tune"/></svg></button>
-          <button class="icon-pill" id="btnHideList" aria-label="Cerrar lista de proyectos" onclick="document.getElementById('projectSidebar').classList.remove('show-list')">✕</button>
+          <button class="quiet-btn" id="btnHideList" aria-label="Cerrar lista de proyectos"><svg class="ui-icon" aria-hidden="true"><use href="#i-cross"/></svg></button>
         </div>
       </div>
       <div class="search-box">
         <span class="search-icon"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg></span>
         <input type="search" id="chatSearch" aria-label="Buscar chat o proyecto" placeholder="Buscar chat o proyecto…">
       </div>
-      <button id="btnGitHub" title="Buscar y vincular repositorios de GitHub"><svg class="ui-icon" aria-hidden="true"><use href="#i-github"/></svg> Explorar GitHub <span class="nav-arrow" aria-hidden="true">›</span></button>
+      <button class="btn-new-project" id="btnNewStudio" aria-haspopup="dialog"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg> Crear proyecto</button>
+      <button class="studio-nav" id="btnLinkProject" title="Vincular proyecto Git desde una carpeta"><svg class="ui-icon" aria-hidden="true"><use href="#i-folder"/></svg> Vincular proyecto local</button>
+      <button class="studio-nav" id="btnGitHub" title="Buscar y vincular repositorios de GitHub"><svg class="ui-icon" aria-hidden="true"><use href="#i-github"/></svg> Explorar GitHub</button>
     </div>
 
     <div class="nav-caption">Proyectos <span id="roomCount"></span></div>
     <div class="chat-list" id="chatList"></div>
 
-    <div class="sidebar-footer">
-      <button class="btn-new-project" id="btnLinkProject" title="Vincular proyecto Git desde una carpeta"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg> Proyecto local</button>
-    </div>
   </aside>
 
   <!-- CENTER CHAT STAGE -->
-  <main class="chat-stage chat-wallpaper" id="chatStage">
+  <main class="chat-stage" id="chatStage">
     <!-- Header -->
     <header class="chat-header" id="chatHeader" style="display:none">
-      <button class="hdr-btn icon-only" id="btnChatList" aria-label="Ver proyectos" onclick="document.getElementById('projectSidebar').classList.add('show-list')">☰</button>
       <div class="header-left">
-        <span class="project-mark"><svg class="ui-icon" aria-hidden="true"><use href="#i-folder"/></svg></span>
-        <div class="header-titles">
-          <h1 class="header-name" id="headerTitle">Proyecto</h1>
-          <div class="repo-line" id="headerRepo"></div>
+          <h1 class="header-name">Sala del equipo</h1>
           <div class="header-status">
             <span class="status-dot" id="headerDot"></span>
             <span id="headerSubtitle"></span>
           </div>
-        </div>
       </div>
-      <div class="header-actions">
-        <button class="hdr-btn primary-ghost" id="btnConsultCode" title="Comparar oportunidades de mejora"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg><span id="consultLabel">Buscar mejoras</span></button>
+      <button id="teamAvatars" aria-label="Ver equipo" title="Ver equipo"></button>
+      <button id="addTeammate" aria-label="Añadir agente" title="Añadir agente"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+      <button class="hdr-btn danger" id="btnStopResume" style="display:none">Detener</button>
+      <details class="project-menu" id="roomMenu">
+        <summary aria-label="Acciones de la sala" title="Acciones de la sala"><svg class="ui-icon" aria-hidden="true"><use href="#i-more"/></svg></summary>
+        <div class="header-actions studio-popup">
+        <button class="hdr-btn" data-panel="team"><svg class="ui-icon" aria-hidden="true"><use href="#i-team"/></svg>Equipo y tareas</button>
         <button class="hdr-btn duel-hdr-btn" id="btnDuelTop" style="display:none" title="Dos agentes construyen dos enfoques distintos en paralelo para compararlos en vivo"><svg class="ui-icon" aria-hidden="true"><use href="#i-duel"/></svg><span>Duelo A/B</span></button>
         <button class="hdr-btn icon-only" id="btnRetryTop" style="display:none" aria-label="Reintentar último mensaje" title="Reintentar último mensaje"><svg class="ui-icon" aria-hidden="true"><use href="#i-retry"/></svg></button>
-        <button class="hdr-btn danger" id="btnStopResume" style="display:none">Detener</button>
         <button class="hdr-btn ok" id="btnFinishRelease" style="display:none" title="Termina el trabajo pendiente, revisa y saca una versión utilizable sin abrir más rondas"><svg class="ui-icon" aria-hidden="true"><use href="#i-check"/></svg><span>Finalizar versión</span></button>
-        <button class="hdr-btn" id="btnToggleDrawer" aria-label="Detalles del proyecto" aria-controls="infoDrawer" title="Detalles del proyecto"><svg class="ui-icon" aria-hidden="true"><use href="#i-panel"/></svg><span id="detailsButtonLabel">Detalles</span></button>
-      </div>
+        <button class="hdr-btn" data-panel="activity"><svg class="ui-icon" aria-hidden="true"><use href="#i-pulse"/></svg>Actividad y consumo</button>
+        <button class="hdr-btn" id="roomRepoInfo"><svg class="ui-icon" aria-hidden="true"><use href="#i-branch"/></svg>Repositorio y versión</button>
+        </div>
+      </details>
     </header>
+    <div id="reviewStatus" role="status" hidden></div>
 
     <!-- Unified Studio Sub-Bar: Pipeline Stepper + Active Milestone -->
     <div class="studio-subbar" id="studioSubbar" hidden>
@@ -102,34 +157,38 @@
       <div class="pinned-milestone" id="pinnedMilestone" aria-live="polite" hidden></div>
     </div>
 
+    <section class="studio-objective" id="studioObjective" aria-label="Objetivo y progreso" hidden></section>
+
     <!-- Messages Feed -->
     <div class="feed" id="feedContainer">
-      <div class="feed-inner" id="feedInner"></div>
+      <div class="feed-inner" id="feedInner">
+        <p id="studioLoading" role="status">Abriendo el espacio de trabajo…</p>
+      </div>
     </div>
 
-    <!-- Bottom Composer (with integrated quick @mention strip right above input) -->
+    <!-- Message editor and recipient picker -->
     <div class="composer-wrap" id="composerWrap" style="display:none">
       <div class="composer-inner">
-        <!-- Quick Agent Mention Chips integrated at eye-level of composer -->
-        <div class="agent-chips-bar" id="agentChipsBar" style="display:none"></div>
+        <div class="agent-chips-bar" id="agentChipsBar" hidden></div>
 
         <!-- Autocomplete Popover -->
         <div class="suggest-popover" id="suggestPopover"></div>
 
         <!-- Plus Action Menu -->
         <div class="quick-menu" id="plusMenu">
-          <div class="quick-menu-item" data-act="duel-ab"><svg class="ui-icon" aria-hidden="true"><use href="#i-duel"/></svg> Duelo A/B · Comparar 2 enfoques en vivo</div>
-          <div class="quick-menu-item" data-act="fire-test"><svg class="ui-icon" aria-hidden="true"><use href="#i-flame"/></svg> Prueba de fuego · Cuestionar utilidad real</div>
-          <div class="quick-menu-item" data-act="attach-file"><svg class="ui-icon" aria-hidden="true"><use href="#i-clip"/></svg> Adjuntar #archivo del repo</div>
-          <div class="quick-menu-item" data-act="team-round"><svg class="ui-icon" aria-hidden="true"><use href="#i-team"/></svg> Pedir debate a @equipo</div>
-          <div class="quick-menu-item" data-act="search-code"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg> Buscar mejoras</div>
-          <div class="quick-menu-item" data-act="inspect-code"><svg class="ui-icon" aria-hidden="true"><use href="#i-eye"/></svg> Revisar sin hacer cambios</div>
-          <div class="quick-menu-item" data-act="new-work"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Iniciar nueva mejora guiada</div>
-          <div class="quick-menu-item" data-act="new-debate"><svg class="ui-icon" aria-hidden="true"><use href="#i-retry"/></svg> Reiniciar contador de debate</div>
+          <button type="button" class="quick-menu-item" data-act="new-project"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg> Crear un proyecto aparte</button>
+          <button type="button" class="quick-menu-item" data-act="duel-ab"><svg class="ui-icon" aria-hidden="true"><use href="#i-duel"/></svg> Duelo A/B · Comparar 2 enfoques en vivo</button>
+          <button type="button" class="quick-menu-item" data-act="fire-test"><svg class="ui-icon" aria-hidden="true"><use href="#i-flame"/></svg> Prueba de fuego · Cuestionar utilidad real</button>
+          <button type="button" class="quick-menu-item" data-act="attach-file"><svg class="ui-icon" aria-hidden="true"><use href="#i-clip"/></svg> Adjuntar #archivo del repo</button>
+          <button type="button" class="quick-menu-item" data-act="team-round"><svg class="ui-icon" aria-hidden="true"><use href="#i-team"/></svg> Pedir debate a @equipo</button>
+          <button type="button" class="quick-menu-item" data-act="search-code"><svg class="ui-icon" aria-hidden="true"><use href="#i-search"/></svg> <span id="quickSearchLabel">Buscar mejoras</span></button>
+          <button type="button" class="quick-menu-item" data-act="inspect-code"><svg class="ui-icon" aria-hidden="true"><use href="#i-eye"/></svg> Revisar sin hacer cambios</button>
+          <button type="button" class="quick-menu-item" data-act="new-work"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Iniciar nueva mejora guiada</button>
+          <button type="button" class="quick-menu-item" data-act="new-debate"><svg class="ui-icon" aria-hidden="true"><use href="#i-retry"/></svg> Reiniciar contador de debate</button>
         </div>
 
         <!-- Emoji Picker -->
-        <div class="quick-menu" id="emojiMenu" style="left:46px">
+        <div class="quick-menu" id="emojiMenu">
           <div class="emoji-grid" id="emojiGrid"></div>
         </div>
 
@@ -141,34 +200,33 @@
 
         <!-- Input Bar -->
         <div class="composer-row">
-          <button class="circle-tool-btn" id="btnPlus" aria-label="Acciones y adjuntos" title="Acciones y adjuntos"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
-          <div class="input-pill">
-            <textarea id="msgInput" aria-label="Mensaje" rows="1" placeholder="Escribe un mensaje, @agente o @equipo…"></textarea>
+          <div class="input-pill"><textarea id="msgInput" aria-label="Mensaje" rows="1" placeholder="Escribe al equipo…"></textarea></div>
+          <div class="composer-toolbar">
+            <button class="pill-tag-btn" id="btnPlus" aria-label="Acciones y adjuntos" title="Acciones y adjuntos"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+            <button class="pill-tag-btn" id="btnHashHint" aria-label="Adjuntar archivo" title="Referenciar archivo del repositorio"><svg class="ui-icon" aria-hidden="true"><use href="#i-clip"/></svg></button>
             <button class="pill-tag-btn" id="btnAtHint" title="Mencionar agente">@</button>
-            <button class="pill-tag-btn" id="btnHashHint" title="Referenciar archivo del repositorio">#</button>
             <button class="pill-tag-btn" id="btnEmoji" aria-label="Insertar emoji" title="Insertar emoji"><svg class="ui-icon" aria-hidden="true"><use href="#i-smile"/></svg></button>
+            <button id="recipientPicker" title="Mencionar al equipo o a un agente" aria-expanded="false" aria-controls="agentChipsBar"><svg class="ui-icon" aria-hidden="true"><use href="#i-team"/></svg>Equipo<svg class="ui-icon" aria-hidden="true"><use href="#i-down"/></svg></button>
+            <button class="send-fab" id="btnSend" aria-label="Enviar mensaje" title="Enviar mensaje (Enter)"><svg class="ui-icon" aria-hidden="true"><use href="#i-send"/></svg></button>
           </div>
-          <button class="send-fab" id="btnSend" title="Enviar mensaje (Enter)">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
-          </button>
         </div>
       </div>
     </div>
   </main>
-
-  <aside class="info-drawer" id="infoDrawer" aria-labelledby="detailsTitle">
+  <div id="paneSplitter" role="separator" aria-label="Ancho de la sala" tabindex="0" aria-orientation="vertical"></div>
+  <aside class="info-drawer" id="infoDrawer" aria-labelledby="detailsTitle" hidden>
     <div class="detail-head">
-      <div class="detail-title"><h2 id="detailsTitle">Detalles del proyecto</h2>
-        <button class="quiet-btn" id="btnHideDrawer" aria-label="Cerrar panel">✕</button>
-      </div>
+      <h2 class="sr-only" id="detailsTitle">Detalles del proyecto</h2>
       <div class="detail-tabs" role="group" aria-label="Vista de detalles">
-        <button id="showTeam" aria-controls="detailsTeam" aria-pressed="true">Equipo</button>
-        <button id="showActivity" aria-controls="detailsActivity" aria-pressed="false">Actividad</button>
+        <button id="showChanges" aria-controls="detailsChanges" aria-pressed="true"><svg class="ui-icon" aria-hidden="true"><use href="#i-code"/></svg> Cambios</button>
         <button id="showPreview" aria-controls="detailsPreview" aria-pressed="false"><svg class="ui-icon" aria-hidden="true"><use href="#i-eye"/></svg> Vista previa</button>
-        <button id="btnRoomGitHub" title="Gestionar GitHub y permisos de push"><svg class="ui-icon" aria-hidden="true"><use href="#i-github"/></svg> GitHub</button>
+        <button id="showActivity" aria-controls="detailsActivity" aria-pressed="false"><svg class="ui-icon" aria-hidden="true"><use href="#i-pulse"/></svg> Actividad</button>
+        <button id="showTeam" title="Equipo" aria-label="Equipo" aria-controls="detailsTeam" aria-pressed="false"><svg class="ui-icon" aria-hidden="true"><use href="#i-team"/></svg></button>
+        <button id="btnHideDrawer" title="Cerrar panel" aria-label="Cerrar panel"><svg class="ui-icon" aria-hidden="true"><use href="#i-cross"/></svg></button>
       </div>
     </div>
-    <div class="drawer-section" id="detailsTeam">
+    <section id="detailsChanges" aria-label="Cambios y pruebas"></section>
+    <div class="drawer-section" id="detailsTeam" hidden>
       <div class="section-title"><h3 id="agentListTitle">Agentes del proyecto</h3>
         <label class="quiet-btn team-filter" title="Filtrar agentes por participación"><svg class="ui-icon" aria-hidden="true"><use href="#i-tune"/></svg><select id="teamTabs" aria-label="Filtrar agentes por participación"></select></label>
         <button class="quiet-btn" id="btnAddAgent" aria-label="Añadir agente" title="Añadir agente"><svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
@@ -190,6 +248,10 @@
           <button class="btn-secondary" id="btnToggleLogs" aria-pressed="false">Ver debate técnico</button>
         </div>
         <div id="drawerEngine"></div>
+        <div id="studioDiagnostics" hidden>
+          <div class="drawer-label">Servicios de esta sala <button class="icon-pill" id="btnStudioHealth">Comprobar</button></div>
+          <div id="studioHealth" role="status" class="work-note"></div>
+        </div>
       </div>
     </div>
 
@@ -229,6 +291,52 @@
   </aside>
 </div>
 
+<div class="modal-backdrop" id="modalStudioProject">
+  <form class="modal-card" id="studioProjectForm" role="dialog" aria-modal="true" aria-labelledby="studioProjectTitle">
+    <div class="modal-head">
+      <h2 id="studioProjectTitle">Crear proyecto</h2>
+      <button type="button" class="modal-close" data-close="modalStudioProject" aria-label="Cerrar">✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="work-note">Si el proyecto ya existe, podrás abrir su sala. Para crear uno distinto con el mismo objetivo, escribe «Crea otro proyecto para…». Cada sala conserva sus propios permisos.</p>
+      <div id="studioBrief" hidden></div>
+      <div class="field">
+        <label id="studioPrompt" for="studioIdea">¿Qué quieres crear?</label>
+        <textarea id="studioIdea" rows="4" required maxlength="1000" placeholder="Una aplicación para registrar las facturas de mi negocio"></textarea>
+        <small>Describe quién lo va a usar y qué necesita hacer primero.</small>
+      </div>
+      <div class="studio-examples" id="studioExamples">
+        <button type="button" class="icon-pill" data-example="Quiero una aplicación para registrar facturas.">Facturas</button>
+        <button type="button" class="icon-pill" data-example="Quiero una web para presentar mi negocio.">Web</button>
+        <button type="button" class="icon-pill" data-example="Quiero un juego de coches para el navegador.">Juego de coches</button>
+        <button type="button" class="icon-pill" data-example="Quiero un script de consola para hacer un inventario de archivos.">Script</button>
+      </div>
+      <div role="status" id="studioFeedback" class="work-note"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" type="button" id="studioReset" hidden>Empezar de nuevo</button>
+      <button class="btn-secondary" type="button" data-close="modalStudioProject">Cerrar</button>
+      <button class="btn-primary" type="submit" id="studioSubmit">Crear proyecto</button>
+    </div>
+  </form>
+</div>
+
+<div class="modal-backdrop" id="modalStudioDestination">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="destinationTitle" aria-describedby="destinationNote">
+    <div class="modal-head">
+      <h2 id="destinationTitle" tabindex="-1">¿En qué sala quieres continuar?</h2>
+      <button type="button" class="modal-close" data-close="modalStudioDestination" aria-label="Cerrar">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="work-note" id="destinationNote"></p>
+      <div id="destinationRooms"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn-secondary" data-close="modalStudioDestination">Cancelar</button>
+    </div>
+  </div>
+</div>
+
 <!-- MODAL 1: API Connections & Free Default Settings -->
 <div class="modal-backdrop" id="modalConnections">
   <div class="modal-card wide">
@@ -237,19 +345,25 @@
       <button class="modal-close" data-close="modalConnections">✕</button>
     </div>
     <div class="modal-body">
+      <button class="btn-secondary" id="openCodeConnection" hidden>OpenCode y Hermes en esta sala</button>
+      <div class="provider-card">
+        <label><input type="checkbox" id="prefStudioNvidiaDefault" aria-describedby="studioNvidiaDefaultHelp" disabled> <strong>Autorizar NVIDIA Build en proyectos nuevos de Dot Chat</strong></label>
+        <p class="work-note" id="studioNvidiaDefaultHelp">Al crear un proyecto desde cero, Dot Chat podrá enviar a NVIDIA Build el objetivo, el código, el historial y la memoria de esa sala. Los proyectos existentes y los repositorios vinculados conservan sus propios permisos.</p>
+      </div>
       <div class="provider-card" style="background:var(--accent-soft);border-color:var(--accent)">
         <div class="provider-head" style="flex-wrap:wrap;gap:8px">
           <div class="provider-title">
             <span>Modo global del estudio</span>
-            <span class="chip-api-tag" id="activeStudioModeBadge">OpenAI Auto</span>
+            <span class="chip-api-tag" id="activeStudioModeBadge" aria-live="polite"></span>
           </div>
-          <div class="mode-switch-group">
-            <button class="btn-primary" id="btnApplyOpenAIAll" title="Reconfigura MASTER IA, salas y agentes en la cascada GPT-6 (Luna -> Sol -> Astra)"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Activar OpenAI Auto en todos los agentes</button>
-            <button class="btn-free-mode" id="btnApplyOpenRouterFreeAll" title="Reconfigura MASTER IA, salas y agentes en modelos 100% gratuitos (:free) de OpenRouter con la misma cascada y coste $0"><svg class="ui-icon" aria-hidden="true"><use href="#i-spark"/></svg> Activar OpenRouter Gratis ($0) en todos</button>
+          <div class="mode-switch-group" role="group" aria-label="Modo global del estudio">
+            <button class="btn-primary" id="btnApplyOpenAIAll" data-studio-provider="openai" aria-pressed="false" title="Reconfigura MASTER IA, salas y agentes en la cascada GPT-6 (Luna -> Sol -> Astra)"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Activar OpenAI Auto en todos los agentes</button>
+            <button class="btn-free-mode" id="btnApplyOpenRouterFreeAll" data-studio-provider="openrouter" aria-pressed="false" title="Reconfigura MASTER IA, salas y agentes en modelos 100% gratuitos (:free) de OpenRouter con la misma cascada y coste $0"><svg class="ui-icon" aria-hidden="true"><use href="#i-spark"/></svg> Activar OpenRouter Gratis ($0) en todos</button>
+            <button class="btn-secondary" id="btnApplyNvidiaAll" data-studio-provider="nvidia" aria-pressed="false" title="Usa los modelos Nemotron con la conexión de NVIDIA elegida"><svg class="ui-icon" aria-hidden="true"><use href="#i-bolt"/></svg> Activar NVIDIA Nemotron en todos</button>
           </div>
         </div>
         <p style="font-size:12.6px;margin:6px 0 10px;line-height:1.45">
-          Un clic reconfigura <strong>MASTER IA, todas las salas y todos los agentes</strong> manteniendo la misma arquitectura (WorkSpec + cascada rápida + semáforo de riesgo QA + failover automático).
+          El modo elegido se aplica a <strong>MASTER IA, todas las salas y todos los agentes</strong>.
         </p>
         <div style="margin-bottom:10px">
           <div class="field" style="margin:0">
@@ -257,6 +371,7 @@
             <select id="prefDefaultProvider">
               <option value="openai">OpenAI Auto · Cascada GPT-6 (Luna, Sol y Astra)</option>
               <option value="openrouter">OpenRouter Gratis Auto · Cascada :free ($0)</option>
+              <option value="nvidia">NVIDIA Nemotron</option>
               <option value="auto">Automático (modo Gratis)</option>
               <option value="free">Gratuito por defecto (Auto-Fallback $0)</option>
               <option value="gemini">Google Gemini Smart Auto</option>
@@ -360,7 +475,7 @@
       <div class="grid-2">
         <div class="field">
           <label for="agModel">Modelo</label>
-          <input type="text" id="agModel" list="agModelSuggestions" placeholder="auto / openrouter/free">
+          <input type="text" id="agModel" list="agModelSuggestions" placeholder="auto">
           <datalist id="agModelSuggestions"></datalist>
           <small id="agProviderHint">Por defecto usa el modelo gratuito activo con auto-fallback.</small>
         </div>
@@ -507,6 +622,55 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="modalOpenCode">
+  <form class="modal-card" id="openCodeForm" role="dialog" aria-modal="true" aria-labelledby="ocTitle" autocomplete="off">
+    <div class="modal-head">
+      <h2 id="ocTitle">OpenCode en esta sala</h2>
+      <button type="button" class="modal-close" data-close="modalOpenCode" aria-label="Cerrar">×</button>
+    </div>
+    <div class="modal-body">
+      <strong id="ocRoom"></strong>
+      <p class="work-note" id="ocRepo"></p>
+      <p class="work-note" id="ocLaunchNote" hidden>Al autorizar, Dekaz retomará tu petición en esta sala. Si has pedido un cambio, el equipo preparará el primer hito. Puedes elegir los permisos de los proyectos nuevos en Conexiones.</p>
+      <fieldset class="oc-consent"><legend>Datos que puede recibir NVIDIA Build</legend>
+        <p class="work-note" id="ocPrivacy">NVIDIA Build registra el uso. OpenCode puede incluir en cada petición el sistema operativo y la ruta absoluta de su carpeta privada de sesión. Esa ruta puede contener tu nombre de usuario del sistema.</p>
+        <label class="oc-option"><input id="ocApproved" type="checkbox" aria-describedby="ocRoom ocRepo ocPrivacy"> <span id="ocGrant">Autorizo este envío para el repositorio y la sala indicados</span></label>
+        <label class="oc-option" id="ocCodeOption"><input id="ocCode" type="checkbox"> Código autorizado, objetivo, criterios, identificadores del turno y de la versión de Git, y diagnóstico de pruebas fallidas</label>
+        <label class="oc-option"><input id="ocMessages" type="checkbox"> Opcional · Historial adicional de mensajes de la sala y observaciones de la revisión</label>
+        <label class="oc-option"><input id="ocMemory" type="checkbox"> Opcional · Memoria del equipo y del agente en esta sala</label>
+      </fieldset>
+      <label class="oc-option"><input id="ocEnabled" type="checkbox"> Usar OpenCode para los turnos de implementación</label>
+      <label class="oc-option"><input id="ocHermes" type="checkbox" aria-describedby="ocHermesNote"> Coordinar y revisar con Hermes</label>
+      <p id="ocHermesNote" class="work-note">Al activar ambas opciones, Paperclip gestiona los turnos, Hermes coordina al equipo y la revisión, y OpenCode implementa con NVIDIA Build.</p>
+      <div class="field"><label for="ocBinary">Ejecutable de OpenCode</label>
+        <input id="ocBinary" type="text" placeholder="Detección automática">
+      </div>
+      <div class="grid-2">
+        <div class="field"><label for="ocModel">Modelo NVIDIA de la sala</label>
+          <input id="ocModel" type="text" required spellcheck="false" placeholder="proveedor/modelo">
+        </div>
+        <div class="field"><label for="ocTimeout">Tiempo máximo por turno (segundos)</label>
+          <input id="ocTimeout" type="number" min="5" max="2400" required>
+        </div>
+      </div>
+      <details class="oc-models"><summary>Modelo por agente ejecutor</summary><div id="ocAgents"></div></details>
+      <div class="field"><label for="ocKey">Clave de NVIDIA Build</label>
+        <input id="ocKey" type="password" autocomplete="new-password" spellcheck="false">
+        <small id="ocKeyStatus"></small>
+      </div>
+      <div class="card-actions">
+        <button type="button" class="btn-secondary" id="ocHealth">Comprobar binario local</button>
+        <button type="button" class="btn-secondary" id="ocProbe">Probar modelo con un ejemplo</button>
+      </div>
+      <small>La prueba del modelo usa tu cuota de NVIDIA Build. Envía un archivo ficticio y OpenCode puede incluir el sistema operativo y la ruta local de su sesión de prueba, que puede contener tu nombre de usuario.</small>
+      <p class="work-note" role="status" id="ocResult"></p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn-secondary" data-close="modalOpenCode">Cancelar</button>
+      <button type="submit" class="btn-primary" id="ocSave">Guardar</button>
+    </div>
+  </form>
+</div>
 <div class="modal-backdrop" id="modalDecision">
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="decisionTitle">
     <div class="modal-head">
@@ -529,6 +693,9 @@
 <div class="toast" id="toast" role="status"></div>
 
 __DOTCHAT_PANELS__
+<script src="/static/robots.js" defer></script>
+<script src="/static/changes.js" defer></script>
+<script src="/static/appearance.js" defer></script>
 <script src="/static/workspace.js" defer></script>
 </body>
 </html>

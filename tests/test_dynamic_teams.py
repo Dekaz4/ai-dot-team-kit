@@ -5,8 +5,8 @@ import tempfile
 import unittest
 
 from dotchat.gitops import git
-from dotchat.store import AGENT_TEMPLATES, StoreDB
-from dotchat import teams
+from dotchat.store import AGENT_TEMPLATES, Room, StoreDB
+from dotchat import memory, opencode_settings, teams
 from dotkit.cli import dispatch
 from dotkit.config import plan_for
 from dotkit.selection import CATALOG, TeamBudgetError, select_team
@@ -44,6 +44,106 @@ class AutomaticTeams(unittest.TestCase):
         before = room.status()["state_commit"], list(room.d["members"])
         teams.refresh_if_changed(room)
         self.assertEqual(before, (room.status()["state_commit"], room.d["members"]))
+
+    def test_slim_team_retires_automatic_cards_only_and_reuses_their_identity(self):
+        repo = self.project("small", {"index.html": "<p>Texto</p>", "README.md": "Inicio"})
+        room = self.db.register_or_adopt(repo)
+        starter = teams.ensure_team(self.db, room)
+        self.assertEqual(set(starter), {"frontend", "review"})
+        manual = self.db.member("Manuel", "product")
+        room.attach(manual)
+        git(repo, "rm", "index.html")
+        git(repo, "commit", "-m", "docs only")
+        result = teams.reassess(room, configure_agents=True)
+        self.assertEqual(result["needs"], ["docs"])
+        self.assertEqual(result["agent_setup"]["retired"], 1)
+        self.assertNotIn(starter["frontend"], room.d["members"])
+        self.assertIn(manual, room.d["members"])
+        self.assertIn(starter["review"], room.d["members"])
+        self.assertNotIn("frontend", git(repo, "show", "team-state:.team/TEAM.md"))
+        self.assertTrue(dispatch(repo, "validate")["valid"])
+        git(repo, "revert", "--no-edit", "HEAD")
+        teams.refresh_if_changed(room)
+        self.assertEqual(teams.ensure_team(self.db, room), starter)
+        self.assertIn(manual, room.d["members"])
+
+    def test_reassessment_preserves_pins_and_paused_sibling_freezes_the_project(self):
+        repo = self.project("pins", {"index.html": "<p>Texto</p>", "README.md": "Inicio"})
+        room = self.db.register_or_adopt(repo)
+        other = self.db.create_chat_for_project(repo, title="Otro", engine="paperclip")
+        current = teams.ensure_team(self.db, room)
+        other.d["paperclip"]["active_task"] = {"state": "paused"}
+        with self.assertRaisesRegex(ValueError, "entre tareas"):
+            teams.reassess(room)
+        other.d["paperclip"]["active_task"] = None
+        room.d.setdefault("paperclip", {})["agent_map"] = {
+            "frontend": dict(member_id=current["frontend"], pinned=True)}
+        git(repo, "rm", "index.html")
+        git(repo, "commit", "-m", "docs only")
+        teams.reassess(room)
+        self.assertIn(current["frontend"], room.d["members"])
+        self.assertIn(current["review"], room.d["members"])
+
+    def test_legacy_memory_follows_identity_not_display_name_or_shared_room_card(self):
+        repo = self.project("private", {"app.py": "print('hola')"})
+        first = self.db.register_or_adopt(repo, attach_starter_team=False)
+        second = self.db.create_chat_for_project(repo, title="Segundo", engine="paperclip")
+        shared = self.db.member("PruebaUno", "software")
+        first.attach(shared)
+        second.attach(shared)
+        with self.db.db:
+            self.db.db.execute("INSERT INTO memories VALUES (?,?,?,?,?)",
+                               (first.id, "pruebauno", "agent", '[{"text":"solo primera"}]', 10))
+        memory.migrate_agent_keys(self.db)
+        memory.migrate_agent_keys(self.db)
+        memory.remember_agent(self.db, second.id, "PruebaUno", "solo segunda")
+        detached = teams.isolate_member(first, shared)
+        self.db.update_member(detached, name="PruebaDos")
+        first.attach(self.db.member("PruebaUno", "software"))
+        self.assertEqual(memory.get_agent_memory(self.db, first.id, "PruebaUno"), [])
+        self.assertEqual(memory.get_agent_memory(self.db, first.id, "PruebaDos"), [{"text":"solo primera"}])
+        self.assertEqual(memory.get_agent_memory(self.db, first.id, {"member_id": detached}), [{"text":"solo primera"}])
+        self.assertEqual([x["text"] for x in memory.get_agent_memory(self.db, second.id, "PruebaUno")],
+                         ["solo segunda"])
+        self.assertEqual(memory.get_agent_memory(self.db, second.id, "PruebaDos"), [])
+
+    def test_project_coverage_only_fills_uncovered_responsibilities(self):
+        brief = {"needs": ["game"], "exclude": ["devops"]}
+        writer = dict(id="movimiento", role_kind="execute", skills=["game"])
+        roster = teams.complete_paperclip_roster(brief, [writer])
+        self.assertEqual([p["id"] for p in roster], ["movimiento", "review"])
+        self.assertEqual(teams.complete_paperclip_roster(brief, roster), roster)
+        reserve = teams.reserve_profiles(brief, roster, [], [dict(profile_id="devops")])
+        self.assertTrue({"devops", "review", "game"}.isdisjoint(p["profile_id"] for p in reserve))
+        with self.assertRaisesRegex(ValueError, "cobertura"):
+            teams.complete_paperclip_roster({"needs": ["game"], "exclude": ["review"]}, [writer])
+
+    def test_nvidia_context_requires_memory_consent_for_studio_and_combined_rooms(self):
+        room = Room(self.db, dict(id="scope", root="repo", common="repo", engine="paperclip",
+                                  members=[], studio_project=True, paperclip={"llm_provider": "nvidia"}))
+        self.db.rooms[room.id] = room
+        memory.remember_room(self.db, room.id, "Privada de la sala")
+        memory.remember_agent(self.db, room.id, "Lía", "Privada de la agente")
+        empty = dict(room_memory=[], private_agent_memory=[])
+
+        def context():
+            return memory.build_context_bundle(self.db, room.id, "Lía")
+
+        self.assertEqual(context(), empty)
+        room.d.pop("studio_project")
+        for approved, allowed in ((True, False), (True, True), (False, True)):
+            opencode_settings.configure(room, dict(enabled=True, use_hermes=True, consent=dict(
+                approved=approved, data_scope=dict(code=True, messages=True, memory=allowed))))
+            if approved and allowed:
+                self.assertEqual(context()["room_memory"][0]["text"], "Privada de la sala")
+                self.assertEqual(context()["private_agent_memory"][0]["text"], "Privada de la agente")
+                room.d["common"] = "otro-repositorio"
+                self.assertEqual(context(), empty)
+                room.d["common"] = "repo"
+            else:
+                self.assertEqual(context(), empty)
+        self.assertEqual(len(memory.get_room_memory(self.db, room.id)), 1)
+        self.assertEqual(len(memory.get_agent_memory(self.db, room.id, "Lía")), 1)
 
     def test_analysis_reuses_a_shared_openai_connection_for_new_profiles(self):
         repo = self.project("shared-connection", {"view.html": "<form><button>Guardar</button></form>"})

@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-from . import dot_link
+from . import chat_dialogue, dot_link
 from .automation import delegated
 from .gitops import git
 from .store import check, safe
@@ -64,7 +64,8 @@ class Channel:
             '"texto":"@equipo contrastad riesgos, prioridades y pruebas"}. '
             "Usa mensaje para dejar una conclusión, debate con @equipo o @Nombre para pedir respuestas, "
             "revisar para inspeccionar sin aplicar cambios y buscar para delegar una mejora. "
-            "Cuando el usuario pida un cambio concreto, usa encargar con #archivo y el objetivo autorizado; "
+            "Para crear un proyecto independiente usa encargar con el producto y su objetivo. "
+            "Para modificar el proyecto actual usa encargar con #archivo y el objetivo autorizado. "
             "el equipo ejecutará, revisará y cerrará la tarea. Consulta estado hasta ver el cierre o un bloqueo. "
             "revisar y buscar usan texto vacío. Antes de cada intervención vuelve a leer el estado, "
             "espera el resultado anterior y evita repetir peticiones. Si estás sin acceso o falta el canal, avísame."
@@ -100,8 +101,12 @@ class Channel:
                     actions.append("preguntar")
                 if delegated(room) or room.engine() == "paperclip":
                     actions.extend(["buscar", "encargar"])
+            elif pc_view and pc_view.get("active_execution") and not d.get("permission") and d["members"]:
+                actions.append("encargar")  # The room ledger links relays or queues independent orders.
         events = room.events(32)
-        messages = [dict(id=e["id"], autor=e["author"], texto=_excerpt(e["text"]))
+        messages = [dict(id=e["id"], autor=e["author"], texto=_excerpt(
+                    chat_dialogue.parse_dialogue_response(e["text"])["text"]
+                    if (e.get("evidence") or {}).get("kind") == "chat_reply" else e["text"]))
                     for e in events if e.get("member") or e.get("human") or e.get("coordination")
                     or e.get("inspection") or e.get("notice") or e["author"] == "Kit"]
         head = git(room.root, "rev-parse", "refs/heads/" + status["target"])
@@ -118,7 +123,13 @@ class Channel:
                     ocupado=busy, pausa=paused, equipo=team, acciones=actions, mensajes=messages[-12:],
                     flujo=flow, motor=room.engine())
         if pc_view:
+            from . import studio_commands
             snap["paperclip"] = pc_view
+            snap["studio"] = studio_commands.projection(room)
+            if self.accept_commands:
+                snap["controles"] = ["status", "resume", "cancel"] if paused else ["status", "stop", "cancel"]
+                snap["destinos"] = [{"mensaje": e["id"], "sala": e["project_room_id"]} for e in events
+                                    if e.get("project_room_id")]
         return snap
 
     def _write(self, snapshot):
@@ -146,7 +157,10 @@ class Channel:
               and self.signature == self._signature(),
               "El turno ha cambiado.")
         action, text = packet["accion"], packet["texto"]
-        check(action in snapshot["acciones"] and isinstance(text, str), "Acción no disponible.")
+        from . import studio_commands
+        allowed_control = (action == "encargar" and isinstance(text, str) and self.accept_commands
+                           and studio_commands.command(text) in snapshot.get("controles", []))
+        check((action in snapshot["acciones"] or allowed_control) and isinstance(text, str), "Acción no disponible.")
         if action in ("revisar", "buscar"):
             check(not text.strip(), "Esta acción no admite instrucciones adicionales.")
             text = "Busca mejoras" if action == "buscar" else "Revisa el código"
@@ -165,6 +179,19 @@ class Channel:
         # Consume first. A crash or failed response must not replay a paid operation.
         self.turn = None
         req_id = str(packet.get("id") or "").strip() or None
+        if action == "encargar" and room.engine() == "paperclip":
+            from . import studio_commands, studio_projects
+            if (studio_projects.matches_request(room, text, "dekaz") or studio_commands.command(text)
+                    or studio_commands.next_milestone(room, text)
+                    or req_id and studio_projects.has_receipt(room, req_id, "dekaz")):
+                message = room.dekaz_message(text, request_id=req_id, dot_request=True)
+                if self.paperclip_chat:
+                    self.paperclip_chat(room, text=text, author="Dekaz", origin_channel="dekaz",
+                                        message_id=message, request_id=req_id, try_orchestrate=True)
+                    self.detail = f"Encargo de Dekaz recibido · mensaje {message}"
+                else:
+                    self.detail = dot_link.studio_local(room, text, message, req_id)["resultado"]
+                return
         if action != "mensaje":
             room.adopt_preferred_engine()
         if room.engine() == "paperclip":
@@ -176,15 +203,29 @@ class Channel:
                 single_reply=action == "preguntar",
             )
             if action == "encargar":
-                m_file = re.search(r"#([^\s#]+)", text)
-                check(m_file, "Indica el archivo autorizado con #ruta en el encargo para Paperclip.")
-                target_path = m_file.group(1)
+                from . import automation, master_orchestrator
+                paths = master_orchestrator.m_hash_in_text(text)
+                if not paths and automation.delegated(room):
+                    if self.paperclip_chat:
+                        self.paperclip_chat(room, text=text, author="Dekaz", origin_channel="dekaz",
+                                            message_id=message, request_id=req_id, try_orchestrate=True)
+                        self.detail = f"Petición recibida en esta sala · mensaje {message}"
+                    else:
+                        self.detail = dot_link.studio_local(room, text, message, req_id)["resultado"]
+                    return
+                check(paths, "Indica el archivo autorizado con #ruta en el encargo para Paperclip.")
+                target_path = paths[0]
                 goal = re.sub(r"#[^\s#]+", "", text).strip() or f"Mejora acotada en {target_path}"
+                goal = re.sub(r"(?i)^@?master[\s_-]*ia[,:\s]*", "", goal).strip()
+                create_paths = chat_dialogue.is_creation_request(text) and bool(
+                    set(paths) - set(paperclip_engine._repo_tracked_files(room)))
                 paperclip_engine.submit_request(
                     room,
                     title=goal[:240],
                     criteria=[goal[:400]],
                     path=target_path,
+                    extra_paths=paths[1:],
+                    create_path=create_paths,
                     request_id=req_id,
                     message_id=message,
                     source_channel="dekaz",

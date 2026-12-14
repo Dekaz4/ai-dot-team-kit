@@ -18,7 +18,7 @@ def ensure_tables(db):
     with _INIT_LOCK:
         if db in _INITIALIZED_DBS:
             return
-        db.executescript(
+        db.execute(
             """
             CREATE TABLE IF NOT EXISTS memories(
                 room TEXT NOT NULL,
@@ -34,6 +34,67 @@ def ensure_tables(db):
             _INITIALIZED_DBS.add(db)
         except TypeError:
             pass
+
+
+def _identity(store, room_id, actor):
+    """Names are display labels. Resolve them only against the current room."""
+    room = getattr(store, "rooms", {}).get(room_id)
+    members = getattr(store, "members", {})
+    pc = (room.d.get("paperclip") or {}) if room else {}
+    entries = [p for group in ("agent_map", "specialist_profiles") for p in (pc.get(group) or {}).values()]
+    if isinstance(actor, dict):
+        if actor.get("member_id"):
+            return "member:" + actor["member_id"]
+        if actor.get("agent_id"):
+            for entry in entries:
+                if entry.get("agent_id") == actor["agent_id"] and entry.get("member_id"):
+                    return "member:" + entry["member_id"]
+            return "paperclip:" + actor["agent_id"]
+        actor = actor.get("name")
+    check(isinstance(actor, str) and actor.strip(), "Identificador de agente requerido para memoria privada")
+    label = actor.strip().casefold()
+    if room:
+        for mid in room.d.get("members", ()):
+            card = members.get(mid, {})
+            if label == card.get("name", "").casefold():
+                return "member:" + mid
+        # A stale Paperclip label must never alias a renamed or detached local member.
+        if actor in room.d.get("members", ()):
+            return "member:" + actor
+        for entry in entries:
+            if (not entry.get("member_id") and entry.get("agent_id")
+                    and label == entry.get("name", "").casefold()):
+                return "paperclip:" + entry["agent_id"]
+    # Logical identities, e.g. MASTER IA and specialist:<skill>, are room-local too.
+    # Never adopt an unassigned alias when a new member later takes its name.
+    return "alias:" + label
+
+
+def migrate_agent_keys(store):
+    """Adopt legacy display-name rows once, before agents can be renamed."""
+    ensure_tables(store.db)
+    with store.db:
+        for room_id, old in store.db.execute(
+                "SELECT room,agent FROM memories WHERE scope='agent'").fetchall():
+            if old.startswith(("member:", "paperclip:", "alias:", "unresolved:")):
+                continue
+            new = _identity(store, room_id, old)
+            if store.db.execute(
+                    "SELECT 1 FROM memories WHERE room=? AND scope='agent' AND agent=?",
+                    (room_id, new)).fetchone():
+                # Never overwrite canonical history or retry a stale name after it changes hands.
+                new = "unresolved:" + old
+            store.db.execute("UPDATE memories SET agent=? WHERE room=? AND scope='agent' AND agent=?",
+                             (new, room_id, old))
+
+
+def rebind_member(store, room_id, old_mid, new_mid):
+    """Copy-on-write detaches a card from another room, preserving this room's notes."""
+    ensure_tables(store.db)
+    with store.db:
+        store.db.execute(
+            "UPDATE memories SET agent=? WHERE room=? AND scope='agent' AND agent=?",
+            ("member:" + new_mid, room_id, "member:" + old_mid))
 
 
 def _load_list(db, room_id, agent_key, scope):
@@ -89,8 +150,7 @@ def get_room_memory(store, room_id, *, limit=20):
 
 def remember_agent(store, room_id, agent_key, text, *, kind="note", ref=""):
     """Store a private note for one specific agent inside one specific room."""
-    check(isinstance(agent_key, str) and agent_key.strip(), "Identificador de agente requerido para memoria privada")
-    akey = agent_key.strip().casefold()
+    akey = _identity(store, room_id, agent_key)
     clean = safe(" ".join(str(text or "").split()), max_len=MAX_ITEM_CHARS)
     items = _load_list(store.db, room_id, akey, "agent")
     if items and items[-1].get("text") == clean and items[-1].get("kind") == kind:
@@ -109,13 +169,27 @@ def remember_agent(store, room_id, agent_key, text, *, kind="note", ref=""):
 def get_agent_memory(store, room_id, agent_key, *, limit=20):
     if not agent_key:
         return []
-    akey = str(agent_key).strip().casefold()
+    akey = _identity(store, room_id, agent_key)
     items = _load_list(store.db, room_id, akey, "agent")
     return items[-limit:]
 
 
+def provider_scope_allows(room, scope):
+    """Apply the same room and repository consent to Hermes context as to OpenCode."""
+    from . import opencode_settings, paperclip_engine
+
+    if (room and (room.d.get("studio_project") or paperclip_engine._combined(room))
+            and paperclip_engine.room_llm_provider(room) == "nvidia"):
+        consent = opencode_settings.public_settings(room)["consent"]
+        return consent.get("approved") is True and consent.get("data_scope", {}).get(scope) is True
+    return True
+
+
 def build_context_bundle(store, room_id, agent_key, *, room_limit=12, agent_limit=12):
-    """Return strictly scoped context for (room_id, agent_key): shared room memory + this agent's private notes only."""
+    """Return strictly scoped context for (room_id, agent_key), preserving local notes on revocation."""
+    room = getattr(store, "rooms", {}).get(room_id)
+    if not provider_scope_allows(room, "memory"):
+        return {"room_memory": [], "private_agent_memory": []}
     return {
         "room_memory": get_room_memory(store, room_id, limit=room_limit),
         "private_agent_memory": get_agent_memory(store, room_id, agent_key, limit=agent_limit),

@@ -8,6 +8,10 @@ __pycache__/
 .dotchat/
 *.sqlite
 *.sqlite-*
+*.sqlite3
+*.sqlite3-*
+**/services/studio-hermes/
+session.json
 *.request
 *.response
 *.cancel

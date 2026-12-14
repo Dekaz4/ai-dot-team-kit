@@ -8,14 +8,99 @@ import unittest
 from unittest.mock import Mock, patch
 import urllib.request
 
-from dotchat import memory, paperclip_engine as engine, web_assets, webapp
+from dotchat import master_orchestrator as orchestrator, memory, paperclip_engine as engine, web_assets, webapp
 from dotchat.hermes import HermesClient, profile_policy
 from dotchat.paperclip import PaperclipClient, PaperclipError
 from dotchat.store import DEFAULT_PREFS, StoreDB
 from tests.test_paperclip_hermes import MockHermesServer, MockPaperclipServer, _init_git_repo
 
 
+class StudioContextTests(unittest.TestCase):
+    def test_closure_verifies_starter_artifact_and_requires_matching_worktree(self):
+        from types import SimpleNamespace
+        from dotchat import studio_projects, studio_templates
+        from dotchat.gitops import git
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            project, content = studio_templates.starter("Crea una CLI para obtener el inventario de una carpeta")
+            git(root, "init", "-q", "-b", "main")
+            for path, body in content.items():
+                (root / path).write_bytes(body.encode())
+            git(root, "add", "--", *content)
+            git(root, "commit", "-qm", "Base")
+            sha = git(root, "rev-parse", "HEAD")
+            tests = studio_templates.verify_starter(project, content)
+            self.assertTrue(tests["ok"], tests)
+            project.update(sha=sha, tests=tests, status="verified", path=str(root), hashes=studio_projects._hashes(content))
+            room = SimpleNamespace(root=str(root), d={"studio_project": project}, status=lambda: {"target": "main"})
+            release, _ = orchestrator._release_snapshot(room, {})
+            release["event_id"] = 45
+            review = {"revision": sha, "release_id": 45, "inspected_paths": ["report.py"], "replies": [
+                {"agent": "Vega", "text": "El inventario es estable.", "stance": "agree"},
+                {"agent": "Lúa", "text": "La prueba incluye la ruta ausente.", "stance": "agree", "reviewer": True}]}
+            proof = orchestrator._verified_release(room, {}, release, sha, review)
+            self.assertEqual(proof["artifact"], "report.py")
+            (root / "report.py").write_text("print(42)", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                orchestrator._verified_release(room, {}, release, sha, review)
+
+    def test_paused_release_keeps_receipt_uncertain_result_and_ignores_late_completion(self):
+        from types import SimpleNamespace
+        from dotchat.dialogue_runner import _suspend_release, reconcile_chat_run
+
+        chain = {"finishing": True, "paused": True, "release": {"event_id": 7}}
+        pc = {"auto_chain": chain}
+        room = SimpleNamespace(d={"blocked": True, "paperclip": pc}, save=Mock())
+        current = {"receipts": {"wire": {"response": {"text": "No repetir"}}}}
+        review = {"release_id": 7, "review_id": "rev-7", "state": "running", "current": current}
+        self.assertTrue(_suspend_release(room, pc, review)["paused"])
+        self.assertIs(review["current"], current)
+        review.update(state="uncertain")
+        self.assertIsNone(_suspend_release(room, pc, review))
+        self.assertEqual(review["state"], "uncertain")
+        chain["finishing"] = False
+        pc["chat_run"] = {"state": "pending_recovery", "run_id": "late", "release_id": 7}
+        with patch.object(engine, "_pc", return_value=pc), patch.object(engine, "make_clients") as clients:
+            self.assertEqual(reconcile_chat_run(room)["status"], "superseded")
+            clients.assert_not_called()
+        self.assertIsNone(pc["chat_run"])
+
+    def test_nvidia_chat_context_requires_explicit_current_message_scope(self):
+        from types import SimpleNamespace
+        from dotchat.dialogue_runner import _dialogue_history
+
+        recent = [{"text": "historial confidencial"}]
+        closed = [{"title": "otra tarea"}]
+        for project, combined in (({"title": "Facturación"}, False), (None, True)):
+            room = SimpleNamespace(d={"studio_project": project})
+            consent = {"approved": True, "data_scope": {"messages": True}}
+            with patch.object(engine, "_combined", return_value=combined), \
+                    patch.object(engine, "room_llm_provider", return_value="nvidia"), \
+                    patch("dotchat.opencode_settings.public_settings", return_value={"consent": consent}):
+                allowed = _dialogue_history(room, recent, closed, "Encargo")
+                self.assertEqual(allowed["recent_thread"], recent)
+                self.assertEqual(allowed["recent_closed_tasks"], closed)
+                for approved, messages in ((True, False), (False, True), (True, None)):
+                    consent.update(approved=approved, data_scope={"messages": messages})
+                    payload = _dialogue_history(room, recent, closed, "Encargo")
+                    self.assertEqual(payload, {"current_request": "Encargo", "recent_thread": [],
+                                               "recent_closed_tasks": []})
+
+
 class MasterOrchestrationFlowTests(unittest.TestCase):
+    def test_short_status_question_uses_persisted_task_without_model(self):
+        task = {"issue_id": "DEMO-2", "title": "Corregir el saludo", "phase": "execute",
+                "implementer": {"name": "Vega"}, "state": "retry_pending"}
+        self.room.d["paperclip"]["active_task"] = task
+        message = self.room.human("¿Cómo va?")
+        with patch.object(engine, "make_clients", side_effect=AssertionError("unexpected external call")):
+            result = engine.orchestrate_from_chat(self.room, text="¿Cómo va?", message_id=message)
+        self.assertEqual(result["action"], "status")
+        status = next(e for e in self.room.events(10) if e["id"] == result["event_id"])
+        self.assertIn("Vega", status["text"])
+        self.assertIn("pendiente de reintento", status["text"])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
@@ -99,7 +184,8 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
         self.assertEqual(res["action"], "prototype_submitted")
         self.assertIsNotNone(board.get("prototype_issue"))
 
-        self.room.d["paperclip"]["active_task"] = None
+        # Owner supplied the prototype separately. Retire the existing request and its repository lease.
+        engine.cancel_task(self.room, reason="El propietario aporta el prototipo")
         (self.repo / "prototype.html").write_text("<!doctype html><h1>SwipeMicro</h1>\n", encoding="utf-8")
         from dotchat.gitops import git
         git(self.repo, "add", "prototype.html")
@@ -353,12 +439,111 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
             self.room.d["github_deliveries"] = [{"sha": "a" * 40, "base": "b" * 40, "source_branch": "main",
                                                  "task": "T1", "writers": ["Sofia"], "grant": {"id": "g1", "repo": "sol/demo", "login": "sol"}}]
             order = []
-            with patch.object(engine, "orchestrator_auto_close", return_value={"acted": True, "integration": {"integrated": True, "closed_task": {"path": "prototype.html", "integrated_sha": "a" * 40}}}),                  patch.object(backend, "_flush_github_deliveries_sync", side_effect=lambda r: order.append("flush")),                  patch.object(engine, "reserve_project_discovery", return_value=None),                  patch.object(engine, "reserve_autonomous_followup", side_effect=lambda r, ct: (order.append("followup") or None)):
-                with patch.object(webapp.threading, "Thread", side_effect=lambda target, daemon=True: Mock(start=lambda: target())):
-                    backend._drive_paperclip_async(self.room, mode="close")
+            closed = {"path": "prototype.html", "integrated_sha": "a" * 40}
+            result = {"acted": True, "integration": {"integrated": True, "closed_task": closed}}
+            with (
+                patch.object(engine, "orchestrator_auto_close", return_value=result),
+                patch.object(backend, "_flush_github_deliveries_sync", side_effect=lambda r: order.append("flush")),
+                patch.object(engine, "reserve_project_discovery", return_value=None),
+                patch.object(engine, "reserve_autonomous_followup", side_effect=lambda r, ct: order.append("followup")),
+            ):
+                # Exercise the real worker. Running its cleanup inline deadlocks the registration lock.
+                backend._drive_paperclip_async(self.room, mode="close")
+                with backend._room_queue_lock:
+                    workers = tuple(backend._worker_threads)
+                for worker in workers:
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive(), "The closure worker did not finish")
+                self.assertNotIn(self.room.id, backend._pc_workers)
             self.assertEqual(order, ["flush", "followup"])
         finally:
             backend.shutdown()
+
+    def test_studio_status_and_followup_never_invent_work(self):
+        for command in ("Sigue, ¿no?", "sigue, no?", "Continúa, ¿no?", "@Dekaz, sigue, ¿no?"):
+            self.assertTrue(engine.is_proceed_command(command))
+        self.assertFalse(engine.is_proceed_command("No sigas"))
+        self.room.d["studio_project"] = {"title": "Facturación", "sha": self.base_sha, "tests": {"ok": True},
+                                          "objective": "Crear una factura.", "next_step": "Abrir la aplicación."}
+        with patch.object(engine, "make_clients", side_effect=AssertionError("unexpected external call")):
+            for command in ("¿Y ahora?", "Hola???", "sigue, ¿no?"):
+                msg = self.room.human(command)
+                first = engine.orchestrate_from_chat(self.room, text=command, message_id=msg)
+                again = engine.orchestrate_from_chat(self.room, text=command, message_id=msg)
+                self.assertEqual(first["action"], "status")
+                self.assertEqual(first["event_id"], again["event_id"])
+                event = next(e for e in self.room.events(10) if e["id"] == first["event_id"])
+                self.assertIn("Facturación", event["text"])
+                self.assertIn(self.base_sha[:10], event["text"])
+                self.assertIn("Abrir la aplicación", event["text"])
+        self.assertFalse(self.room.d["paperclip"].get("active_task"))
+
+    def test_studio_release_truncation_retries_once_then_recovers_legacy_state(self):
+        pc = self.room.d["paperclip"]
+        chain = pc["auto_chain"] = {"finishing": True, "active": True, "release_stage": "final_polish"}
+        self.assertEqual(orchestrator.release_status(self.room)["state"], "incomplete")
+        seen = []
+
+        def truncated(body):
+            seen.append(body)
+            return {"state": "completed", "finish_reason": "length", "text": "No publicar nunca este fragmento"}
+
+        self.hermes_srv.next_response = truncated
+        message = self.room.human("Sigue, ¿no?")
+        result = engine.orchestrate_from_chat(self.room, text="Sigue, ¿no?", message_id=message)
+        duplicate = engine.orchestrate_from_chat(self.room, text="Sigue, ¿no?", message_id=message)
+        self.assertEqual(duplicate["result"]["action"], "already_finishing")
+        self.assertEqual(result["action"], "resume_release")
+        self.assertEqual(result["result"]["status"], "incomplete")
+        self.assertEqual(len(seen), 2)
+        self.assertNotEqual(seen[0]["run_id"], seen[1]["run_id"])
+        self.assertIn("-compact", seen[1]["run_id"])
+        self.assertFalse(chain["finishing"])
+        self.assertFalse(chain["active"])
+        self.assertEqual(chain["release"]["revision"], self.base_sha)
+        self.assertEqual(chain["release_stage"], "incomplete")
+        self.assertEqual(pc["pending_review"]["state"], "incomplete")
+        self.assertFalse(any("nunca este fragmento" in e["text"] for e in self.room.events(15)))
+        with patch.object(engine, "make_clients", side_effect=AssertionError("unexpected external call")):
+            status = engine.orchestrate_from_chat(self.room, text="y ahora", message_id=self.room.human("y ahora"))
+            event = next(e for e in self.room.events(10) if e["id"] == status["event_id"])
+            self.assertIn("incompleta", event["text"])
+        self.hermes_srv.next_response = {"state": "completed", "text": '{"text":"Todo bien.","stance":"agree"}'}
+        engine.orchestrate_from_chat(self.room, text="Sigue", message_id=self.room.human("Sigue"))
+        self.assertEqual(chain["release_stage"], "blocked")
+        self.assertFalse(pc.get("active_task"))
+
+    def test_studio_release_git_failure_never_claims_success(self):
+        with patch("dotchat.gitops.git", side_effect=ValueError("Git unavailable")):
+            result = engine.request_finish_release(self.room)
+        self.assertFalse(result["released"])
+        self.assertIn("Git", result["detail"])
+        self.assertEqual(orchestrator.release_status(self.room)["state"], "blocked")
+        self.assertFalse(any((e.get("evidence") or {}).get("kind") == "release_ready" for e in self.room.events(10)))
+
+    def test_studio_release_requires_integrated_proof_and_independent_review(self):
+        engine.submit_request(self.room, title="Mejorar saludo", criteria=["Añadir exclamación"], path="app.py")
+        self.hermes_srv.next_response = {"state": "completed", "text": json.dumps({
+            "text": "Saludo mejorado.", "path": "app.py", "base_sha": self.base_sha,
+            "edits": [{"search": "return 'hola ' + name", "replace": "return 'hola ' + name + '!'"}],
+        })}
+        delivery = engine.run_next_turn(self.room)["delivery"]
+        sha = delivery["sha"]
+        self.hermes_srv.next_response = {"state": "completed", "text": json.dumps(
+            {"decision": "approve", "sha": sha, "text": "Saludo comprobado."})}
+        engine.run_next_turn(self.room)
+        self.assertTrue(engine.orchestrator_auto_close(self.room)["integration"]["integrated"])
+        reserved = engine.request_finish_release(self.room)
+        self.assertEqual(engine.request_finish_release(self.room)["action"], "already_finishing")
+        self.hermes_srv.next_response = {"state": "completed", "text": '{"text":"Criterio verificado.","stance":"agree"}'}
+        engine.handle_chat_message(self.room, text=reserved["prompt"], author="MASTER IA",
+                                   message_id=reserved["event_id"], team_discussion=True)
+        proof = orchestrator.release_status(self.room)
+        self.assertEqual(proof["state"], "done", proof)
+        self.assertEqual(proof["artifact"], "app.py")
+        self.assertEqual(proof["tests"], delivery["tests"])
+        self.assertTrue(proof["artifact_sha"])
+        self.assertFalse(self.room.d["paperclip"]["auto_chain"]["active"])
 
     def test_finish_release_drains_active_task_polishes_and_stops_cleanly(self):
         html = web_assets.render_html("tok")
@@ -382,7 +567,7 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
                 with urllib.request.urlopen(req, timeout=8) as r:
                     return json.loads(r.read().decode("utf-8"))
 
-            # 1. Idle repo -> finish-release starts final_polish round and closes cleanly when no more changes are needed
+            # 1. A generic model claim cannot certify an untested repository.
             with patch.object(backend, "_drive_paperclip_chat_async") as drive:
                 r_idle = call_api("POST", "/api/paperclip/finish-release", {"room_id": self.room.id})
             self.assertEqual(r_idle["result"]["action"], "run_final_polish")
@@ -395,8 +580,8 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
             engine.handle_chat_message(self.room, text="@equipo Cierre de versión", author="MASTER IA", message_id=r_idle["result"]["event_id"], team_discussion=True)
             self.assertFalse(chain["finishing"])
             self.assertTrue(chain["paused"])
-            self.assertEqual(chain["release_stage"], "done")
-            self.assertTrue(any((e.get("evidence") or {}).get("kind") == "release_ready" for e in self.room.events(10)))
+            self.assertEqual(chain["release_stage"], "blocked")
+            self.assertFalse(any((e.get("evidence") or {}).get("kind") == "release_ready" for e in self.room.events(10)))
 
             # 2. Paused active task -> finish-release resumes -> drains -> final_polish -> wrapup -> /api/stop cancels finishing
             sub = engine.submit_request(self.room, title="Cambio pendiente", criteria=["Ok"], path="app.py")
@@ -410,15 +595,15 @@ class MasterOrchestrationFlowTests(unittest.TestCase):
             # After draining integrates, reserve_autonomous_followup advances to final_polish
             self.room.d["paperclip"]["active_task"] = None
             self.room.save()
-            f_polish = engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha_drain1"})
+            f_polish = engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": self.base_sha})
             self.assertIsNotNone(f_polish)
             self.assertEqual(chain["release_stage"], "final_polish")
 
-            # After final_polish integrates, next reserve_autonomous_followup wraps up the usable release and stops
+            # A different unverified receipt must not complete the release.
             self.assertIsNone(engine.reserve_autonomous_followup(self.room, {"path": "app.py", "integrated_sha": "sha_polish2"}))
             self.assertFalse(chain["finishing"])
             self.assertTrue(chain["paused"])
-            self.assertEqual(chain["release_stage"], "done")
+            self.assertEqual(chain["release_stage"], "blocked")
 
             # 3. Hard stop via /api/stop cancels an active finishing cycle immediately
             chain["finishing"] = True

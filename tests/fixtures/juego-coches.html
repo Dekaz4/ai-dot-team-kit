@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8"><title>Juego de Coches</title>
+<canvas width="300" height="160"></canvas>
+<script>
+const ctx = document.querySelector("canvas").getContext("2d");
+const keys = new Set();
+let x = 150, last = 0;
+addEventListener("keydown", event => {
+  keys.add(event.code);
+  if (event.code === "KeyR") x = 150;
+});
+addEventListener("keyup", event => keys.delete(event.code));
+function draw(time) {
+  const dt = (time - last) / 1000;
+  last = time;
+  if (keys.has("KeyA") || keys.has("ArrowLeft")) x -= 100 * dt;
+  if (keys.has("KeyD") || keys.has("ArrowRight")) x += 100 * dt;
+  ctx.clearRect(0, 0, 300, 160);
+  ctx.fillRect(x, 100, 12, 24);
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
